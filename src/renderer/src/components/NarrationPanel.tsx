@@ -92,6 +92,23 @@ function reviewWithEdits(saved: NarrationReview | null, narration: AudioOverlay[
   } catch { return null }
 }
 
+function NarrationGenerateAction({ canGenerate, range, transcriptRange, fps, onGenerate }: {
+  canGenerate: boolean
+  range: readonly [number, number]
+  transcriptRange: readonly [number, number]
+  fps: number
+  onGenerate: () => void
+}): React.JSX.Element {
+  const fullTake = !sameRange(transcriptRange, range)
+  const span = `${formatTime(range[0], fps)} – ${formatTime(range[1], fps)}`
+  return <>
+    <button className="wide-button" disabled={!canGenerate}
+      title={fullTake ? `Regenerates full take (${span})` : undefined}
+      onClick={onGenerate}>Generate</button>
+    {fullTake && <p className="empty-note">Generate updates full take: {span}</p>}
+  </>
+}
+
 export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPause }: {
   session: EditSession; overlay?: AudioOverlay; onBack: () => void; onPause?: () => void
 }): React.JSX.Element {
@@ -118,7 +135,7 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
   const draft = reviewWithEdits(storedDraft, narration, range, overlay?.sourceIn)
   const hasTimingReview = !!draft?.phrases.some((phrase) => phrase.needsTimingReview)
   const transcript = markedTranscript(draft, transcriptRange, storedDraft?.overruns)
-  const canGenerate = readyToGenerate(draft, busy || narration?.invalidated === true) && !!transcript?.phrases.length
+  const canGenerate = status.available && readyToGenerate(draft, busy || narration?.invalidated === true) && !!transcript?.phrases.length
   const canUseAi = draft?.approved && !narration?.invalidated
   useEffect(() => {
     let current = true
@@ -175,8 +192,8 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
   const analyze = (): void => { void run('analyze narration', async () => {
     if (!api) throw new Error('Narration is unavailable')
     const request = await prepareExportRequest(session, '')
-    const selection = selectedOverlay ? range : deletionRange(session) ?? range
-    const review = await api.analyze(request, [selection[0], selection[1]], 'auto', translateToEnglish, recognition)
+    // Always target the exact displayed transcript range so Recognize matches the panel header (H8).
+    const review = await api.analyze(request, [transcriptRange[0], transcriptRange[1]], 'auto', translateToEnglish, recognition)
     installReview(review)
   }) }
   const installReview = (review: NarrationReview): void => {
@@ -221,7 +238,6 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
   }
   return <section className="asset-panel effect-menu narration-panel" data-narration-busy={busy || editorOpen ? 'true' : undefined}>
     <div className="panel-heading"><button disabled={busy} onClick={onBack}>← Back</button><strong>Re-voice</strong></div>
-    <p className="empty-note">{formatTime(transcriptRange[0])} – {formatTime(transcriptRange[1])}</p>
     {!status.available && <p className="empty-note">{status.message}</p>}
     <label className="control-row"><span>Translate to English</span><input type="checkbox" aria-label="Translate to English"
       checked={translateToEnglish} disabled={!status.available || busy} onChange={(event) => { setTranslateToEnglish(event.target.checked) }} /></label>
@@ -239,7 +255,7 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
     <button className="wide-button" disabled={!draft || busy} onClick={() => { onPause?.(); setEditorOpen(true) }}>Edit transcript</button>
     {!!draft?.overruns?.length && <p role="alert">Shorten the highlighted lines in Edit transcript before generating again.</p>}
     {draft && draft.stage !== 'cleaned' && <p role="alert">Recognize again before generating.</p>}
-    {transcript && !busy && editorOpen && <NarrationTranscript open draft={transcript} playhead={session.playhead}
+    {transcript && !busy && editorOpen && <NarrationTranscript open draft={transcript} playhead={session.playhead} fps={session.canvas.fps}
         onRetry={storedDraft?.overruns?.some((issue) => transcript.phrases.some((phrase) => phrase.id === issue.id)) ? generate : undefined} retryDisabled={!canGenerate}
         retryFrom={transcript.phrases.findIndex((phrase) => storedDraft?.overruns?.some((issue) => issue.id === phrase.id))}
         onEdit={editPhrase} onClose={closeTranscript} />}
@@ -257,15 +273,17 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
       onChange={(value) => updateOptions({ slowdown: value / 100 })} /></div>
     <label className="control-row"><span>Subtitles</span><input type="checkbox" aria-label="Subtitles"
       checked={subtitles} disabled={!canGenerate} onChange={(event) => { updateOptions({ subtitles: event.target.checked }); commitOptions() }} /></label>
-    <button className="wide-button" disabled={!canGenerate}
-      onClick={generate}>Generate</button>
+    <NarrationGenerateAction canGenerate={canGenerate} range={range} transcriptRange={transcriptRange} fps={session.canvas.fps} onGenerate={generate} />
     {overlay?.narration && <>
       {overlay.narration.invalidated && <p role="alert">Video speed changed. Recognize again to keep narration synchronized.</p>}
-      <label className="control-row"><span>Preview audio</span><select value={overlay.narration.enabled ? 'ai' : 'original'} onChange={(event) => {
-        if (overlay.narration && (event.target.value === 'original' || canUseAi)) {
-          useEditorStore.getState().updateOverlay(overlay.id, { narration: { ...overlay.narration, enabled: event.target.value === 'ai' } })
-        }
-      }}><option value="original">Original</option><option value="ai" disabled={!canUseAi}>AI narration</option></select></label>
+      <label className="control-row" title="Applies to both preview playback and final export (including Re-voice subtitles).">
+        <span>Active audio</span>
+        <select aria-label="Active audio" value={overlay.narration.enabled ? 'ai' : 'original'} onChange={(event) => {
+          if (overlay.narration && (event.target.value === 'original' || canUseAi)) {
+            useEditorStore.getState().updateOverlay(overlay.id, { narration: { ...overlay.narration, enabled: event.target.value === 'ai' } })
+          }
+        }}><option value="original">Original</option><option value="ai" disabled={!canUseAi}>AI narration</option></select>
+      </label>
     </>}
     <ExportProgress exporting={busy} title="Re-voice" job={{ id: `narration-${jobId}`, kind: 'export', state: 'running',
       progress: progress.fraction, message: progress.stage, phase: 'preparing', etaSeconds: progress.etaSeconds }}

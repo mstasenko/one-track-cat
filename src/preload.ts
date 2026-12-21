@@ -28,6 +28,25 @@ const api: otcApi = {
       return () => ipcRenderer.removeListener('narration:progress', listener)
     }
   },
+  avatar: {
+    defaults: () => ipcRenderer.invoke('avatar:defaults'),
+    pickPhoto: () => ipcRenderer.invoke('avatar:pick-photo'),
+    aiStatus: () => ipcRenderer.invoke('avatar:ai-status'),
+    startAiDownload: () => ipcRenderer.invoke('avatar:ai-download:start'),
+    cancelAiDownload: () => ipcRenderer.invoke('avatar:ai-download:cancel'),
+    subscribeAiDownload: (callback) => {
+      const listener = (_event: Electron.IpcRendererEvent, value: import('./avatar-types').AvatarModelDownloadProgress): void => callback(value)
+      ipcRenderer.on('avatar:ai-download:progress', listener)
+      return () => ipcRenderer.removeListener('avatar:ai-download:progress', listener)
+    },
+    analyze: (request) => ipcRenderer.invoke('avatar:analyze', request),
+    encodeStart: (options) => ipcRenderer.invoke('avatar:encode:start', options),
+    encodeFrame: (encodeId, rgba) => ipcRenderer.invoke('avatar:encode:frame', encodeId, rgba),
+    encodeFinish: (encodeId) => ipcRenderer.invoke('avatar:encode:finish', encodeId),
+    encodeCancel: (encodeId) => ipcRenderer.invoke('avatar:encode:cancel', encodeId),
+    pinPreview: (path) => ipcRenderer.invoke('avatar:pin-preview', path),
+    releaseRendered: (paths) => ipcRenderer.invoke('avatar:release-rendered', paths)
+  },
   openVideo: () => ipcRenderer.invoke('dialog:open-video') as Promise<string | null>,
   openVideoPath: (path: string) =>
     ipcRenderer.invoke('video:open-path', path) as Promise<string | VideoDirectory>,

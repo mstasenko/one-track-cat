@@ -285,11 +285,13 @@ export function withTransition(
   return fitted ? { ...plainSegment, transition: fitted } : plainSegment
 }
 
-function overlaysAfterInsertion(overlays: Overlay[], point: number, duration: number): Overlay[] {
+export function overlaysAfterInsertion(overlays: Overlay[], point: number, duration: number): Overlay[] {
   return overlays.flatMap((overlay) => {
     const overlayEnd = overlay.start + overlay.duration
     if (overlayEnd <= point + EPSILON) return [overlay]
     if (overlay.start >= point - EPSILON) return [{ ...overlay, start: overlay.start + duration }]
+    // Keep span-bound Avatar continuous across inserted footage or freezes (M2).
+    if (overlay.type === 'avatar') return [{ ...overlay, duration: overlay.duration + duration }]
 
     const leftDuration = point - overlay.start
     const rightDuration = overlayEnd - point
@@ -310,15 +312,48 @@ export function normalizedMarks(marks: number[], total: number): number[] {
 }
 
 /** Ripple output-timed edits around inserted base media. */
-export function insertOutputGap(session: EditSession, point: number, duration: number): EditSession {
+export function insertOutputGap(session: EditSession, point: number, duration: number, overlapStart = point): EditSession {
   const previousTotal = timelineDuration(session.segments)
   const total = previousTotal + duration
   const faceBlurs = session.faceBlurs === undefined
     ? undefined
     : timedRangesAfterInsertion(session.faceBlurs, point, duration)
+  // Incoming transition overlaps shorten the previous clip's audio by (point - overlapStart);
+  // split Re-voice narrations at overlapStart so the previous take never mutes the inserted clip (H7).
+  const overlays = overlapStart < point - EPSILON
+    ? session.overlays.flatMap((overlay) => {
+      if ((overlay.type !== 'audio' || !overlay.narration) && !(overlay.type === 'text' && overlay.narrationId)) {
+        return overlaysAfterInsertion([overlay], point, duration)
+      }
+      const end = overlay.start + overlay.duration
+      if (end <= overlapStart + EPSILON) return [overlay]
+      if (overlay.start >= point - EPSILON) return [{ ...overlay, start: overlay.start + duration }]
+      const parts: Overlay[] = []
+      if (overlay.start < overlapStart - EPSILON) {
+        parts.push({ ...overlay, duration: overlapStart - overlay.start })
+      }
+      if (end > point + EPSILON) {
+        parts.push(overlay.type === 'audio'
+          ? {
+            ...overlay,
+            id: makeId(overlay.type),
+            start: point + duration,
+            duration: end - point,
+            sourceIn: overlay.sourceIn + (point - overlay.start)
+          }
+          : {
+            ...overlay,
+            id: makeId(overlay.type),
+            start: point + duration,
+            duration: end - point
+          })
+      }
+      return parts
+    })
+    : overlaysAfterInsertion(session.overlays, point, duration)
   return {
     ...session,
-    overlays: overlaysAfterInsertion(session.overlays, point, duration),
+    overlays,
     focusZooms: timedRangesAfterInsertion(session.focusZooms, point, duration),
     ...(session.shortFramePoints === undefined ? {} : {
       shortFramePoints: shortFramePointsAfterInsertion(session.shortFramePoints, point, duration)

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 
 function displayed(value: number): string {
   return String(Number(value.toFixed(3)))
@@ -15,10 +15,7 @@ export function NumberControl({ label, value, min, max, step, disabled, onChange
 }): React.JSX.Element {
   const input = useRef<HTMLInputElement>(null)
   const [draft, setDraft] = useState(displayed(value))
-
-  useEffect(() => {
-    if (document.activeElement !== input.current) setDraft(displayed(value))
-  }, [value])
+  const [editing, setEditing] = useState(false)
 
   const validValue = (raw: string): number | null => {
     if (!raw.trim()) return null
@@ -35,19 +32,24 @@ export function NumberControl({ label, value, min, max, step, disabled, onChange
         type="number"
         disabled={disabled}
         inputMode="decimal"
-        value={draft}
+        value={editing ? draft : displayed(value)}
         min={min}
         max={max}
         step={step}
-        onFocus={(event) => event.currentTarget.select()}
+        onFocus={(event) => {
+          setDraft(displayed(value))
+          setEditing(true)
+          event.currentTarget.select()
+        }}
         onChange={(event) => {
+          setEditing(true)
           setDraft(event.target.value)
           const next = validValue(event.target.value)
           if (next !== null) onChange(next)
         }}
         onBlur={() => {
           const next = validValue(draft)
-          setDraft(displayed(next ?? value))
+          setEditing(false)
           if (next !== null) onChange(next)
         }}
         onKeyDown={(event) => {

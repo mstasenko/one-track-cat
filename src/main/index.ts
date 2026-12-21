@@ -50,6 +50,11 @@ import { cancelFaceExport, hasActiveFaceExports, shutdownFaceExports } from './f
 import { initialVideoDirectory, listVideoDirectory } from './video-picker'
 import { clearOnlineTemplateCache, importTemplate, searchTemplates, templatePage } from './online-templates'
 import { clearNarrationCache, registerNarrationIpc, shutdownNarration } from './narration-ipc'
+import {
+  authorizeAvatarOverlay, clearAvatarAnalysisCache, clearAvatarTempDirectories,
+  collectRenderedAvatarPaths, hasActiveAvatarEncoders, refreshAvatarOverlay,
+  registerAvatarIpc, releaseAvatarRenderPaths, resolveAvatarPortraitPath, shutdownAvatarEncoders
+} from './avatar-ipc'
 import { configureIntelUiGpu } from './ui-gpu'
 
 protocol.registerSchemesAsPrivileged([
@@ -81,17 +86,8 @@ if (headlessTest) {
   app.commandLine.appendSwitch('disable-renderer-backgrounding')
 }
 
-function startupVideo(): string | undefined {
-  return process.argv.find((argument, index) =>
-    index > 0 && categoryFor(argument) === 'video'
-  )
-}
-
-function closeFailureDetail(value: unknown): string {
-  return typeof value === 'string' && value.length > 0
-    ? value.slice(0, 2000)
-    : 'Check the available disk space and folder permissions, then try again.'
-}
+function startupVideo(): string | undefined { return process.argv.find((arg, i) => i > 0 && categoryFor(arg) === 'video') }
+function closeFailureDetail(value: unknown): string { return typeof value === 'string' && value.length > 0 ? value.slice(0, 2000) : 'Check the available disk space and folder permissions, then try again.' }
 
 function gpuDiagnostics(): GpuDiagnostics {
   const status = app.getGPUFeatureStatus()
@@ -212,31 +208,32 @@ async function authorizedAssets(paths: SessionPathRegistry): Promise<Awaited<Ret
 
 function authorizeOverlay(overlay: Overlay, paths: SessionPathRegistry): Overlay {
   if (overlay.type === 'text') return overlay
+  if (overlay.type === 'avatar') return authorizeAvatarOverlay(overlay, paths)
   return { ...overlay, path: paths.assertReadable(overlay.path) }
 }
 
-async function trustedExport(value: unknown, paths: SessionPathRegistry): Promise<ExportRequest> {
-  const supplied = parseExportRequest(value)
+async function trustedTimeline(value: unknown, paths: SessionPathRegistry): Promise<ExportRequest> {
+  const supplied = parseExportRequest({ ...(value as object), outputPath: '/timeline-readonly.mp4' })
   const liveSources = referencedExportSources(supplied.sources, supplied.segments)
   const sources = await Promise.all(liveSources.map(async (source) => ({
     id: source.id,
     metadata: await probeMedia(paths.assertReadable(source.metadata.path))
   })))
-  const request = parseExportRequest({
-    ...supplied,
-    sources
-  })
-  return {
-    ...request,
-    outputPath: paths.assertWritable(request.outputPath),
-    overlays: request.overlays.map((overlay) => authorizeOverlay(overlay, paths))
+  const request = parseExportRequest({ ...supplied, sources })
+  return { ...request, overlays: request.overlays.map((overlay) => authorizeOverlay(overlay, paths)) }
+}
+
+async function trustedExport(value: unknown, paths: SessionPathRegistry): Promise<ExportRequest> {
+  const supplied = parseExportRequest(value)
+  const request = await trustedTimeline(supplied, paths)
+  const outputPath = paths.assertWritable(supplied.outputPath)
+  if (paths.canRead(outputPath)) {
+    throw new Error('Choose a different output file — exporting cannot overwrite a source file.')
   }
+  return { ...request, outputPath }
 }
 
-function statePath(): string {
-  return join(app.getPath('userData'), 'editor-state.json')
-}
-
+function statePath(): string { return join(app.getPath('userData'), 'editor-state.json') }
 function authorizeSavedSnapshot(snapshot: SavedSessionSnapshot, paths: SessionPathRegistry): void {
   snapshot.sources.forEach((source) => paths.assertReadable(source.metadata.path))
   snapshot.overlays.forEach((overlay) => authorizeOverlay(overlay, paths))
@@ -303,6 +300,7 @@ async function refreshSavedSnapshot(
   }))
   const overlays = await Promise.all(snapshot.overlays.map(async (overlay) => {
     if (overlay.type === 'text') return overlay
+    if (overlay.type === 'avatar') return refreshAvatarOverlay(overlay, paths)
     const path = await paths.allowRead(overlay.path)
     if (overlay.type !== 'gif') return { ...overlay, path }
     let playbackPath = gifPlaybackPaths.get(path)
@@ -346,6 +344,7 @@ function registerIpc(
 ): void {
   registerFileDialogs(directories, paths, { video: testVideoPath, media: testMediaPath, output: testOutputPath })
   registerNarrationIpc(paths, trustedExport)
+  registerAvatarIpc(directories, paths, trustedTimeline)
   ipcMain.handle('video:list', async (_event, value: unknown) => {
     const directory = value === undefined ? directories.open : parsePath(value)
     const result = await listVideoDirectory(directory)
@@ -379,7 +378,7 @@ function registerIpc(
     return trustedAssetMetadata(path, paths)
   })
   ipcMain.handle('media:waveform', (_event, value: unknown) => waveformFor(paths.assertReadable(parsePath(value))))
-  ipcMain.handle('media:url', (_event, value: unknown) => mediaUrl(paths.assertReadable(parsePath(value))))
+  ipcMain.handle('media:url', async (_event, value: unknown) => mediaUrl(await resolveAvatarPortraitPath(parsePath(value), paths)))
   ipcMain.handle('media:svg-data', (_event, value: unknown) => svgDataUrl(paths.assertReadable(parsePath(value))))
   ipcMain.handle('assets:scan', () => authorizedAssets(paths))
   ipcMain.handle('templates:search', (_event, source: unknown, category: unknown, query: unknown) =>
@@ -402,8 +401,9 @@ function registerIpc(
   ipcMain.handle('faces:restore', (_event, value: unknown) => restoreFaces(value, paths, trustedExport))
   const clearProjectCaches = async (): Promise<void> => {
     // A running export may still read downloaded media from the previous project.
-    if (hasActiveJobs() || hasActiveFaceExports() || isFacePreviewRendering()) return
-    await Promise.all([clearFaceCache(), clearNarrationCache(), clearProxyCache(), clearOnlineTemplateCache(app.getPath('userData'))])
+    if (hasActiveJobs() || hasActiveFaceExports() || isFacePreviewRendering() || hasActiveAvatarEncoders()) return
+    clearAvatarAnalysisCache()
+    await Promise.all([clearFaceCache(), clearNarrationCache(), clearProxyCache(), clearOnlineTemplateCache(app.getPath('userData')), clearAvatarTempDirectories()])
   }
   ipcMain.handle('face-cache:clear', clearProjectCaches)
   ipcMain.handle('session:load', () => requestedPath ? null : loadSession(paths))
@@ -413,12 +413,16 @@ function registerIpc(
     await clearProjectCaches()
   })
   ipcMain.handle('export:start', async (_event, value: unknown) => {
+    let ownedRenders: string[] = []
     try {
-      await exportVideo(await trustedExport(value, paths))
+      const request = await trustedExport(value, paths)
+      ownedRenders = collectRenderedAvatarPaths(request.overlays)
+      await exportVideo(request)
     } catch (error) {
-      // Cancellation is an expected user action; the exporter has already removed its partial file.
       if (error instanceof Error && error.message === 'Job cancelled') return
       throw error
+    } finally {
+      await releaseAvatarRenderPaths(ownedRenders)
     }
   })
   ipcMain.handle('job:cancel', (_event, value: unknown) => {
@@ -483,16 +487,9 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (shutdownStarted) return
   shutdownStarted = true
-  void Promise.all([shutdownProxyJobs(), jobs.shutdown(), shutdownFaceExports(), shutdownUpscaleModelDownload(), shutdownNarration()]).then(
-    () => {
-      shutdownComplete = true
-      app.quit()
-    },
-    (error: unknown) => {
-      console.error('OneTrackCat shutdown failed:', error)
-      shutdownComplete = true
-      app.quit()
-    }
+  void Promise.all([shutdownProxyJobs(), jobs.shutdown(), shutdownFaceExports(), shutdownUpscaleModelDownload(), shutdownNarration(), shutdownAvatarEncoders()]).then(
+    () => { shutdownComplete = true; app.quit() },
+    (error: unknown) => { console.error('OneTrackCat shutdown failed:', error); shutdownComplete = true; app.quit() }
   )
 })
 

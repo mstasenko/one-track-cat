@@ -119,6 +119,20 @@ async function renderDevices(): Promise<RenderDevice[]> {
   }
 }
 
+/** Returns the highest-ranked accessible Intel VAAPI render node (dGPU first, then iGPU). */
+export async function accessibleIntelDecodeDevice(): Promise<string | undefined> {
+  if (process.platform !== 'linux' || process.env.otc_CPU_ONLY === '1') return undefined
+  for (const device of await renderDevices()) {
+    try {
+      await access(device.path, constants.R_OK | constants.W_OK)
+      return device.path
+    } catch {
+      // Skip restricted nodes so callers never trigger elevation prompts for decode.
+    }
+  }
+  return undefined
+}
+
 /** Returns an accessible Intel iGPU for decode while leaving a dGPU to inference/encoding. */
 export async function integratedDecodeDevice(sources: readonly { path: string }[] = []): Promise<string | undefined> {
   if (process.env.otc_CPU_ONLY === '1') return undefined

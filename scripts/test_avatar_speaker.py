@@ -1,0 +1,95 @@
+"""CPU-only speaker gate regression tests with no model downloads."""
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import avatar_speaker as speaker
+
+
+class SpeakerTests(unittest.TestCase):
+    def setUp(self):
+        self.vad = np.ones(3000, np.float32)
+        starts = np.arange(0, 3000, 100)
+        self.spans = np.column_stack([starts, starts + 100, starts, starts + 100])
+        self.main = np.arange(30) % 3 != 1
+        self.vectors = np.eye(2)[self.main.astype(int)]
+        self.level = np.where(self.main, -17., -30.)
+        self.audio = np.concatenate([
+            10 ** (db / 20) * np.sin(np.arange(16000) * 2 * np.pi * hz / 16000)
+            for db, hz in zip(self.level, np.where(self.main, 270, 153))
+        ]).astype(np.float32)
+
+    def test_windows_cover_continuous_speech_once_and_respect_gaps(self):
+        vad = np.r_[np.ones(520), np.zeros(18), np.ones(47)]
+        spans = np.asarray(list(speaker.windows(vad)))
+        owned = np.zeros(len(vad))
+        for a, b, left, right in spans:
+            self.assertTrue(a <= left < right <= b <= a + 145)
+            owned[left:right] += 1
+        np.testing.assert_array_equal(owned, vad)
+        self.assertGreater(len(spans), 5)
+        self.assertEqual(list(speaker.windows(np.zeros(100))), [])
+
+    def test_short_silence_and_real_fbank(self):
+        bank = speaker.mel_filters()
+        window = np.hanning(400).astype('f') ** 0.85
+        for x in (np.zeros(2560, 'f'), self.audio[:16000]):
+            feats = speaker.fbank(x, bank, window)
+            self.assertEqual(feats.shape, (1 + (len(x) - 400) // 160, 80))
+            self.assertTrue(np.isfinite(feats).all())
+        with patch.object(speaker, 'encode', side_effect=AssertionError):
+            self.assertIsNone(speaker.track(self.audio, self.vad[:500], Path(__file__), None))
+            self.assertIsNone(speaker.track(self.audio, self.vad, Path(__file__) / 'missing', None))
+
+    def test_no_forced_split_or_invalid_evidence(self):
+        for vectors in (np.ones_like(self.vectors), np.full_like(self.vectors, np.nan),
+                        self.vectors + 3, np.sort(self.vectors, axis=0)):
+            self.assertIsNone(speaker.split(vectors, self.spans, self.vad, self.level))
+        self.assertIsNone(speaker.split(self.vectors, self.spans, self.vad, -self.level))
+        self.assertIsNone(speaker.split(self.vectors, self.spans, self.vad, self.level * 0))
+        order = np.argsort(self.main)
+        self.assertIsNone(speaker.split(self.vectors[order], self.spans, self.vad, self.level[order]))
+
+    def test_unvoiced_second_mode_cannot_suppress_whispers(self):
+        rng = np.random.default_rng(42)
+        self.audio.reshape(30, -1)[~self.main] = rng.normal(0, .02, (10, 16000))
+        sims = speaker.split(self.vectors, self.spans, self.vad, self.level)
+        with patch.object(speaker, "encode", return_value=self.vectors):
+            self.assertFalse(speaker.distinct_voices(self.audio, self.spans, sims, None, None))
+
+    def test_speed_equivalent_modes_veto_the_split(self):
+        sims = speaker.split(self.vectors, self.spans, self.vad, self.level)
+        with patch.object(speaker, "encode", return_value=self.vectors):
+            self.assertFalse(speaker.distinct_voices(self.audio, self.spans, sims, None, None))
+        a = np.tile([1., 0.], (16, 1))
+        b = np.tile([0., 1.], (16, 1))
+        with patch.object(speaker, "encode", side_effect=[a, a, b, b]):
+            self.assertTrue(speaker.distinct_voices(self.audio, self.spans, sims, None, None))
+
+    def test_track_gate_swaps_labels_and_softens_handoffs(self):
+        for vec in (self.vectors, self.vectors[:, ::-1]):
+            sims = speaker.split(vec, self.spans, self.vad, self.level)
+            gate = speaker.speaker_gate(self.audio, self.vad, self.spans, sims)
+            np.testing.assert_array_equal(gate[50::100], self.main)
+            self.assertTrue(np.all(np.diff(gate[92:101]) < 0))
+            self.assertTrue(np.all(np.diff(gate[199:208]) > 0))
+            self.assertEqual(np.max(gate[100:200]), 0)
+
+    def test_words_and_partial_emotion_frame(self):
+        gate = np.r_[np.ones(100), np.zeros(100), np.ones(100)]
+        words = [dict(start=a, end=b, text="SHIT") for a, b in
+                 [(.3, .55), (.74, .96), (.85, 1.12), (1.1, 1.4), (2.5, 2.75)]]
+        self.assertEqual(speaker.main_words(words, gate), [words[0], words[-1]])
+        self.assertIs(speaker.main_words(words, None), words)
+        pcm = np.ones(160 * 199 + 7, np.float32)
+        speaker.mask_audio(pcm, gate[:200])
+        self.assertTrue(np.all(pcm[:16000] == 1))
+        self.assertTrue(np.all(pcm[16000:] == 0))
+
+
+if __name__ == '__main__':
+    unittest.main()

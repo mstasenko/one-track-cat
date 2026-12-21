@@ -11,7 +11,7 @@ import {
   type MarkSide
 } from '../model/timeline'
 import { transitionPreviewAtOutputTime } from '../model/transitions'
-import { focusCameraTransformAtTime } from '../model/focus-zoom'
+import { focusCameraTransformAtTime, mapFocusPickToSource } from '../model/focus-zoom'
 import { Transport } from './Transport'
 import { useFreezePlayback } from './useFreezePlayback'
 import { PreviewOverlays } from './PreviewOverlays'
@@ -66,7 +66,13 @@ function handleStagePointer(event: React.PointerEvent<HTMLDivElement>, focus: Fo
       : null
     const rect = (guide ?? event.currentTarget).getBoundingClientRect()
     if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) return
-    props.onFocusZoom(focus, (event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height)
+    const [x, y] = mapFocusPickToSource(
+      props.session.focusZooms,
+      props.session.playhead,
+      (event.clientX - rect.left) / rect.width,
+      (event.clientY - rect.top) / rect.height
+    )
+    props.onFocusZoom(focus, x, y)
     done()
     return
   }
@@ -310,7 +316,7 @@ function SourcePreview(props: SourcePreviewProps): React.JSX.Element {
     if (props.session.playhead >= props.total && props.playing) onPlayingChangeRef.current(false)
   }, [props.playing, props.session.playhead, props.total])
 
-  const transitionLayer = <TransitionOverlayCanvas preview={mainTransition ?? incomingRenderPreview} rangeTransition={rangeTransition} canvas={props.session.canvas} outgoingVideoRef={secondaryVideoRef} incomingVideoRef={incomingAudioFallback ? incomingVideoRef : videoRef} fit={short ? 'cover' : previewFit} shortPosition={shortTransitionPosition(props.session, visualTime)} />
+  const transitionLayer = <TransitionOverlayCanvas preview={transitionPreview} rangeTransition={rangeTransition} canvas={props.session.canvas} outgoingVideoRef={secondaryVideoRef} incomingVideoRef={incomingAudioFallback ? incomingVideoRef : videoRef} fit={short ? 'cover' : previewFit} shortPosition={shortTransitionPosition(props.session, visualTime)} />
 
   const overlays = <PreviewOverlays
     session={props.session}
@@ -397,8 +403,8 @@ function SourcePreview(props: SourcePreviewProps): React.JSX.Element {
       {!short && transitionLayer}
       {!short && <FocusZoomCircle {...circleProps} />}
       {mediaError && <div className="preview-error" role="alert">{mediaError}</div>}
-      {!short && overlays}
     </div>
+    {!short && overlays}
     {short && shortFrameStyle && <div ref={shortFrameRef} className="short-frame-guide" style={shortFrameStyle}>
       {transitionLayer}
       <FocusZoomCircle {...circleProps} />

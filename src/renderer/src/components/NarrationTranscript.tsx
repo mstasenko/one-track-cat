@@ -11,10 +11,11 @@ function speedChange(tempo: number | undefined): string {
   return `${Math.abs(percent)}% ${percent > 0 ? 'faster' : 'slower'}`
 }
 
-export function NarrationTranscript({ open, draft, playhead, error, onEdit, onClose, onRetry, retryDisabled, retryFrom = 0 }: {
+export function NarrationTranscript({ open, draft, playhead, fps, error, onEdit, onClose, onRetry, retryDisabled, retryFrom = 0 }: {
   open: boolean
   draft: NarrationReview
   playhead?: number
+  fps?: number
   error?: string
   onEdit: (id: string, value: string) => void
   onClose: () => void
@@ -53,7 +54,7 @@ export function NarrationTranscript({ open, draft, playhead, error, onEdit, onCl
         const overrun = draft.overruns?.find((issue) => issue.id === phrase.id)
         const readOnly = !!onRetry && index < retryFrom
         return <label className={`stacked-control transcript-phrase${overrun ? ' transcript-overrun' : ''}`} key={phrase.id}>
-          <span>{formatTime(phrase.start + draft.range[0])} – {formatTime(phrase.end + draft.range[0])}
+          <span>{formatTime(phrase.start + draft.range[0], fps)} – {formatTime(phrase.end + draft.range[0], fps)}
             {speed && <small className="empty-note" title="Speed applied during generation"> · {speed}</small>}
           </span>
           {readOnly && <span className="empty-note">Already generated · read-only</span>}

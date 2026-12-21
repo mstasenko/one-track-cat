@@ -1,5 +1,29 @@
 import type { VideoDirectory } from './video-picker'
 import type { OnlineTemplate, TemplateCategory, TemplateSource } from './online-templates'
+import type { AvatarApi, AvatarOverlay } from './avatar-types'
+
+export type {
+  AvatarAiSpeechTrack,
+  AvatarAiStatus,
+  AvatarAnalysisRequest,
+  AvatarAnalysisResult,
+  AvatarApi,
+  AvatarDefaults,
+  AvatarDesk,
+  AvatarEncodeOptions,
+  AvatarGlasses,
+  AvatarHat,
+  AvatarLighting,
+  AvatarModelDownloadProgress,
+  AvatarMotionFrame,
+  AvatarNeckwear,
+  AvatarOverlay,
+  AvatarSettings,
+  AvatarSpeechMode,
+  AvatarSpeechRawFrame,
+  AvatarSpeechTier,
+  AvatarSwearSpan
+} from './avatar-types'
 
 export interface MediaMetadata {
   path: string
@@ -276,7 +300,7 @@ export interface AudioOverlay extends OverlayBase, AudioOverlaySettings {
   }
 }
 
-export type Overlay = TextOverlay | ImageOverlay | GifOverlay | VideoOverlay | AudioOverlay
+export type Overlay = TextOverlay | ImageOverlay | GifOverlay | VideoOverlay | AudioOverlay | AvatarOverlay
 
 export interface EditSession {
   canvas: ProjectCanvas
@@ -355,7 +379,7 @@ export interface JobProgress {
 }
 
 export interface AssetItem {
-  type: Exclude<Overlay['type'], 'text'>
+  type: Exclude<Overlay['type'], 'text' | 'avatar'>
   name: string
   path: string
 }
@@ -390,6 +414,7 @@ export interface UpscaleModelDownloadProgress {
 
 export interface otcApi {
   narration?: import('./narration-api').NarrationApi
+  avatar?: AvatarApi
   openVideo: () => Promise<string | null>
   openVideoPath: (path: string) => Promise<string | VideoDirectory>
   listVideoDirectory: (directory?: string) => Promise<VideoDirectory>

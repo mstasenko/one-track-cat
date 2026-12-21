@@ -121,4 +121,35 @@ describe('prepareExportRequest', () => {
       overlays: [{ ...svgOverlay, path: '/valid.svg' }]
     }, '/out/b.mp4')).rejects.toThrow('Canvas image renderer is unavailable')
   })
+
+  it('releases already-rendered avatar temp files when a later overlay fails during export preparation', async () => {
+    const releaseRendered = vi.fn().mockResolvedValue(undefined)
+    window.otc = {
+      getSvgDataUrl: vi.fn((path: string) => Promise.resolve(`data:image/svg+xml;path=${path}`)),
+      avatar: { releaseRendered }
+    } as unknown as typeof window.otc
+    const avatarModule = await import('./avatar-overlay')
+    const renderSpy = vi.spyOn(avatarModule, 'renderAvatarToWebm').mockResolvedValueOnce('/tmp/rendered-1.webm')
+    const overlays: Overlay[] = [
+      {
+        id: 'avatar-1', type: 'avatar', name: 'Cat 1', path: 'builtin:tilly',
+        start: 0, duration: 2, zIndex: 1, x: 0.6, y: 0.6, width: 0.3, height: 0.3, opacity: 1,
+        avatar: {
+          hat: 'none', glasses: 'none', neckwear: 'none', desk: 'gaming', lighting: 'studio',
+          expressionStrength: 1, headMotion: 1, pawReactivity: 1, fluffiness: 1
+        }
+      },
+      {
+        id: 'svg-bad', type: 'image', name: 'Broken', path: '/broken.svg',
+        start: 0, duration: 2, zIndex: 2, x: 0, y: 0, width: 0.5, height: 0.5, opacity: 1
+      }
+    ]
+    try {
+      await expect(prepareExportRequest({ ...baseSession, overlays }, '/out/c.mp4', { materializeAvatars: true }))
+        .rejects.toThrow('The SVG image could not be loaded')
+      expect(releaseRendered).toHaveBeenCalledWith(['/tmp/rendered-1.webm'])
+    } finally {
+      renderSpy.mockRestore()
+    }
+  })
 })

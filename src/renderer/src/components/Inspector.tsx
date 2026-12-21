@@ -3,6 +3,7 @@ import type { MediaAnimationPreset, Overlay, TextAnimationPreset } from '@shared
 import { formatTime } from '../model/timeline'
 import { NumberControl } from './NumberControl'
 import { NarrationPanel } from './NarrationPanel'
+import { AvatarInspector } from './AvatarInspector'
 import { useEditorStore } from '../model/store'
 
 const fonts = ['Anton', 'Bangers', 'Bebas Neue', 'Comic Neue', 'Lobster', 'Oswald', 'Permanent Marker', 'Roboto']
@@ -47,7 +48,7 @@ function VisualControls({ overlay, onChange }: Pick<InspectorProps, 'onChange'> 
   return <NumberControl label="Opacity" value={overlay.opacity} min={0} max={1} step={0.05} onChange={(opacity) => onChange({ opacity })} />
 }
 
-type AnimatedOverlay = Extract<Overlay, { type: 'text' | 'image' | 'video' }>
+type AnimatedOverlay = Extract<Overlay, { type: 'text' | 'image' | 'video' | 'avatar' }>
 
 function AnimationTimingControls({ overlay, onChange }: Pick<InspectorProps, 'onChange'> & { overlay: AnimatedOverlay }): React.JSX.Element | null {
   const animation = overlay.animation ?? 'none'
@@ -71,13 +72,18 @@ function AnimationTimingControls({ overlay, onChange }: Pick<InspectorProps, 'on
 }
 
 function MediaAnimationControls({ overlay, onChange }: Pick<InspectorProps, 'onChange'> & { overlay: Overlay }): React.JSX.Element | null {
-  if (overlay.type !== 'image' && overlay.type !== 'video') return null
+  if (overlay.type !== 'image' && overlay.type !== 'video' && overlay.type !== 'avatar') return null
   const animation = overlay.animation ?? 'none'
   return <>
-    <label className="control-row"><span>Animation</span><select value={animation} onChange={(event) => onChange({ animation: event.target.value as MediaAnimationPreset })}>
+    <label className="control-row"><span>{overlay.type === 'avatar' ? 'Appearance' : 'Animation'}</span><select value={animation} onChange={(event) => {
+      const next = event.target.value as MediaAnimationPreset
+      onChange(overlay.type === 'avatar'
+        ? { animation: next, animationDuration: undefined, animationFadeIn: undefined, animationFadeOut: undefined }
+        : { animation: next })
+    }}>
       {mediaAnimationPresets.map((preset) => <option key={preset} value={preset}>{preset[0]?.toUpperCase()}{preset.slice(1)}</option>)}
     </select></label>
-    <AnimationTimingControls overlay={overlay} onChange={onChange} />
+    {overlay.type !== 'avatar' && <AnimationTimingControls overlay={overlay} onChange={onChange} />}
   </>
 }
 
@@ -128,6 +134,22 @@ function DurationControl({
   return <NumberControl label="Visible for" value={overlay.duration} min={0.1} max={Math.max(0.1, maxDuration - overlay.start)} step={0.05} onChange={(duration) => onChange({ duration })} />
 }
 
+function OverlayTimingControls({
+  overlay, maxDuration, framesPerSecond, onChange
+}: Pick<InspectorProps, 'maxDuration' | 'framesPerSecond' | 'onChange'> & { overlay: Overlay }): React.JSX.Element {
+  if (overlay.type === 'avatar') {
+    const wholeVideo = overlay.start <= 0.001 && overlay.start + overlay.duration >= maxDuration - 0.05
+    const label = wholeVideo
+      ? `Entire video (${formatTime(overlay.duration, framesPerSecond)})`
+      : `${formatTime(overlay.start, framesPerSecond)} – ${formatTime(overlay.start + overlay.duration, framesPerSecond)}`
+    return <div className="control-row"><span>Span</span><output>{label}</output></div>
+  }
+  return <>
+    <NumberControl label={overlay.type === 'audio' ? 'Starts at' : 'Appears at'} value={overlay.start} min={0} max={Math.max(0, maxDuration - overlay.duration)} step={0.05} onChange={(start) => onChange({ start })} />
+    <DurationControl overlay={overlay} maxDuration={maxDuration} framesPerSecond={framesPerSecond} onChange={onChange} />
+  </>
+}
+
 export function Inspector({ overlay, maxDuration, framesPerSecond, onBack, onChange, onRemove, onAnimation, onPreviewAnimation, onPause }: InspectorProps): React.JSX.Element {
   const session = useEditorStore((state) => state.session)
   if (overlay?.type === 'audio' && overlay.narration && session) return <NarrationPanel session={session} overlay={overlay} onBack={onBack} onPause={onPause} />
@@ -135,9 +157,9 @@ export function Inspector({ overlay, maxDuration, framesPerSecond, onBack, onCha
   return (
     <section className="inspector">
       <div className="panel-heading"><button onClick={onBack}>← Back</button><strong>{overlay.name}</strong></div>
-      <NumberControl label={overlay.type === 'audio' ? 'Starts at' : 'Appears at'} value={overlay.start} min={0} max={maxDuration} step={0.05} onChange={(start) => onChange({ start })} />
-      <DurationControl overlay={overlay} maxDuration={maxDuration} framesPerSecond={framesPerSecond} onChange={onChange} />
+      <OverlayTimingControls overlay={overlay} maxDuration={maxDuration} framesPerSecond={framesPerSecond} onChange={onChange} />
       <TextControls overlay={overlay} onChange={onChange} onAnimation={onAnimation} onPreviewAnimation={onPreviewAnimation} />
+      {overlay.type === 'avatar' && <AvatarInspector overlay={overlay} session={session} onPause={onPause} onChange={onChange} />}
       <MediaAnimationControls overlay={overlay} onChange={onChange} />
       <VisualControls overlay={overlay} onChange={onChange} />
       {overlay.type === 'audio' && <AudioSettingsControls overlay={overlay} onChange={onChange} />}

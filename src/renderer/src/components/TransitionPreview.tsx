@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { ProjectCanvas } from '@shared/types'
+import type { ProjectCanvas, TransitionEffect } from '@shared/types'
 import { evaluateRichCatPixel, isRichCatTransition } from '@shared/cat-transitions'
 import type { TransitionPreview } from '../model/transitions'
 import type { ActiveRangeTransition } from '../model/video-range-transition'
@@ -216,12 +216,93 @@ export function TransitionOverlayCanvas({ preview, rangeTransition, canvas, outg
   const rangeDirection = preview ? undefined : rangeTransition?.direction
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const imageRef = useRef<ImageData | null>(null)
-  const glRef = useRef<{ element: HTMLCanvasElement; renderer: WebGlTransitionRenderer | null } | null>(null)
+  const glRef = useRef<{ element: HTMLCanvasElement; renderer: WebGlTransitionRenderer | null; lost: boolean } | null>(null)
+  const gpuParamsRef = useRef<{
+    effect: TransitionEffect
+    progress: number
+    canvas: { width: number; height: number }
+    fit: 'contain' | 'cover'
+    shortPosition?: number
+    rangeDirection?: 'in' | 'out'
+    outgoingVideoRef?: React.RefObject<HTMLVideoElement | null>
+    incomingVideoRef?: React.RefObject<HTMLVideoElement | null>
+  } | null>(null)
+  useLayoutEffect(() => {
+    gpuParamsRef.current = gpuShader
+      ? { effect, progress, canvas: { width: canvas.width, height: canvas.height }, fit, shortPosition, rangeDirection, outgoingVideoRef, incomingVideoRef }
+      : null
+  })
 
-  useEffect(() => () => {
-    glRef.current?.renderer?.dispose()
-    glRef.current = null
+  const drawGpuFrame = (): void => {
+    const element = canvasRef.current
+    const params = gpuParamsRef.current
+    if (!element || !params || !isGpuTransitionEffect(params.effect)) return
+    if (glRef.current?.element === element && glRef.current.lost) return
+    if (glRef.current?.element !== element) {
+      glRef.current?.renderer?.dispose()
+      glRef.current = { element, renderer: createWebGlTransitionRenderer(element), lost: false }
+    }
+    glRef.current.renderer?.render({
+      effect: params.effect,
+      progress: params.progress,
+      canvas: params.canvas,
+      fit: params.fit,
+      shortPosition: params.shortPosition,
+      outgoing: params.rangeDirection === 'in' ? 'black' : (params.rangeDirection === 'out' ? params.incomingVideoRef : params.outgoingVideoRef)?.current ?? null,
+      incoming: params.rangeDirection === 'out' ? 'black' : params.incomingVideoRef?.current ?? null
+    })
+  }
+
+  useEffect(() => {
+    if (!gpuShader) return
+    const element = canvasRef.current
+    if (!element) return
+    const onContextLost = (event: Event): void => {
+      event.preventDefault()
+      glRef.current?.renderer?.dispose()
+      glRef.current = { element, renderer: null, lost: true }
+    }
+    const onContextRestored = (): void => {
+      glRef.current = null
+      drawGpuFrame()
+    }
+    let lastWidth = element.clientWidth
+    let lastHeight = element.clientHeight
+    const resizeObserver = typeof ResizeObserver === 'function'
+      ? new ResizeObserver(() => {
+        if (element.clientWidth === lastWidth && element.clientHeight === lastHeight) return
+        lastWidth = element.clientWidth
+        lastHeight = element.clientHeight
+        drawGpuFrame()
+      })
+      : null
+    element.addEventListener('webglcontextlost', onContextLost)
+    element.addEventListener('webglcontextrestored', onContextRestored)
+    resizeObserver?.observe(element)
+    return () => {
+      element.removeEventListener('webglcontextlost', onContextLost)
+      element.removeEventListener('webglcontextrestored', onContextRestored)
+      resizeObserver?.disconnect()
+      glRef.current?.renderer?.dispose()
+      glRef.current = null
+    }
   }, [gpuShader])
+
+  useEffect(() => {
+    if (!gpuShader) return
+    const outVideo = rangeDirection ? null : outgoingVideoRef?.current
+    const inVideo = incomingVideoRef?.current
+    outVideo?.addEventListener('seeked', drawGpuFrame)
+    outVideo?.addEventListener('loadeddata', drawGpuFrame)
+    inVideo?.addEventListener('seeked', drawGpuFrame)
+    inVideo?.addEventListener('loadeddata', drawGpuFrame)
+    return () => {
+      outVideo?.removeEventListener('seeked', drawGpuFrame)
+      outVideo?.removeEventListener('loadeddata', drawGpuFrame)
+      inVideo?.removeEventListener('seeked', drawGpuFrame)
+      inVideo?.removeEventListener('loadeddata', drawGpuFrame)
+    }
+  }, [gpuShader, rangeDirection, outgoingVideoRef, incomingVideoRef])
 
   useEffect(() => {
     if (!active || !effect) return
@@ -252,53 +333,7 @@ export function TransitionOverlayCanvas({ preview, rangeTransition, canvas, outg
       context.putImageData(image, 0, 0)
       return
     }
-    if (!isGpuTransitionEffect(effect)) return
-    const canvasSize = { width: canvas.width, height: canvas.height }
-    const drawShader = (): void => {
-      if (glRef.current?.element !== element) {
-        glRef.current?.renderer?.dispose()
-        glRef.current = { element, renderer: createWebGlTransitionRenderer(element) }
-      }
-      // If WebGL is unavailable, leave the overlay transparent so the CSS transition underneath stays visible.
-      glRef.current.renderer?.render({
-        effect,
-        progress,
-        canvas: canvasSize,
-        fit,
-        shortPosition,
-        outgoing: rangeDirection === 'in' ? 'black' : (rangeDirection === 'out' ? incomingVideoRef : outgoingVideoRef)?.current ?? null,
-        incoming: rangeDirection === 'out' ? 'black' : incomingVideoRef?.current ?? null
-      })
-    }
-    drawShader()
-    const onContextLost = (event: Event): void => {
-      event.preventDefault()
-      glRef.current?.renderer?.dispose()
-      glRef.current = null
-    }
-    const onContextRestored = (): void => {
-      glRef.current = null
-      drawShader()
-    }
-    element.addEventListener('webglcontextlost', onContextLost)
-    element.addEventListener('webglcontextrestored', onContextRestored)
-    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(drawShader) : null
-    resizeObserver?.observe(element)
-    const outVideo = rangeDirection ? null : outgoingVideoRef?.current
-    const inVideo = incomingVideoRef?.current
-    outVideo?.addEventListener('seeked', drawShader)
-    outVideo?.addEventListener('loadeddata', drawShader)
-    inVideo?.addEventListener('seeked', drawShader)
-    inVideo?.addEventListener('loadeddata', drawShader)
-    return () => {
-      element.removeEventListener('webglcontextlost', onContextLost)
-      element.removeEventListener('webglcontextrestored', onContextRestored)
-      resizeObserver?.disconnect()
-      outVideo?.removeEventListener('seeked', drawShader)
-      outVideo?.removeEventListener('loadeddata', drawShader)
-      inVideo?.removeEventListener('seeked', drawShader)
-      inVideo?.removeEventListener('loadeddata', drawShader)
-    }
+    if (isGpuTransitionEffect(effect)) drawGpuFrame()
   }, [active, effect, progress, rangeDirection, width, height, canvas.width, canvas.height, fit, outgoingVideoRef, incomingVideoRef, shortPosition])
 
   const blackVeil = !preview && rangeTransition?.blackVeilStyle

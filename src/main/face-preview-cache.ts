@@ -4,7 +4,9 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { ExportRequest } from '../types'
 import { focusZoomDefaultTransitionDuration } from '../focus-zoom'
+import { isBuiltinAvatarPhoto } from '../avatar-types'
 import { timelineDuration } from '../segment-time'
+import { defaultAvatarAssetPaths } from './avatar-ipc'
 import { ffmpegPath } from './binaries'
 import { STRIP_METADATA_ARGS } from './export-bitrate'
 import { requireFacePack } from './face-pack'
@@ -62,7 +64,13 @@ function requestPaths(request: ExportRequest, pack: { executable: string; catalo
   const sourcePaths = request.sources.map((source) => source.metadata.path)
   const overlayPaths = request.overlays
     .filter((overlay) => overlay.type !== 'text')
-    .map((overlay) => overlay.path)
+    .flatMap((overlay) => {
+      if (overlay.type === 'avatar') {
+        const photoPath = isBuiltinAvatarPhoto(overlay.path) ? defaultAvatarAssetPaths().photoPath : overlay.path
+        return overlay.renderedVideoPath ? [photoPath, overlay.renderedVideoPath] : [photoPath]
+      }
+      return [overlay.path]
+    })
   const packDirectory = dirname(pack.executable)
   const worker = basename(pack.executable)
   return [...new Set([

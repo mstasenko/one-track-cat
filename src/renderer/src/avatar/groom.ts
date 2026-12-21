@@ -1,0 +1,80 @@
+import type { Mesh } from './mesh'
+
+// Deterministic tapered guard hairs grow from the animated mesh. Barycentric
+// sampling keeps the hair roots attached through blinks and head turns.
+export function comb(m: Mesh, density = 1, extra: readonly (readonly [number, number])[] = []): void {
+  const a = m.vertices
+  const idx = m.indices
+  let seed = 73453
+  let saved = seed
+  let range = 0
+  const random = (): number => (((seed = (Math.imul(seed, 1664525) + 1013904223) | 0)) >>> 0) / 4294967296
+  for (let i = 0; i < m.fur; i += 6) {
+    // Extra palm and neck rows must not reshuffle guard hairs on the face.
+    if (i === extra[range]?.[1]) {
+      seed = saved
+      range += 1
+    }
+    if (i === extra[range]?.[0]) saved = seed
+    const A = (idx[i] ?? 0) * 16
+    const B = (idx[i + 1] ?? 0) * 16
+    const C = (idx[i + 2] ?? 0) * 16
+    const u = random()
+    const v = random() * (1 - u)
+    const w = 1 - u - v
+    const sample = (k: number): number => u * (a[A + k] ?? 0) + v * (a[B + k] ?? 0) + w * (a[C + k] ?? 0)
+    const nz = sample(5)
+    const h = sample(12)
+    const j = sample(13)
+    const k = sample(14)
+    const l = Math.sqrt(h * h + j * j + k * k)
+    const length = 0.65 + 0.83 * random()
+    const twist = (random() - 0.5) * 0.64
+    const shine = random()
+    const width = 0.31 + random() * 0.51
+    if (l < 2 || nz < -0.36 || shine < 1 - density * (nz > 0.42 ? 0.64 : 1)) continue
+    const nx = sample(3)
+    const ny = sample(4)
+    const x = sample(0)
+    const y = sample(1)
+    const z = sample(2)
+    const tip = length * (0.59 + 0.38 * (1 - nz))
+    const dx = (h - twist * j) * length + l * nx * tip
+    const dy = (j + twist * h) * length + l * ny * tip
+    const dz = k * length + l * nz * tip
+    const f = width / (Math.hypot(dx, dy) + 0.001)
+    const X = dy * f
+    const Y = -dx * f
+    // All three corners carry the same root UV, shade and pigment.
+    const U = sample(6)
+    const V = sample(7)
+    const shade = sample(15)
+    const red = sample(8)
+    const green = sample(9)
+    const blue = sample(10)
+    const material = a[A + 11] ?? 0
+    const n = m.n
+    for (let p = 0; p < 3; p += 1) {
+      const o = m.n++ * 16
+      const sign = p === 0 ? 1 : -1
+      a[o] = x + (p === 2 ? dx : X * sign)
+      a[o + 1] = y + (p === 2 ? dy : Y * sign)
+      a[o + 2] = z + (p === 2 ? dz : 0.55)
+      a[o + 3] = nx
+      a[o + 4] = ny
+      a[o + 5] = nz
+      a[o + 6] = U
+      a[o + 7] = V
+      a[o + 8] = shine
+      a[o + 9] = p === 2 ? 1 : 0
+      a[o + 10] = shade
+      a[o + 11] = 8
+      // A guard carries its own root pigment wherever the portrait fades out.
+      a[o + 12] = red
+      a[o + 13] = green
+      a[o + 14] = blue
+      a[o + 15] = material
+      idx[m.count++] = n + p
+    }
+  }
+}

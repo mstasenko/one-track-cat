@@ -155,7 +155,7 @@ async function openSelectedFaceBlur(page: Page): Promise<void> {
   await seekTimeline(page, 0.5)
   await click(page.getByRole('button', { name: 'Blur faces', exact: true }))
   await expect(page.locator('.face-blur-menu')).toBeVisible()
-  await expect(page.locator('.face-blur-scope')).toContainText('selected range')
+  await expect(page.getByRole('button', { name: 'Apply face blur', exact: true })).toBeEnabled()
 }
 
 async function applyEditedSettings(page: Page): Promise<void> {

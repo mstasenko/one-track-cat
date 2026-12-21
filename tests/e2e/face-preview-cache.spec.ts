@@ -62,7 +62,7 @@ async function openSelectedFaceBlur(page: Page): Promise<void> {
   await seekTimeline(page, 0.5)
   await click(page.getByRole('button', { name: 'Blur faces', exact: true }))
   await expect(page.locator('.face-blur-menu')).toBeVisible()
-  await expect(page.locator('.face-blur-scope')).toContainText('selected range')
+  await expect(page.getByRole('button', { name: 'Apply face blur', exact: true })).toBeEnabled()
 }
 
 async function waitForVideoData(video: Locator): Promise<void> {
@@ -181,7 +181,8 @@ test('Restore two separate face ranges', async () => {
     await seekTimeline(firstPage, 0.9)
     await click(firstPage.locator('.face-blur-menu').getByRole('button', { name: '← Back', exact: true }))
     await click(firstPage.getByRole('button', { name: 'Blur faces', exact: true }))
-    await expect(firstPage.locator('.face-blur-scope')).toContainText('selected range')
+    await expect(firstPage.locator('.face-blur-menu')).toBeVisible()
+    await expect(firstPage.getByRole('button', { name: 'Apply face blur', exact: true })).toBeEnabled()
     await click(firstPage.getByRole('button', { name: 'Apply face blur', exact: true }))
     const secondSource = await waitForRenderedUrl(firstPage)
     const secondPath = mediaPath(secondSource)

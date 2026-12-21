@@ -129,6 +129,7 @@ function SidePanel({ store, session, selected, selectedFaceBlur, duration, expor
               category={assetCategory}
               onCategory={setAssetCategory}
               onText={() => { setAssetCategory(null); store.addText() }}
+              onAvatar={() => { setAssetCategory(null); void store.addAvatar() }}
               onNew={() => { setAssetCategory(null); void store.addExternalMedia() }}
               onInsert={(transitions) => void store.insertVideo(transitions)}
               onAsset={(asset) => void store.addAsset(asset)}
@@ -202,10 +203,12 @@ export function EditorWorkspace({
   const [focusTransitionDuration, setFocusTransitionDuration] = useState(focusZoomDefaultTransitionDuration)
   const [focusMode, setFocusMode] = useState<FocusZoomMode>('frame')
   const selectOverlay = (id: string | null): void => {
+    setFocusPicking(null)
     onSelectFaceBlur(null)
     store.selectOverlay(id)
   }
   const seek = (time: number): void => {
+    setFocusPicking(null)
     onSelectFaceBlur(null)
     onPlayingChange(false)
     // Only an intentional seek to another section leaves Re-voice editing.

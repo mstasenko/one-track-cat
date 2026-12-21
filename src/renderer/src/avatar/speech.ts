@@ -1,0 +1,499 @@
+import type { AvatarAiSpeechTrack, AvatarSettings, AvatarSpeechRawFrame, AvatarSwearSpan } from '@shared/types'
+import { directions, react, selectTurns, type DirectionKey, type ScheduledReaction, type TurnEvent } from './direction'
+import { aiVoiceSpans, collectReactionEvidence, mergeSpans, scheduleReactions, type TimeSpan } from './reactions'
+import { elem, mix, num, sat, smooth, bell, sin, cos, PI, abs, max, min, sqrt } from './mesh'
+import type { GameController } from './gaming'
+import type { AvatarPose, GameControlPose } from './types'
+
+const sum = (a: readonly number[]): number => a.reduce((s, x) => s + x, 0)
+const quantile = (a: readonly number[], q: number): number => a.slice().sort((x, y) => x - y)[Math.floor(q * a.length)] ?? 0
+
+export interface SpeechFrame {
+  time: number
+  energy: number
+  f0: number
+  bands: [number, number, number, number, number, number]
+  level: number
+  onset: number
+  accent: number
+  seal: boolean
+  round: number
+  spread: number
+  open: number
+  speech: number
+  tone: number
+  jaw: number
+  bright: number
+  focus: number
+  power: number
+  rate: number
+  lift: number
+}
+
+export interface SpeechAnalysis {
+  frames: SpeechFrame[]
+  median: number
+  high: number
+  floor: number
+  ref: number
+}
+
+const emptyFrame: SpeechFrame = {
+  time: 0, energy: 0, f0: 0, bands: [0, 0, 0, 0, 0, 0],
+  level: 0, onset: 0, accent: 0, seal: true, round: 0, spread: 0, open: 0,
+  speech: 0, tone: 0, jaw: 0, bright: 0, focus: 0, power: 0, rate: 0, lift: 0
+}
+
+function spectrum(samples: Float32Array | readonly number[], start: number, rate: number): [number, number, number, number, number, number] {
+  const n = 512
+  const re = new Float64Array(n)
+  const im = new Float64Array(n)
+  for (let i = 0, j = 0; i < n; i += 1) {
+    re[j] = (samples[start + i] ?? 0) * (0.5 - 0.5 * cos(2 * PI * i / n))
+    let b = n >> 1
+    for (; j & b; b >>= 1) j ^= b
+    j |= b
+  }
+  for (let w = 2; w <= n; w *= 2) {
+    for (let k = 0; k < w / 2; k += 1) {
+      const a = cos(2 * PI * k / w)
+      const b = -sin(2 * PI * k / w)
+      for (let i = k; i < n; i += w) {
+        const j = i + w / 2
+        const r = a * num(re, j) - b * num(im, j)
+        const s = b * num(re, j) + a * num(im, j)
+        re[j] = num(re, i) - r
+        im[j] = num(im, i) - s
+        re[i] = num(re, i) + r
+        im[i] = num(im, i) + s
+      }
+    }
+  }
+  const bands: [number, number, number, number, number, number] = [0, 0, 0, 0, 0, 0]
+  for (let i = 2; i < n / 2; i += 1) {
+    const hz = i * rate / n
+    const bucket = hz < 335 ? 0 : hz < 580 ? 1 : hz < 1040 ? 2 : hz < 1600 ? 3 : hz < 3100 ? 4 : 5
+    bands[bucket] = num(bands, bucket) + num(re, i) ** 2 + num(im, i) ** 2
+  }
+  return [sqrt(bands[0]), sqrt(bands[1]), sqrt(bands[2]), sqrt(bands[3]), sqrt(bands[4]), sqrt(bands[5])]
+}
+
+function pitch(samples: Float32Array | readonly number[], center: number, rate: number): number {
+  const span = Math.round(rate * 0.03)
+  const lo = Math.floor(rate / 475)
+  const hi = Math.floor(rate / 73)
+  const corr = new Float32Array(hi + 1)
+  const start = center - (span >> 1)
+  let peak = 0
+  let lag = 0
+  for (let k = lo; k <= hi; k += 1) {
+    let xy = 0
+    let xx = 0
+    let yy = 0
+    for (let i = start; i < start + span; i += 2) {
+      const x = samples[i] ?? 0
+      const y = samples[i + k] ?? 0
+      xy += x * y
+      xx += x * x
+      yy += y * y
+    }
+    corr[k] = xy / sqrt(xx * yy + 1e-10)
+    const prev = num(corr, k - 1)
+    if (k > lo + 1 && prev > num(corr, k) && prev > num(corr, k - 2) && prev - 0.00115 * k > peak) {
+      peak = prev - 0.00115 * k
+      lag = k - 1
+    }
+  }
+  return peak > 0.29 && lag > 0 ? rate / lag : 0
+}
+
+export function extractRawSpeechFrames(samples: Float32Array | readonly number[], rate = 16000): AvatarSpeechRawFrame[] {
+  const frames: AvatarSpeechRawFrame[] = []
+  const count = Math.max(1, Math.floor((samples.length / Math.max(1, rate)) * 100 - 1e-6) + 1)
+  for (let i = 0; i < count; i += 1) {
+    const center = Math.round(i * rate / 100)
+    const bands = spectrum(samples, center - 256, rate)
+    const energy = Math.hypot(...bands)
+    const norm = sum(bands) + 0.0001
+    // Skip expensive autocorrelation pitch search on silent frames.
+    const f0 = energy > 0.005 ? pitch(samples, center, rate) : 0
+    frames.push({
+      time: i / 100,
+      energy,
+      f0,
+      bands: [bands[0] / norm, bands[1] / norm, bands[2] / norm, bands[3] / norm, bands[4] / norm, bands[5] / norm]
+    })
+  }
+  return frames
+}
+
+export function analyzeRawSpeechFrames(rawFrames: readonly AvatarSpeechRawFrame[]): SpeechAnalysis {
+  const frames: SpeechFrame[] = rawFrames.length > 0
+    ? rawFrames.map((raw) => ({
+      ...emptyFrame,
+      time: raw.time,
+      energy: raw.energy,
+      f0: raw.f0,
+      bands: [...raw.bands] as [number, number, number, number, number, number]
+    }))
+    : [{ ...emptyFrame }]
+  const ref = quantile(frames.map((f) => f.energy), 0.95)
+  const floor = quantile(frames.map((f) => f.energy), 0.07)
+  const voiced = frames.filter((f) => f.energy > 0.17 * ref && f.f0 > 0).map((f) => f.f0)
+  const median = quantile(voiced, 0.5) || 160
+  const high = max(median + 42, quantile(voiced, 0.96))
+  const at = (i: number): SpeechFrame => elem(frames, max(0, min(frames.length - 1, i)), emptyFrame)
+  const safeRef = max(ref, 0.005)
+  // Guarantee strictly increasing speech gate thresholds so continuous audio cannot invert smooth().
+  const gateLo = min(0.14, max(floor * 0.96 / safeRef, 0.043))
+  const gateHi = max(gateLo + 0.06, 0.19)
+  for (const [i, f] of frames.entries()) {
+    const [bass, low, mid, back, front, hiss] = f.bands
+    f.level = f.energy / safeRef
+    f.onset = sat((f.energy - at(i - 5).energy) / safeRef * 1.45)
+    f.accent = sat((f.f0 - median) / (high - median))
+    const gate = smooth(gateLo, gateHi, f.level)
+    const nasal = smooth(0.56, 0.86, bass) * (1 - smooth(0.26, 0.6, f.level))
+    const oo = smooth(0.32, 0.68, low + back + 0.32 * bass - 1.38 * front - 0.67 * mid)
+    const ee = smooth(0.035, 0.26, front - 0.34 * back + 0.07 * low)
+    f.seal = ref < 0.0005 || gate < 0.15 || nasal > 0.88
+    f.round = gate * oo
+    f.spread = gate * ee * (1 - oo)
+    f.open = gate * (1 - nasal) * (0.13 + 0.56 * smooth(0.05, 0.93, f.level) + 0.33 * smooth(0.07, 0.44, mid)) * (1 - 0.71 * hiss) * (1 - 0.22 * ee)
+  }
+  return { frames, median, high, floor: floor / safeRef, ref }
+}
+
+export function analyzeSpeech(samples: Float32Array | readonly number[], rate = 16000): SpeechAnalysis {
+  return analyzeRawSpeechFrames(extractRawSpeechFrames(samples, rate))
+}
+
+interface DetectedEvents {
+  beats: number[]
+  rests: { start: number; end: number }[]
+  cheers: number[]
+  blinks: number[]
+  spikes: number[]
+  accents: number[]
+  anchors: { start: number; end: number }[]
+}
+
+function scoreVoiceFrames(
+  f: SpeechFrame[],
+  at: (i: number) => SpeechFrame,
+  median: number,
+  high: number
+): { beats: number[]; rests: { start: number; end: number }[] } {
+  let lastBeat = -30
+  let quiet = 0
+  const beats: number[] = []
+  const rests: { start: number; end: number }[] = []
+  for (let i = 0; i < f.length; i += 1) {
+    const v = at(i)
+    const [low, bass, mid, , front, hiss] = v.bands
+    const voice = v.level * (1 - 0.94 * smooth(0.4, 0.85, low) - 0.68 * hiss)
+    v.speech = smooth(0.066, 0.245, voice)
+    v.tone = v.f0 > median * 0.71 && v.level > 0.10 ? v.accent : 0
+    if (voice < 0.065) quiet += 1
+    else if (v.speech > 0.36) {
+      if (quiet >= 9) rests.push({ start: i - quiet, end: i })
+      quiet = 0
+    }
+    v.jaw = v.open * (0.18 + 0.82 * smooth(0.038, 0.22, voice)) * (1 - 0.52 * smooth(0.46, 0.72, low))
+    v.round = max(v.round, v.speech * smooth(0.46, 0.75, low + bass - 1.8 * front - 0.38 * mid - 2 * hiss) * 0.72)
+    if (v.seal || voice < 0.048) v.jaw = 0
+    const strong = v.level > 0.24 && v.speech > 0.4
+    if (strong && v.onset > 0.22 && i - lastBeat >= 10) {
+      beats.push(i)
+      lastBeat = i
+    }
+    v.bright = strong ? smooth(median, high, v.f0) * min(1, v.level * 1.32) : 0
+    v.focus = strong && v.f0 > 0 && v.f0 < median * 0.99 ? 1 : 0
+    v.power = min(1, voice)
+  }
+  return { beats, rests }
+}
+
+function detectEvents(f: SpeechFrame[], median: number, high: number): DetectedEvents {
+  const at = (i: number): SpeechFrame => elem(f, max(0, min(f.length - 1, i)), emptyFrame)
+  const mean = (i: number, r: number, k: 'bright' | 'power'): number => {
+    let x = 0
+    for (let j = i - r; j <= i + r; j += 1) x += at(j)[k]
+    return x / (2 * r + 1)
+  }
+  const { beats, rests } = scoreVoiceFrames(f, at, median, high)
+  const peaks: number[] = []
+  for (let i = 8; i < f.length - 8; i += 1) {
+    const v = at(i)
+    v.rate = beats.filter((b) => abs(b - i) < 45).length / 9
+    v.lift = mean(i, 12, 'bright') * (0.68 + 0.44 * mean(i, 12, 'power')) * (1 - 0.22 * v.rate)
+    v.lift *= 1 + 0.32 * Number(rests.some((r) => i > r.end && i < r.end + 37))
+    if (v.lift > 0.19) peaks.push(i)
+  }
+  const cheers: number[] = []
+  const sortedPeaks = peaks.sort((a, b) => at(b).lift - at(a).lift)
+  const topLift = sortedPeaks.length > 0 ? at(num(sortedPeaks, 0)).lift : 0
+  for (const i of sortedPeaks) {
+    if (cheers.every((k) => abs(k - i) > 86) && at(i).lift > 0.66 * topLift) cheers.push(i)
+  }
+  const blinks = rests.filter((r) => r.end - r.start > 24).map((r) => r.start + 9)
+  for (const b of beats) {
+    if (blinks.every((i) => abs(i - b) > 210) && cheers.every((i) => abs(i - b) > 50)) blinks.push(b + 4)
+  }
+  for (let t = 180; t < f.length; t += 340) {
+    if (blinks.every((i) => abs(i - t) > 150)) blinks.push(t)
+  }
+  const anchors = rests.filter((r) => r.end - r.start >= 13)
+  const spikes = [...cheers]
+  for (const i of beats) {
+    if (at(i).onset > 0.77 && at(i).level > 0.87 && at(i).tone > 0.35 && spikes.every((k) => abs(i - k) > 55)) spikes.push(i)
+  }
+  const accents = beats.filter((b, j) => j === 0 || b - num(beats, j - 1) > 18 || at(b).onset > 0.7)
+  return { beats, rests, cheers, blinks, spikes, accents, anchors }
+}
+
+function collectExclamationTurns(
+  f: SpeechFrame[],
+  cheers: readonly number[],
+  rests: readonly { start: number; end: number }[],
+  controls: (t: number) => Partial<GameControlPose>
+): TurnEvent[] {
+  const events: TurnEvent[] = []
+  for (const i of cheers) {
+    const frame = elem(f, i, emptyFrame)
+    if (frame.lift < 0.82 || !rests.some((r) => r.end - r.start >= 20 && i >= r.end && i - r.end <= 32)) continue
+    const burst = f.slice(max(0, i - 12), i + 13)
+    if (!burst.some((v) => v.level > 1.3 && v.energy > 18 && v.onset > 0.82 && v.tone > 0.65)) continue
+    if (burst.filter((v) => v.tone > 0.65 && v.power > 0.45).length < 15) continue
+    const time = i / 100
+    const mouseX = controls(time).mouseX ?? 0
+    events.push({ time, kind: 'exclamation', yaw: 58 * Math.sign(mouseX !== 0 ? mouseX : 1) })
+  }
+  return events
+}
+
+export interface AvatarPerformance {
+  frames: SpeechFrame[]
+  turns: TurnEvent[]
+  reactions: ScheduledReaction[]
+  pose: (t: number) => Partial<AvatarPose>
+}
+
+export interface AvatarPerformanceOptions {
+  swearSpans?: readonly AvatarSwearSpan[]
+  aiTrack?: AvatarAiSpeechTrack
+}
+
+/** Smooth snappy-attack (110 ms), hold (+450 ms), and gentle release (320 ms) envelope for paw-over-mouth. */
+export function coverEnvelope(
+  swearSpans: readonly TimeSpan[] | undefined = []
+): (t: number, game?: Partial<GameControlPose>, controls?: (t: number) => Partial<GameControlPose>) => number {
+  const spans: { start: number; end: number }[] = []
+  const valid = swearSpans.filter(
+    (s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.start >= 0 && s.end > s.start
+  )
+  for (const { start, end } of [...valid].sort((a, b) => a.start - b.start)) {
+    const last = spans[spans.length - 1]
+    if (last && start <= last.end + 0.6) last.end = max(last.end, end)
+    else spans.push({ start, end })
+  }
+  return (t, game, controls): number => {
+    let cover = 0
+    for (const { start, end } of spans) {
+      if (t < start) break
+      if (t >= end + 0.97) continue
+      const attack = smooth(0, 0.11, t - start)
+      const release = smooth(0.45, 0.77, t - end)
+      cover += (1 - cover) * attack * (1 - release)
+      // Keep the unattended mouse where the paw left it; rejoin smoothly after landing.
+      if (game && controls && game.mouseX !== undefined) {
+        const anchor = controls(start)
+        const resume = smooth(0.77, 0.97, t - end)
+        game.mouseX = mix(anchor.mouseX ?? 0, game.mouseX, resume)
+        game.mouseY = mix(anchor.mouseY ?? 0, game.mouseY ?? 0, resume)
+        game.bank = mix(anchor.bank ?? 0, game.bank ?? 0, resume)
+        game.click = (game.click ?? 0) * (1 - attack + resume)
+      }
+    }
+    return cover
+  }
+}
+
+export function sampleCoverMouth(spans: readonly AvatarSwearSpan[] | undefined, t: number): number {
+  return coverEnvelope(spans)(t)
+}
+
+function blendAiSpeechPose(
+  base: { open: number; spread: number; round: number; hype: number; sass: number; brow: number; bounce: number },
+  aiTrack: AvatarAiSpeechTrack | undefined,
+  t: number
+): { open: number; spread: number; round: number; hype: number; sass: number; brow: number; bounce: number } {
+  if (!aiTrack || aiTrack.vad.length === 0) return base
+  const idx = max(0, min(aiTrack.vad.length - 1, Math.round(t * aiTrack.frameRate)))
+  const vad = num(aiTrack.vad, idx)
+  const vadGate = smooth(0.22, 0.50, vad)
+  const seal = num(aiTrack.seal, idx)
+  const aiOpen = num(aiTrack.open, idx)
+  const aiSpread = num(aiTrack.spread, idx)
+  const aiRound = num(aiTrack.round, idx)
+  const hap = num(aiTrack.hap, idx)
+  const ang = num(aiTrack.ang, idx)
+  const sad = num(aiTrack.sad, idx)
+  const calm = 1 - 0.30 * sad * vadGate
+  // Hard bilabial seal override beats DSP/hype so /p b m/ closures always meet cleanly.
+  const sealed = seal >= 0.55 || vadGate < 0.05
+  const open = sealed ? 0 : sat((0.65 * aiOpen + 0.35 * base.open) * vadGate)
+  const spread = sealed ? 0 : sat((0.65 * aiSpread + 0.35 * base.spread) * vadGate)
+  const round = sealed ? 0 : sat((0.65 * aiRound + 0.35 * base.round) * vadGate)
+  return {
+    open,
+    spread,
+    round,
+    hype: sat((base.hype + 0.25 * hap * vadGate) * calm),
+    sass: sat(base.sass + 0.25 * ang * vadGate),
+    brow: base.brow + 0.18 * ang * vadGate - 0.14 * sad * vadGate,
+    bounce: base.bounce * calm
+  }
+}
+
+export function performFromRawFrames(
+  rawFrames: readonly AvatarSpeechRawFrame[],
+  controls: GameController | ((t: number) => Partial<GameControlPose>) = () => ({}),
+  score?: readonly DirectionKey[],
+  options: AvatarPerformanceOptions = {}
+): AvatarPerformance {
+  // Remove other voices before DSP calibration, event detection and reaction scheduling.
+  const track = options.aiTrack
+  const mainVoice = track?.mainVoice
+  const analysis = analyzeRawSpeechFrames(track && mainVoice?.length ? rawFrames.map((frame) => {
+    const idx = min(mainVoice.length - 1, max(0, Math.round(frame.time * track.frameRate)))
+    const gain = mainVoice[idx] ?? 1
+    return gain >= 1 ? frame : { ...frame, energy: frame.energy * gain, f0: gain ? frame.f0 : 0 }
+  }) : rawFrames)
+  const { frames: f, median, high } = analysis
+  const { rests, cheers, blinks, spikes, accents, anchors } = detectEvents(f, median, high)
+  const at = (i: number): SpeechFrame => elem(f, max(0, min(f.length - 1, i)), emptyFrame)
+  const mean = (i: number, r: number, k: 'speech' | 'jaw' | 'spread' | 'round' | 'tone' | 'focus' | 'power'): number => {
+    let x = 0
+    for (let j = i - r; j <= i + r; j += 1) x += at(j)[k]
+    return x / (2 * r + 1)
+  }
+  const cameraTurns = 'events' in controls ? controls.events : []
+  const turns = selectTurns([...cameraTurns, ...collectExclamationTurns(f, cheers, rests, controls)])
+  // Neutral in silence — only genuine speech anchors introduce head-pose phrases.
+  const keys: readonly DirectionKey[] = score ?? [
+    [0, 0, 0, 0, 0, 0],
+    ...anchors.map(({ end }): DirectionKey => {
+      const tone = mean(end + 10, 10, 'tone')
+      const power = mean(end + 10, 10, 'power')
+      const mouseX = controls(end / 100).mouseX ?? 0
+      const cue = mouseX !== 0 ? mouseX : tone - 0.35
+      const side = Math.sign(cue !== 0 ? cue : 1)
+      return [end / 100 - 0.09, 0.28 + 0.18 * power, side * (5 + 13 * power), 4 - 10 * tone, side * (2 + 5 * tone), tone]
+    })
+  ]
+  const direct = directions(keys, turns)
+  const mergedSwears = mergeSpans(options.swearSpans)
+  const coverAt = coverEnvelope(mergedSwears)
+  const signals = collectReactionEvidence(f, controls, f.length / 100)
+  const scheduledReactions = scheduleReactions(signals, mergedSwears, aiVoiceSpans(options.aiTrack), turns)
+  const longRestEnds = rests.filter((r) => r.end - r.start > 21).map((r) => r.end)
+  const anchorEnds = anchors.map((r) => r.end)
+
+  function pose(t: number): Partial<AvatarPose> {
+    const i = Math.round(100 * t)
+    const v = at(i + 2)
+    const pulse = (centers: readonly number[], width: number, lag = 0): number =>
+      centers.reduce((a, b) => max(a, bell((i - b - lag) / width)), 0)
+    const game = { ...controls(t) }
+    const coverMouth = coverAt(t, game, controls)
+    const snap = (lag: number, width: number): number =>
+      spikes.reduce((p, b) => max(p, bell((100 * t - b - lag) / (100 * t < b + lag ? 5 : width))), 0)
+    const exclaim = snap(-2, 12)
+    const hype = max(exclaim, pulse(cheers, 19, -1) * 0.82)
+    const wow = pulse(longRestEnds, 16, 3) * (1 - hype)
+    const beat = pulse(accents, 9, 8)
+    const sass = sat(mean(i, 26, 'focus') * 1.7 + 0.38 * (at(i).rate || 0) - 0.15) * (1 - hype) * (1 - wow)
+    const blink = (k: number): number => blinks.reduce((best, b) => max(best, bell((i - b - k) / (i < b + k ? 3.3 : 5.1))), 0)
+    const open = v.jaw < 0.055 || v.seal ? 0 : sat(0.46 * v.jaw + 0.36 * mean(i + 2, 2, 'jaw') + 0.18 * mean(i + 2, 4, 'jaw') + 0.12 * hype)
+    const spread = sat(mean(i + 2, 3, 'spread') * 1.64 + 0.36 * hype)
+    const round = sat(mean(i + 2, 3, 'round') * 1.88)
+    const rawBrow = mean(i, 8, 'tone') * 0.64 + 0.16 * beat + exclaim
+    const rawBounce = 0.78 * snap(1, 15) + 0.18 * beat + 0.23 * wow
+    const fused = blendAiSpeechPose({ open, spread, round, hype, sass, brow: rawBrow, bounce: rawBounce }, options.aiTrack, t)
+    const gesture = direct(t, game, beat, exclaim, fused.sass, coverAt)
+    // Let the embarrassed tuck take precedence over automatic nods.
+    gesture.pitch *= 1 - 0.8 * coverMouth
+    gesture.roll *= 1 - 0.8 * coverMouth
+    const q: Partial<AvatarPose> = {
+      hype: fused.hype,
+      wow,
+      sass: fused.sass,
+      open: fused.open,
+      spread: fused.spread,
+      round: fused.round,
+      ...game,
+      ...gesture,
+      coverMouth,
+      exclaim,
+      pupil: 0.29 * snap(1, 16) - 0.12 * snap(-8, 3),
+      blinkL: blink(0) * (1 - exclaim) * (1 - coverMouth),
+      blinkR: blink(1.6) * 0.99 * (1 - exclaim) * (1 - coverMouth),
+      earL: -0.55 * pulse(blinks, 6, 12) + 0.71 * snap(-3, 9),
+      earR: 0.3 * fused.sass + 0.46 * pulse(blinks, 8, -4) - 0.12 * beat + 0.84 * snap(-1, 9),
+      brow: fused.brow,
+      bounce: fused.bounce,
+      breath: 0.68 * pulse(anchorEnds, 22, -7) - 0.31 * mean(i, 25, 'power') + 0.12 * sin(t * 1.7)
+    }
+    return react(q, t, scheduledReactions.find((e) => e.time <= t && t < e.end))
+  }
+  return { frames: f, turns, reactions: scheduledReactions, pose }
+}
+
+export function perform(
+  samples: Float32Array | readonly number[],
+  rate = 16000,
+  controls: GameController | ((t: number) => Partial<GameControlPose>) = () => ({}),
+  score?: readonly DirectionKey[],
+  options: AvatarPerformanceOptions = {}
+): AvatarPerformance {
+  return performFromRawFrames(extractRawSpeechFrames(samples, rate), controls, score, options)
+}
+
+export function applyAvatarSettings(base: Partial<AvatarPose>, settings: AvatarSettings, time: number): Partial<AvatarPose> {
+  const expr = settings.expressionStrength
+  const head = settings.headMotion
+  const coverMouth = sat(base.coverMouth ?? 0)
+  const rawYaw = (base.yaw ?? 0) * head
+  return {
+    ...base,
+    hat: settings.hat,
+    glasses: settings.glasses,
+    neckwear: settings.neckwear,
+    desk: settings.desk,
+    lighting: settings.lighting,
+    time,
+    fluffScale: settings.fluffiness,
+    coverMouth,
+    yawn: sat((base.yawn ?? 0) * expr),
+    curious: sat((base.curious ?? 0) * expr),
+    expressionStrength: expr,
+    headMotion: head,
+    open: sat((base.open ?? 0) * Math.min(1.25, 0.4 + 0.6 * expr)),
+    spread: sat((base.spread ?? 0) * expr),
+    round: sat((base.round ?? 0) * expr),
+    hype: sat((base.hype ?? 0) * expr),
+    wow: sat((base.wow ?? 0) * expr),
+    sass: sat((base.sass ?? 0) * expr),
+    exclaim: sat((base.exclaim ?? 0) * expr),
+    brow: (base.brow ?? 0) * expr,
+    earL: (base.earL ?? 0) * expr,
+    earR: (base.earR ?? 0) * expr,
+    yaw: max(-90, min(90, rawYaw)),
+    pitch: (base.pitch ?? 0) * head,
+    roll: (base.roll ?? 0) * head,
+    follow: (base.follow ?? 0) * head,
+    bounce: (base.bounce ?? 0) * head,
+    crane: (base.crane ?? 0) * head
+  }
+}

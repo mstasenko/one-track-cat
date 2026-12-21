@@ -103,8 +103,11 @@ function addSegmentFilter(filters: string[], request: ExportRequest, segment: So
     const { fps } = request.canvas
     const scaleAndCrop = exportScaleAndCrop(request, outputStart)
     if (segment.kind === 'freeze') {
-      // Scale the still once before cloning it; tpad needs a known frame rate.
-      filters.push(`[${inputIndex}:v:0]trim=start=${seconds(segment.sourceTime)},setpts=PTS-STARTPTS,select='eq(n,0)',${scaleAndCrop},setsar=1,fps=${fps},tpad=stop_mode=clone:stop_duration=${seconds(videoDuration)},trim=duration=${seconds(videoDuration)},settb=AVTB,format=yuv420p[vseg${index}]`)
+      // Scale the still once before cloning it; for Shorts with reframing, clone first so output-time crop pans across the hold (M38).
+      const freezeChain = isShortCanvas(request.canvas)
+        ? `select='eq(n,0)',setsar=1,fps=${fps},tpad=stop_mode=clone:stop_duration=${seconds(videoDuration)},trim=duration=${seconds(videoDuration)},${scaleAndCrop}`
+        : `select='eq(n,0)',${scaleAndCrop},setsar=1,fps=${fps},tpad=stop_mode=clone:stop_duration=${seconds(videoDuration)},trim=duration=${seconds(videoDuration)}`
+      filters.push(`[${inputIndex}:v:0]trim=start=${seconds(segment.sourceTime)},setpts=PTS-STARTPTS,${freezeChain},settb=AVTB,format=yuv420p[vseg${index}]`)
       filters.push(`anullsrc=channel_layout=stereo:sample_rate=48000:d=${seconds(segment.duration)}[aseg${index}]`)
       videoSegments.push(`[vseg${index}]`)
       audioSegments.push(`[aseg${index}]`)

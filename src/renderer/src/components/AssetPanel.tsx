@@ -22,6 +22,7 @@ interface AssetPanelProps {
   category: AssetCategory | null
   onCategory: (category: AssetCategory | null) => void
   onText: () => void
+  onAvatar?: () => void
   onNew: () => void
   onInsert: (transitions: InsertTransitions) => void
   onAsset: (asset: AssetItem) => void
@@ -96,7 +97,7 @@ function HoverPreview({ asset }: { asset: AssetItem | null }): React.JSX.Element
   )
 }
 
-function AddMenu({ onCategory, onText, onNew, onInsert, onEffect, session, onReplay }: Pick<AssetPanelProps, 'onCategory' | 'onText' | 'onNew' | 'session' | 'onReplay'> & {
+function AddMenu({ onCategory, onText, onAvatar, onNew, onInsert, onEffect, session, onReplay }: Pick<AssetPanelProps, 'onCategory' | 'onText' | 'onAvatar' | 'onNew' | 'session' | 'onReplay'> & {
   onInsert: () => void
   onEffect: (effect: EffectView) => void
 }): React.JSX.Element {
@@ -124,6 +125,7 @@ function AddMenu({ onCategory, onText, onNew, onInsert, onEffect, session, onRep
         <button onClick={() => onCategory('video')}>Videos</button>
         <button onClick={() => onCategory('audio')}>Audio</button>
         <button onClick={onNew}>New</button>
+        {onAvatar && <button title="Add 3D Cat Avatar" onClick={onAvatar}>Avatar</button>}
       </div>
       <div className="panel-heading add-heading"><strong>Effects</strong></div>
       <div className="effect-add">
@@ -155,7 +157,15 @@ function speedLabel(rate: VideoSpeed): string {
   return `${rate}×`
 }
 
-function currentSpeed(session: EditSession): VideoSpeed {
+function currentSpeed(session: EditSession): VideoSpeed | null {
+  const range = deletionRange(session)
+  if (range) {
+    const rates = new Set(segmentsForOutputRange(session.segments, range[0], range[1])
+      .filter((segment) => !isFreezeSegment(segment))
+      .map(segmentPlaybackRate))
+    if (rates.size === 1) return [...rates][0] ?? null
+    if (rates.size > 1) return null
+  }
   const position = positionAtOutputTime(session.segments, session.playhead)
   return position ? segmentPlaybackRate(position.segment) : 1
 }
@@ -198,7 +208,6 @@ function FreezeOptions(props: Pick<AssetPanelProps, 'session' | 'onFreeze' | 'on
   return <section className="asset-panel effect-menu"><EffectHeading title="Freeze Frame" onBack={props.onBack} />
     <p className="empty-note">Holds the exact frame at the playhead.</p>
     <div className="effect-options">{freezeDurations.map((duration) => <button className={duration === 1 ? 'selected-effect' : undefined} disabled={transition || frozen} key={duration} onClick={() => props.onFreeze(duration)}>{duration}s</button>)}</div>
-    {frozen && <p className="empty-note">Use Undo to remove this freeze.</p>}
     {transition && <p className="empty-note">Move the playhead outside the transition to add a freeze frame.</p>}
   </section>
 }
@@ -224,10 +233,24 @@ export function AssetPanel(props: AssetPanelProps): React.JSX.Element {
     inCategory(asset, props.category) && asset.name.toLowerCase().includes(filter.toLowerCase())
   ), [props.assets, filter, props.category])
 
+  const stopPreview = (): void => {
+    preview.current?.pause()
+    preview.current = null
+    setPreviewing(null)
+  }
+
   useEffect(() => () => {
     preview.current?.pause()
     preview.current = null
   }, [])
+
+  useEffect(() => {
+    if (props.category !== 'audio') {
+      preview.current?.pause()
+      preview.current = null
+    }
+  }, [props.category])
+  const activePreview = props.category === 'audio' ? previewing : null
 
   const [previousFaceBlur, setPreviousFaceBlur] = useState(props.selectedFaceBlur)
   if (previousFaceBlur !== props.selectedFaceBlur) {
@@ -282,6 +305,7 @@ export function AssetPanel(props: AssetPanelProps): React.JSX.Element {
       canvas={props.session.canvas}
       playhead={props.session.playhead}
       totalDuration={timelineDuration(props.session.segments)}
+      segments={props.session.segments}
       onBack={() => setInserting(false)}
       onInsert={props.onInsert}
     />
@@ -291,6 +315,7 @@ export function AssetPanel(props: AssetPanelProps): React.JSX.Element {
     return <AddMenu
       onCategory={props.onCategory}
       onText={props.onText}
+      onAvatar={props.onAvatar}
       onNew={props.onNew}
       onInsert={() => setInserting(true)}
       onEffect={setEffect}
@@ -299,6 +324,7 @@ export function AssetPanel(props: AssetPanelProps): React.JSX.Element {
     />
   }
   const goBack = (): void => {
+    stopPreview()
     setFilter('')
     setHovered(null)
     props.onCategory(null)
@@ -309,7 +335,7 @@ export function AssetPanel(props: AssetPanelProps): React.JSX.Element {
       <AssetRow
         key={asset.path}
         asset={asset}
-        previewing={previewing === asset.path}
+        previewing={activePreview === asset.path}
         onPreview={() => void togglePreview(asset)}
         onAsset={() => props.onAsset(asset)}
         onHover={setHovered}

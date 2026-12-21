@@ -10,14 +10,16 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 })
 import { registerFileDialogs } from './file-dialogs'
 
-function setup(test: { video?: string; media?: string; output?: string } = {}) {
+function setup(test: { video?: string; media?: string; output?: string } = {}, readable: readonly string[] = []) {
   const directories = { open: '/videos', media: '/media', export: '/exports' }
-  const allowRead = vi.fn((path: string) => Promise.resolve(path))
+  const readableSet = new Set(readable)
+  const allowRead = vi.fn((path: string) => { readableSet.add(path); return Promise.resolve(path) })
   const allowWrite = vi.fn((path: string) => Promise.resolve(path))
-  registerFileDialogs(directories, { allowRead, allowWrite } as unknown as SessionPathRegistry, test)
+  const canRead = vi.fn((path: string) => readableSet.has(path))
+  registerFileDialogs(directories, { allowRead, allowWrite, canRead } as unknown as SessionPathRegistry, test)
   const handler = (name: string): ((event?: unknown, value?: unknown, destination?: unknown) => Promise<unknown>) =>
     mocks.handle.mock.calls.find(([channel]) => channel === name)?.[1] as (event?: unknown, value?: unknown, destination?: unknown) => Promise<unknown>
-  return { directories, allowRead, allowWrite, handler }
+  return { directories, allowRead, allowWrite, canRead, handler }
 }
 
 describe('file dialogs preserve authorized paths', () => {
@@ -45,10 +47,13 @@ describe('file dialogs preserve authorized paths', () => {
   })
 
   it('validates names and requested paths before granting write access', async () => {
-    const context = setup()
+    const context = setup({}, ['/videos/source.mp4'])
     await expect(context.handler('dialog:export-path')(undefined, '../bad.mp4', '/chosen')).rejects.toThrow('MP4 filename')
     await expect(context.handler('dialog:export-path')(undefined, 'clip.mp4', 12)).rejects.toThrow('Path')
-    expect(context.allowWrite).not.toHaveBeenCalled()
+    mocks.stat.mockResolvedValueOnce({ isDirectory: () => false })
+    await expect(context.handler('dialog:export-path')(undefined, 'clip.mp4', '/videos/source.mp4')).rejects.toThrow(/overwrite a source file/)
+    mocks.save.mockResolvedValueOnce({ filePath: '/videos/source.mp4' })
+    await expect(context.handler('dialog:export-path')(undefined, 'clip.mp4')).rejects.toThrow(/overwrite a source file/)
   })
 
   it('authorizes a saved path and leaves directory unchanged on cancellation', async () => {

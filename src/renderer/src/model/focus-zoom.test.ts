@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { focusZoomAmounts } from '@shared/types'
 import { circleDrawDuration, focusCircleGeometry, focusZoomAmountAtProgress, focusZoomDefaultTransitionDuration, focusZoomTransitionDuration, smoothstep } from '@shared/focus-zoom'
-import { addFocusZoom, focusCameraTransformAtTime, focusCropAtTime, removeFocusZoomFromRange } from './focus-zoom'
+import { addFocusZoom, focusCameraTransformAtTime, focusCropAtTime, mapFocusPickToSource, removeFocusZoomFromRange } from './focus-zoom'
 import { createSession, timelineDuration } from './timeline'
 import { timedRangesAfterRemoval } from './timed-ranges'
 import type { MediaMetadata } from '@shared/types'
@@ -116,5 +116,24 @@ describe('focus zoom', () => {
     expect(removeFocusZoomFromRange(added, 20, 21).focusZooms).toHaveLength(1)
     expect(removeFocusZoomFromRange(session, 0, 1).focusZooms).toEqual([])
     expect(focusCropAtTime({ id: 'zero', start: 1, duration: 0, zoom: 2, focusX: 0.5, focusY: 0.5 }, 1).zoom).toBe(2)
+  })
+
+  it('preserves unaffected outer pieces when replacing or removing a subrange', () => {
+    const session = addFocusZoom(createSession(source), 2, 8, 2, 0.5, 0.5)
+    const replaced = addFocusZoom(session, 4, 6, 3, 0.2, 0.8)
+    expect(replaced.focusZooms.map(({ start, duration, zoom }) => ({ start, duration, zoom }))).toEqual([
+      { start: 2, duration: 2, zoom: 2 },
+      { start: 4, duration: 2, zoom: 3 },
+      { start: 6, duration: 2, zoom: 2 }
+    ])
+    const removed = removeFocusZoomFromRange(session, 4, 6)
+    expect(removed.focusZooms.map(({ start, duration, zoom }) => ({ start, duration, zoom }))).toEqual([
+      { start: 2, duration: 2, zoom: 2 },
+      { start: 6, duration: 2, zoom: 2 }
+    ])
+    expect(mapFocusPickToSource(session.focusZooms, 5, 0.5, 0.5)).toEqual([0.5, 0.5])
+    const offCenter = addFocusZoom(createSession(source), 0, 10, 2, 0.25, 0.25)
+    expect(mapFocusPickToSource(offCenter.focusZooms, 5, 0.5, 0.5)).toEqual([0.25, 0.25])
+    expect(mapFocusPickToSource([], 5, 0.4, 0.6)).toEqual([0.4, 0.6])
   })
 })

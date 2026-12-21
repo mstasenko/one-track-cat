@@ -116,4 +116,26 @@ describe('speed edits', () => {
     expect(video(changed.segments[1]).transition).toBeUndefined()
     expect(() => parseSavedSession(savedSession(changed))).not.toThrow()
   })
+
+  it('remaps whole-video Avatar endpoints and trims tail-overflowing overlays on speed change', () => {
+    const edited = session([{ id: 's', sourceId: 'source', sourceStart: 0, sourceEnd: 10 }])
+    edited.overlays = [
+      {
+        id: 'av', type: 'avatar', name: 'Cat Avatar', path: 'builtin:tilly',
+        start: 0, duration: 10, x: 0.72, y: 0.56, width: 0.26, height: 0.42, opacity: 1, zIndex: 1,
+        avatar: {
+          hat: 'none', glasses: 'none', neckwear: 'none', desk: 'gaming', lighting: 'studio',
+          expressionStrength: 1, headMotion: 1, pawReactivity: 1, fluffiness: 1
+        }
+      },
+      { ...textOverlay('tail', 6), duration: 4 }
+    ]
+    const faster = applySpeedToOutputRange(edited, 0, 5, 2)
+    expect(timelineDuration(faster.segments)).toBe(7.5)
+    expect(faster.overlays[0]).toMatchObject({ start: 0, duration: 7.5 })
+    expect(faster.overlays[1]).toMatchObject({ start: 3.5, duration: 4 })
+    const slower = applySpeedToOutputRange(edited, 0, 5, 0.5)
+    expect(timelineDuration(slower.segments)).toBe(15)
+    expect(slower.overlays[0]).toMatchObject({ start: 0, duration: 15 })
+  })
 })

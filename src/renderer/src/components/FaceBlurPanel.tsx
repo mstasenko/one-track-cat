@@ -59,15 +59,6 @@ function FacePackNotice({ status }: { status: FacePackStatus | null }): React.JS
   )
 }
 
-function RangeSummary({ session, effect }: { session: EditSession; effect: FaceBlurEffect | null }): React.JSX.Element {
-  const selected = effect ? [effect.start, effect.start + effect.duration] as [number, number] : deletionRange(session)
-  return (
-    <p className="empty-note face-blur-scope">
-      Apply to {selected ? 'selected range' : 'entire video'}.
-    </p>
-  )
-}
-
 function FaceBlurControl({
   label,
   value,
@@ -143,7 +134,6 @@ export function FaceBlurPanel(props: FaceBlurPanelProps): React.JSX.Element {
         <strong>Blur faces</strong>
       </div>
       <FacePackNotice status={packStatus} />
-      <RangeSummary session={props.session} effect={selectedEffect ?? null} />
       <FaceBlurControl label="Sensitivity" value={draft.sensitivity} onChange={(value) => changeDraft('sensitivity', value)} />
       <label className="control-row">
         <span>Small faces (slower)</span>

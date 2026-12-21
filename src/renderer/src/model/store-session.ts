@@ -75,8 +75,12 @@ export function sessionAfterMarkedRemoval(
   const result = removeOutputRange(session.segments, session.overlays, start, end, cutTransition)
   const cutStart = start - result.overlap
   const duration = timelineDuration(result.segments)
+  const usedIds = new Set(result.segments.map((segment) => segment.sourceId))
+  const nextSources = session.sources.filter((source, index) => index === 0 || usedIds.has(source.id))
+  const sources = nextSources.length === session.sources.length ? session.sources : nextSources
   return {
     ...session,
+    sources,
     segments: result.segments,
     overlays: result.overlays,
     playhead: Math.min(cutStart, duration),
@@ -121,13 +125,21 @@ export function patchedOverlaySession(
   return { ...session, overlays }
 }
 
+function sanitizeSavedOverlay(overlay: Overlay, duration: number): Overlay {
+  const normalized = normalizeOverlay(overlay, duration)
+  if (normalized.type !== 'avatar' || !normalized.renderedVideoPath) return normalized
+  const cleaned = { ...normalized }
+  delete cleaned.renderedVideoPath
+  return cleaned
+}
+
 function savedSnapshot(session: EditSession): SavedSessionSnapshot {
   const duration = timelineDuration(session.segments)
   return {
     canvas: session.canvas,
     sources: session.sources.map(({ id, metadata }) => ({ id, metadata })),
     segments: session.segments,
-    overlays: session.overlays.map((overlay) => normalizeOverlay(overlay, duration)),
+    overlays: session.overlays.map((overlay) => sanitizeSavedOverlay(overlay, duration)),
     selectedOverlayId: session.selectedOverlayId,
     playhead: session.playhead,
     marks: session.marks,
@@ -200,10 +212,11 @@ export async function restoredEditorState(saved: SavedSession): Promise<{
     urls.set(path, pending)
     return pending
   }
+  const { history: savedHistory = [], future: savedFuture = [], ...current } = saved
   const [session, history, future] = await Promise.all([
-    restoredSession(saved, pathUrl),
-    Promise.all((saved.history ?? []).map((snapshot) => restoredSession(snapshot, pathUrl))),
-    Promise.all((saved.future ?? []).map((snapshot) => restoredSession(snapshot, pathUrl)))
+    restoredSession(current, pathUrl),
+    Promise.all(savedHistory.map((snapshot) => restoredSession(snapshot, pathUrl))),
+    Promise.all(savedFuture.map((snapshot) => restoredSession(snapshot, pathUrl)))
   ])
   return { session, history, future }
 }

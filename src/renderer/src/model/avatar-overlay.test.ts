@@ -1,0 +1,201 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { EditSession, SavedSession } from '@shared/types'
+import { defaultAvatarSettings } from '@shared/avatar-types'
+import {
+  avatarRenderKey,
+  avatarTimelineKey,
+  buildAvatarPerformance,
+  clearAvatarRendererCache,
+  defaultAvatarOverlay,
+  getAppliedAvatarPreview,
+  loadAvatarAnalysis,
+  renderAvatarToWebm,
+  subscribeAvatarPreviews
+} from './avatar-overlay'
+import { setAppliedAvatarPreview } from './avatar-preview-cache'
+import { restoredEditorState, savedSession, sessionAfterMarkedRemoval } from './store-session'
+import { prepareExportRequest } from './export-request'
+
+function makeSession(marks: number[] = [], short = false): EditSession {
+  return {
+    canvas: { width: short ? 1080 : 1920, height: short ? 1920 : 1080, fps: 30, fit: short ? 'cover' : 'contain' },
+    sources: [
+      {
+        id: 'source-1',
+        playbackPath: 'media:///main.mp4',
+        waveform: [0.1, 0.2],
+        metadata: {
+          path: '/tmp/main.mp4', name: 'main.mp4', size: 1000, modifiedAt: 100,
+          duration: 12, width: 1920, height: 1080, fps: 30, videoCodec: 'h264', hasAudio: true
+        }
+      },
+      {
+        id: 'source-2',
+        playbackPath: 'media:///insert.mp4',
+        waveform: [0.5, 0.6],
+        metadata: {
+          path: '/tmp/insert.mp4', name: 'insert.mp4', size: 500, modifiedAt: 200,
+          duration: 4, width: 1920, height: 1080, fps: 30, videoCodec: 'h264', hasAudio: true
+        }
+      }
+    ],
+    segments: [
+      { id: 'seg-1', sourceId: 'source-1', sourceStart: 0, sourceEnd: 6 },
+      { id: 'seg-2', sourceId: 'source-2', sourceStart: 0, sourceEnd: 4 },
+      { id: 'seg-3', sourceId: 'source-1', sourceStart: 6, sourceEnd: 12 }
+    ],
+    overlays: [],
+    selectedOverlayId: null,
+    playhead: 7,
+    marks,
+    focusZooms: []
+  }
+}
+
+describe('avatar overlay model and RAM cleanup helpers', () => {
+  it('places avatar across the marked range when selected, or across the whole video otherwise', () => {
+    const whole = defaultAvatarOverlay(makeSession([]), '/assets/tilly.jpg')
+    expect(whole.start).toBe(0)
+    expect(whole.duration).toBeCloseTo(16, 4)
+    expect(whole.width).toBeLessThan(whole.height) // Square in 16:9 pixels
+
+    const marked = defaultAvatarOverlay(makeSession([2, 8]), '/assets/tilly.jpg')
+    expect(marked.start).toBe(2)
+    expect(marked.duration).toBe(6)
+
+    const shortOverlay = defaultAvatarOverlay(makeSession([], true), '/assets/tilly.jpg')
+    expect(shortOverlay.width).toBeGreaterThan(shortOverlay.height) // Square in 9:16 pixels
+  })
+
+  it('caches avatar analysis by timeline fingerprint and builds performance tracks', async () => {
+    clearAvatarRendererCache()
+    const analyze = vi.fn().mockResolvedValue({
+      sampleRate: 16000,
+      speechFrames: [],
+      motion: { fps: 25, width: 96, frames: [] }
+    })
+    const prev = (globalThis as unknown as { window?: unknown }).window
+    ;(globalThis as unknown as { window: unknown }).window = { otc: { avatar: { analyze } } }
+    try {
+      const session = makeSession()
+      expect(avatarTimelineKey(session, 0, 5)).toContain('main.mp4')
+      expect(avatarTimelineKey(session, 0, 5, 'ai')).not.toBe(avatarTimelineKey(session, 0, 5, 'standard'))
+      const a = await loadAvatarAnalysis(session, 0, 5)
+      const b = await loadAvatarAnalysis(session, 0, 5)
+      expect(a).toBe(b)
+      expect(analyze).toHaveBeenCalledTimes(1)
+      const perf = buildAvatarPerformance(a, 1)
+      expect(perf.pose(0.1).yaw).toBe(0)
+      const withSwear = buildAvatarPerformance({ ...a, swearSpans: [{ start: 1, end: 1.5, word: 'shit' }] }, 1)
+      expect(withSwear.pose(1.2).coverMouth ?? 0).toBeGreaterThan(0.8)
+      expect(perf.pose(1.2).coverMouth).toBe(0)
+    } finally {
+      ;(globalThis as unknown as { window: unknown }).window = prev
+      clearAvatarRendererCache()
+    }
+  })
+
+  it('strips transient renderedVideoPath on save, prunes removed insert sources, and drops nested history', async () => {
+    const session = makeSession()
+    const avatar = { ...defaultAvatarOverlay(session, '/tmp/tilly.jpg'), renderedVideoPath: '/tmp/temp.webm', avatar: { ...defaultAvatarSettings } }
+    const saved = savedSession({ ...session, overlays: [avatar] })
+    expect(saved.overlays[0]?.type).toBe('avatar')
+    expect('renderedVideoPath' in (saved.overlays[0] ?? {})).toBe(false)
+
+    // Removing [6, 10] deletes source-2 completely; its entry and waveform should be pruned.
+    const trimmed = sessionAfterMarkedRemoval(session, 6, 10)
+    expect(trimmed.sources.map((s) => s.id)).toEqual(['source-1'])
+
+    const prev = (globalThis as unknown as { window?: unknown }).window
+    ;(globalThis as unknown as { window: unknown }).window = { otc: { getPathUrl: vi.fn((p: string) => Promise.resolve(`media://${p}`)) } }
+    try {
+      const savedWithStacks: SavedSession = { ...saved, history: [saved], future: [saved] }
+      const restored = await restoredEditorState(savedWithStacks)
+      expect('history' in restored.session).toBe(false)
+      expect('future' in restored.session).toBe(false)
+
+      // Preview/Re-voice export preparation skips avatar WebM materialization by default.
+      const encodeStart = vi.fn()
+      ;(globalThis as unknown as { window: unknown }).window = { otc: { avatar: { encodeStart } } }
+      const previewRequest = await prepareExportRequest({ ...session, overlays: [avatar] }, '/tmp/preview.mp4')
+      expect(encodeStart).not.toHaveBeenCalled()
+      expect(previewRequest.overlays[0]?.type).toBe('avatar')
+
+      // Missing avatar API throws cleanly from renderAvatarToWebm.
+      ;(globalThis as unknown as { window: unknown }).window = { otc: {} }
+      await expect(renderAvatarToWebm(avatar, session)).rejects.toThrow(/unavailable/)
+
+      // Applied preview video is cached by render key (ignoring placement/opacity) and reused on export.
+      const releaseRendered = vi.fn().mockResolvedValue(undefined)
+      ;(globalThis as unknown as { window: unknown }).window = { otc: { avatar: { releaseRendered } } }
+      const key = avatarRenderKey(avatarTimelineKey(session, avatar.start, avatar.duration, 'ai'), avatar)
+      const movedAvatar = { ...avatar, x: 0.1, y: 0.1, opacity: 0.5 }
+      expect(avatarRenderKey(avatarTimelineKey(session, movedAvatar.start, movedAvatar.duration, 'ai'), movedAvatar)).toBe(key)
+      let changes = 0
+      const unsub = subscribeAvatarPreviews(() => { changes += 1 })
+      setAppliedAvatarPreview(avatar.id, { path: '/tmp/applied-1.webm', url: 'media:///tmp/applied-1.webm', key, fps: 24 })
+      expect(changes).toBe(1)
+      expect(getAppliedAvatarPreview(avatar.id, key)?.path).toBe('/tmp/applied-1.webm')
+      // Export reuses the applied preview immediately without invoking encodeStart.
+      expect(await renderAvatarToWebm(avatar, session)).toBe('/tmp/applied-1.webm')
+      // Replacing the applied preview releases the superseded file.
+      setAppliedAvatarPreview(avatar.id, { path: '/tmp/applied-2.webm', url: 'media:///tmp/applied-2.webm', key, fps: 24 })
+      expect(releaseRendered).toHaveBeenCalledWith(['/tmp/applied-1.webm'])
+      clearAvatarRendererCache()
+      expect(getAppliedAvatarPreview(avatar.id, key)).toBeNull()
+      unsub()
+    } finally {
+      ;(globalThis as unknown as { window: unknown }).window = prev
+    }
+  })
+
+  it('downloads missing AI speech models as part of Apply progress and cancels on abort', async () => {
+    const session = makeSession()
+    const aiAvatar = {
+      ...defaultAvatarOverlay(session, '/tmp/tilly.jpg'),
+      avatar: { ...defaultAvatarSettings, speechMode: 'ai' as const }
+    }
+    const prev = (globalThis as unknown as { window?: unknown }).window
+    try {
+      const controller = new AbortController()
+      let emitDownload: ((p: { phase: 'downloading' | 'verifying' | 'ready' | 'error'; percent: number; message: string; etaSeconds?: number }) => void) | undefined
+      const cancelAiDownload = vi.fn().mockResolvedValue(true)
+      const startAiDownload = vi.fn().mockImplementation(async () => {
+        emitDownload?.({ phase: 'downloading', percent: 45, etaSeconds: 12, message: 'Downloading Avatar AI models: 45%' })
+        controller.abort()
+        await Promise.resolve()
+      })
+      ;(globalThis as unknown as { window: unknown }).window = {
+        otc: {
+          avatar: {
+            aiStatus: vi.fn().mockResolvedValue({
+              runtimeAvailable: true,
+              modelsInstalled: false,
+              missingBytes: 380_000_000,
+              separatorAvailable: false,
+              message: 'missing'
+            }),
+            startAiDownload,
+            cancelAiDownload,
+            subscribeAiDownload: vi.fn((cb: typeof emitDownload) => {
+              emitDownload = cb
+              return () => { emitDownload = undefined }
+            })
+          }
+        }
+      }
+      const phases: string[] = []
+      await expect(renderAvatarToWebm(aiAvatar, session, {
+        signal: controller.signal,
+        onProgress: (p) => phases.push(`${p.phase}:${Math.round(p.fraction * 100)}`)
+      })).rejects.toThrow(/cancelled/)
+      expect(startAiDownload).toHaveBeenCalledTimes(1)
+      expect(cancelAiDownload).toHaveBeenCalledTimes(1)
+      expect(phases).toContain('downloading:0')
+      expect(phases).toContain('downloading:45')
+    } finally {
+      ;(globalThis as unknown as { window: unknown }).window = prev
+      clearAvatarRendererCache()
+    }
+  })
+})

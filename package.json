@@ -76,7 +76,7 @@
     "@vitest/coverage-v8": "4.1.12",
     "adm-zip": "0.6.1",
     "electron": "43.8.4",
-    "electron-builder": "26.15.3",
+    "electron-builder": "26.18.0",
     "electron-vite": "5.0.0",
     "eslint": "10.12.0",
     "eslint-plugin-react-hooks": "7.1.1",
@@ -87,7 +87,7 @@
     "jsdom": "26.1.0",
     "typescript": "5.9.2",
     "typescript-eslint": "8.71.2",
-    "vite": "7.3.7",
+    "vite": "7.3.8",
     "vitest": "4.1.12"
   },
   "overrides": {
@@ -96,12 +96,15 @@
     },
     "@electron/asar": {
       ".": "4.3.1",
-      "glob": "14.0.3"
+      "glob": "14.0.9"
     },
     "@electron/universal": "3.0.6",
     "@isaacs/nonrecursive-glob-match": "1.0.3",
-    "minimatch@>=5": "11.0.3",
-    "path-scurry": "3.0.0"
+    "minimatch@>=5": "11.0.13",
+    "path-scurry": "3.0.0",
+    "plist": "5.1.3",
+    "semver@>=7": "7.8.6",
+    "tar": "8.1.8"
   },
   "build": {
     "appId": "io.github.mstasenko.otc",
@@ -119,6 +122,30 @@
       {
         "from": "src/icon.png",
         "to": "resources/icon.png"
+      },
+      {
+        "from": "assets/tilly.jpg",
+        "to": "resources/tilly.jpg"
+      },
+      {
+        "from": "assets/coat.jpg",
+        "to": "resources/coat.jpg"
+      },
+      {
+        "from": "assets/avatar/sources.json",
+        "to": "resources/avatar-sources.json"
+      },
+      {
+        "from": "scripts/avatar_ov_gpu.py",
+        "to": "resources/avatar_ov_gpu.py"
+      },
+      {
+        "from": "scripts/avatar_speaker.py",
+        "to": "resources/avatar_speaker.py"
+      },
+      {
+        "from": "scripts/avatar_ai_worker.py",
+        "to": "resources/avatar_ai_worker.py"
       },
       {
         "from": "dist/ffmpeg-vaapi",

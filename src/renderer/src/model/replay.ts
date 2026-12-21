@@ -1,6 +1,7 @@
 import type { EditSession, FaceBlurEffect, SourceSegment } from '@shared/types'
 import { marksAfterRemoval, deletionRange, insertOutputGap, isFreezeSegment, makeId, normalizedMarks, positionAtOutputTime, removeOutputRange, segmentOutputDuration, segmentPlaybackRate, segmentSourceDuration, timelineDuration, withTransition, clamp } from './timeline'
 import { insertSegmentsAtOutputTime, segmentsForOutputRange } from './segment-ranges'
+import { isNarrationSubtitle } from './narration-subtitles'
 import { timedRangesAfterInsertion, timedRangesAfterRemoval } from './timed-ranges'
 import { shortFramePointsAfterRemoval } from './short-frame'
 
@@ -154,10 +155,17 @@ export function insertReplay(session: EditSession, start: number, end: number): 
   return {
     ...rippled,
     segments,
-    // Existing layers spanning the insertion stay active; only face coverage
-    // is additionally copied from the selected footage into the replay.
-    overlays: [...timedRangesAfterInsertion(session.overlays.filter((overlay) => overlay.type !== 'audio' || !overlay.narration), insertionPoint, insertedDuration),
-      ...rippled.overlays.filter((overlay) => overlay.type === 'audio' && overlay.narration)],
+    // Existing layers spanning the insertion stay active; narration audio and
+    // its generated captions split with the rippled gap (M21), while face
+    // coverage is additionally copied from the selected footage into the replay.
+    overlays: [
+      ...timedRangesAfterInsertion(
+        session.overlays.filter((overlay) => !(overlay.type === 'audio' && Boolean(overlay.narration)) && !isNarrationSubtitle(overlay)),
+        insertionPoint,
+        insertedDuration
+      ),
+      ...rippled.overlays.filter((overlay) => (overlay.type === 'audio' && Boolean(overlay.narration)) || isNarrationSubtitle(overlay))
+    ],
     ...(faceBlurs === undefined ? {} : { faceBlurs }),
     marks,
     playhead: insertionPoint + Math.min(firstFrame, insertedDuration / 2)

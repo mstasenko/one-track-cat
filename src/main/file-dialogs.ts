@@ -17,6 +17,9 @@ async function authorizeExportDestination(
     if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause
   }
   const path = await paths.allowWrite(destination)
+  if (typeof paths.canRead === 'function' && paths.canRead(path)) {
+    throw new Error('Choose a different output file — exporting cannot overwrite a source file.')
+  }
   directories.export = dirname(path)
   return path
 }
@@ -68,6 +71,9 @@ export function registerFileDialogs(
     })
     if (!result.filePath) return null
     const path = await paths.allowWrite(result.filePath)
+    if (typeof paths.canRead === 'function' && paths.canRead(path)) {
+      throw new Error('Choose a different output file — exporting cannot overwrite a source file.')
+    }
     directories.export = dirname(path)
     return path
   })

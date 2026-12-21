@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { upscaleTargetFps, upscaleTargetLongEdge, type UpscaleOptions, type EditSession, type FaceBlurSettings } from '@shared/types'
+import { upscaleTargetFps, upscaleTargetLongEdge, type JobProgress, type UpscaleOptions, type EditSession, type FaceBlurSettings } from '@shared/types'
 import './components/video-picker.css'
 import { EditorWorkspace, GpuWarning, StatusBanners, Welcome } from './components/AppLayout'
 import { ExportProgress } from './components/ExportProgress'
@@ -12,6 +12,7 @@ import { primarySource, timelineDuration } from './model/timeline'
 import { stepOutputFrame } from './model/frame'
 import { useFacePreview } from './model/use-face-preview'
 import { prepareExportRequest } from './model/export-request'
+import { clearAvatarRendererCache } from './model/avatar-overlay'
 import { saveCurrentSession, startAutosave } from './session-persistence'
 
 function exportName(name: string): string {
@@ -48,7 +49,13 @@ export default function App(): React.JSX.Element {
   const [playing, setPlaying] = useState(false)
   const [zoom, setZoom] = useState(1)
   const [exporting, setExporting] = useState(false)
+  const [preparingJob, setPreparingJob] = useState<JobProgress | null>(null)
+  const exportPrepareAbortRef = useRef<AbortController | null>(null)
   const [exportDialogOpen, setExportDialogOpen] = useState(false)
+
+  useEffect(() => window.otc.avatar?.subscribeAiDownload?.((progress) => {
+    if (progress.phase === 'ready') clearAvatarRendererCache()
+  }), [])
   const cancelModelDownload = useCallback((): void => { void window.otc.cancelModelDownload?.() }, [])
   const [gpuWarningDismissed, setGpuWarningDismissed] = useState(false)
   const [resetDialogOpen, setResetDialogOpen] = useState(false)
@@ -115,7 +122,7 @@ export default function App(): React.JSX.Element {
     const removeJobListener = window.otc.onJobProgress(store.setJob)
     const removeOpenListener = window.otc.onOpenPath((path) => void store.loadVideo(path))
     const removeResetListener = window.otc.onResetProject(() => {
-      if (resetBlockedRef.current || resetDialogOpenRef.current || document.querySelector('[data-narration-busy="true"]')) return
+      if (resetBlockedRef.current || resetDialogOpenRef.current || document.querySelector('[data-narration-busy="true"], [data-avatar-applying="true"]')) return
       setPlaying(false)
       setSelectedFaceBlurId(null)
       setResetDialogOpen(true)
@@ -136,7 +143,7 @@ export default function App(): React.JSX.Element {
   }, [])
 
   const onKeyDown = useCallback((event: KeyboardEvent): void => {
-    if (document.querySelector('[data-narration-busy="true"]')) return
+    if (document.querySelector('[data-narration-busy="true"], [data-avatar-applying="true"]')) return
     if (resetDialogOpen || exportDialogOpen || pickerOpen) return
     if (exporting || previewActive || ignoresShortcut(event)) return
     const currentStore = useEditorStore.getState()
@@ -203,7 +210,25 @@ export default function App(): React.JSX.Element {
       setExporting(true)
       const saved = await saveCurrentSession()
       if (saved) {
-        const request = await prepareExportRequest(saved, outputPath)
+        const controller = new AbortController()
+        exportPrepareAbortRef.current = controller
+        const request = await prepareExportRequest(saved, outputPath, {
+          materializeAvatars: true,
+          signal: controller.signal,
+          onAvatarProgress: (progress) => {
+            setPreparingJob({
+              id: 'avatar-prepare',
+              kind: 'export',
+              state: 'running',
+              progress: progress.fraction,
+              message: progress.message,
+              phase: 'preparing',
+              etaSeconds: progress.etaSeconds
+            })
+          }
+        })
+        exportPrepareAbortRef.current = null
+        setPreparingJob(null)
         const exportRequest = upscale ? { ...request, upscale } : request
         await window.otc.exportVideo(exportRequest)
       }
@@ -212,6 +237,8 @@ export default function App(): React.JSX.Element {
         store.showError(`OneTrackCat could not export this video. ${String(error).slice(0, 800)}`)
       }
     } finally {
+      exportPrepareAbortRef.current = null
+      setPreparingJob(null)
       setExporting(false)
     }
   }
@@ -237,9 +264,13 @@ export default function App(): React.JSX.Element {
       <StatusBanners store={store} />
       <ExportProgress
         exporting={exporting || facePreview.rendering}
-        job={store.job}
-        title={facePreview.rendering ? 'Applying face blur' : undefined}
-        onCancel={facePreview.rendering ? facePreview.invalidate : undefined}
+        job={preparingJob ?? store.job}
+        title={facePreview.rendering ? 'Applying face blur' : preparingJob ? 'Preparing Avatar for export' : undefined}
+        onCancel={facePreview.rendering
+          ? facePreview.invalidate
+          : preparingJob
+            ? () => { exportPrepareAbortRef.current?.abort() }
+            : undefined}
       />
       <UpscaleDialog
         open={exportDialogOpen}

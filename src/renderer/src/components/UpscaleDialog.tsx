@@ -193,10 +193,12 @@ export function UpscaleDialog({
       .then((status) => {
         if (!current) return
         setPackStatus(status)
+        if (!status.available && status.downloadable !== true) setSelection('off')
       })
       .catch(() => {
         if (!current) return
         setPackStatus({ available: false, message: 'OneTrackCat could not check the Upscaling pack.' })
+        setSelection('off')
       })
     return () => { current = false }
   }, [getUpscalePackStatus, needsUpscale, needsSpatial, open, selectedMode, spatialSupported])

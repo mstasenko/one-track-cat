@@ -326,7 +326,6 @@ progress::-moz-progress-bar { border-radius: inherit; background: var(--accent);
 .effect-menu .empty-note { margin: 0; }
 .face-blur-menu { overflow-y: auto; }
 .face-pack-missing { margin: 0; padding: 8px; border: 1px solid #6c5427; color: #ffd786; background: #211d16; font-size: 11px; line-height: 1.45; }
-.face-blur-scope { padding: 5px 0; border-block: 1px solid #2b2e35; }
 .face-blur-menu .control-row { margin: 7px 0; }
 .face-blur-menu .control-row input[type='range'] { width: 105px; }
 .face-blur-menu .control-row input[type='number'], .face-blur-menu .control-row select { width: 105px; padding: 5px; }

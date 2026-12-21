@@ -22,6 +22,9 @@ export class SessionPathRegistry {
     const requested = absolutePath(path)
     const parent = await realpath(dirname(requested))
     const canonical = join(parent, basename(requested))
+    if (this.readable.has(canonical)) {
+      throw new Error('Choose a different output file — exporting cannot overwrite a source file.')
+    }
     this.writable.add(canonical)
     return canonical
   }

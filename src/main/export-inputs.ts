@@ -18,6 +18,10 @@ async function prepareRenderedImage(
 
 async function prepareVisualPath(overlay: Overlay, directory: string): Promise<string> {
   if (overlay.type === 'text') return prepareRenderedImage(overlay, overlay.renderedTextBitmap?.dataUrl, directory)
+  if (overlay.type === 'avatar') {
+    if (!overlay.renderedVideoPath) throw new Error(`Avatar “${overlay.name}” was not rendered before export`)
+    return overlay.renderedVideoPath
+  }
   if (overlay.type === 'audio') throw new Error('Audio overlays do not have a visual path')
   if (extname(overlay.path).toLowerCase() !== '.svg') return overlay.path
   return prepareRenderedImage(
@@ -45,6 +49,8 @@ export async function overlayInputArgs(overlay: Overlay, directory: string): Pro
   if (needsAudioValidation(overlay)) throw new Error(`Video clip has no audio stream: ${overlay.name}`)
   const path = overlay.type === 'audio' ? overlay.path : await prepareVisualPath(overlay, directory)
   const options: string[] = []
+  // Explicit libvpx-vp9 decoder preserves yuva420p alpha on our VP9 avatar renders without breaking VP8/AV1 WebMs.
+  if (overlay.type === 'avatar') options.push('-c:v', 'libvpx-vp9')
   if (loopsInput(overlay)) options.push('-stream_loop', '-1')
   return [...options, '-threads', '2', '-i', path]
 }

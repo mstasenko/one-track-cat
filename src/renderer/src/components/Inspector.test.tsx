@@ -1,7 +1,8 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ImageOverlay, Overlay, TextAnimationPreset, TextOverlay } from '@shared/types'
+import { defaultAvatarSettings } from '@shared/avatar-types'
+import type { AvatarOverlay, ImageOverlay, Overlay, TextAnimationPreset, TextOverlay } from '@shared/types'
 import { Inspector } from './Inspector'
 
 type VideoOverlay = Extract<Overlay, { type: 'video' }>
@@ -200,5 +201,39 @@ describe('media animation inspector controls', () => {
     if (!(input instanceof HTMLInputElement)) throw new Error('short animation duration missing')
     expect(Number(input.value)).toBeCloseTo(expected)
     expect(input.max).toBe('0.2')
+  })
+
+  it('keeps the Appearance preset dropdown and Opacity on Avatar without animation timing params', async () => {
+    ;(window as unknown as { otc?: unknown }).otc = {
+      getPathUrl: vi.fn().mockResolvedValue('media:///assets/tilly.jpg'),
+      avatar: {}
+    }
+    const avatar: AvatarOverlay = {
+      id: 'avatar-1', type: 'avatar', name: 'Cat Avatar', path: '/assets/tilly.jpg',
+      start: 0, duration: 2, zIndex: 1, x: 0.65, y: 0.58, width: 0.3, height: 0.38, opacity: 1,
+      animation: 'fade',
+      avatar: { ...defaultAvatarSettings }
+    }
+    const onChange = vi.fn<(patch: Partial<Overlay>) => void>()
+    const app = renderInspector(avatar, onChange, vi.fn())
+    await act(async () => { await Promise.resolve() })
+    const animRow = [...app.querySelectorAll('label.control-row')].find((row) => row.firstElementChild?.textContent === 'Appearance')
+    const select = animRow?.querySelector('select')
+    expect(select).toBeTruthy()
+    expect(app.textContent).not.toContain('Visual fade in')
+    expect(app.textContent).not.toContain('Visual fade out')
+    expect(app.textContent).not.toContain('Animation duration')
+    expect(app.textContent).toContain('Opacity')
+    act(() => {
+      if (!select) return
+      select.value = 'pop'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(onChange).toHaveBeenCalledWith({
+      animation: 'pop',
+      animationDuration: undefined,
+      animationFadeIn: undefined,
+      animationFadeOut: undefined
+    })
   })
 })

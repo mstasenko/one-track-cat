@@ -25,6 +25,7 @@ import { replaceVideoEndTransition } from './video-range-transition'
 import { nudgeShortFrame } from './short-frame'
 import { isShortCanvas } from '@shared/short-frame'
 import { chooseVideo } from './video-picker'
+import { clearAvatarRendererCache, defaultAvatarOverlay } from './avatar-overlay'
 import {
   mutation,
   normalizeOverlay,
@@ -101,6 +102,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       ])
       if (generation !== projectGeneration) return
       await window.otc.clearFaceCache()
+      clearAvatarRendererCache()
       if (generation !== projectGeneration) return
       const session = createSession(metadata, short)
       const source = primarySource(session)
@@ -153,6 +155,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     try {
       await queueSessionWrite(async () => {
         await window.otc.resetSession()
+        clearAvatarRendererCache()
         if (generation === projectGeneration) {
           set({ session: null, history: [], future: [], gesture: null, job: null, busy: null, error: null })
         }
@@ -327,6 +330,19 @@ export const useEditorStore = create<EditorState>((set, get) => {
       }, duration)
       return { ...session, overlays: [...session.overlays, overlay], selectedOverlayId: overlay.id }
     }))
+  },
+  async addAvatar() {
+    const generation = projectGeneration
+    try {
+      const defaults = await window.otc.avatar?.defaults()
+      if (!defaults || generation !== projectGeneration) return
+      set((state) => mutation(state, (session) => {
+        const overlay = normalizeOverlay(defaultAvatarOverlay(session, defaults.photoPath), timelineDuration(session.segments))
+        return { ...session, overlays: [...session.overlays, overlay], selectedOverlayId: overlay.id }
+      }))
+    } catch {
+      if (generation === projectGeneration) set({ error: 'OneTrackCat could not add the 3D cat avatar.' })
+    }
   },
   async addAsset(asset) {
     const session = get().session

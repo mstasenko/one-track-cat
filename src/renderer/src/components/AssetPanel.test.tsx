@@ -364,7 +364,6 @@ describe('asset panel', () => {
 
     const frozenEffectPanel = mount({ session: frozen })
     act(() => { button(frozenEffectPanel, 'Freeze').click() })
-    expect(frozenEffectPanel.textContent).toContain('Use Undo to remove this freeze.')
     expect(frozenEffectPanel.textContent).not.toContain('Remove freeze')
     for (const duration of ['0.5s', '1s', '2s', '3s', '4s', '5s']) {
       expect(button(frozenEffectPanel, duration).disabled).toBe(true)
@@ -393,7 +392,7 @@ describe('asset panel', () => {
       await Promise.resolve()
     })
     expect(button(app, 'Apply face blur').disabled).toBe(false)
-    expect(app.textContent).toContain('Apply to entire video')
+    expect(app.querySelector('.face-blur-scope')).toBeNull()
     act(() => { button(app, /Back/).click() })
     expect(app.textContent).toContain('Effects')
     expect(onSelectFaceBlur).not.toHaveBeenCalled()
@@ -410,7 +409,7 @@ describe('asset panel', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(app.textContent).toContain('Apply to selected range.')
+    expect(app.querySelector('.face-blur-scope')).toBeNull()
     act(() => { button(app, /Back/).click() })
     expect(onSelectFaceBlur).toHaveBeenCalledWith(null)
   })

@@ -17,7 +17,7 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['html', 'json', 'json-summary'],
       include: [
-        'src/{upscale,audio-envelope,export-sources,focus-zoom,narration,narration-cleanup,narration-transcript,narration-sentences,narration-pauses,narration-subtitles,narration-slice,online-templates,segment-time,short-frame,types,video-range-transition}.ts',
+        'src/{upscale,audio-envelope,avatar-types,export-sources,focus-zoom,narration,narration-cleanup,narration-transcript,narration-sentences,narration-pauses,narration-subtitles,narration-slice,online-templates,segment-time,short-frame,types,video-range-transition}.ts',
         'src/spin-transition.ts',
         'src/cat-shapes.ts',
         'src/cat-shape-expressions.ts',
@@ -27,6 +27,8 @@ export default defineConfig({
         'src/creative-transitions.ts',
         'src/shader-transitions.ts',
         'src/renderer/src/model/**/*.ts',
+        'src/renderer/src/avatar/*.ts',
+        'src/main/avatar-{validation,motion,speech-stream,analysis,encoder,profanity,models,ai-worker}.ts',
         'src/main/progress.ts',
         'src/main/jobs.ts',
         'src/main/ffmpeg-arguments.ts',
@@ -103,6 +105,7 @@ export default defineConfig({
         'src/renderer/src/components/preview-audio-worklet.js',
         'src/renderer/src/components/RenderedPreview.tsx',
         'src/renderer/src/components/Inspector.tsx',
+        'src/renderer/src/components/AvatarInspector.tsx',
         'src/renderer/src/components/NarrationPanel.tsx',
         'src/renderer/src/components/NarrationTranscript.tsx'
       ],

@@ -130,7 +130,7 @@ export function insertSourceAtOutputTime(
   const backOverlap = overlapTransition(segments, insertedIndex + 1)
   const addedDuration = source.metadata.duration - intoOverlap - backOverlap
   return {
-    ...insertOutputGap(session, point, addedDuration),
+    ...insertOutputGap(session, point, addedDuration, point - intoOverlap),
     sources: [...session.sources, source],
     segments,
     selectedOverlayId: null,

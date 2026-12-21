@@ -8,6 +8,7 @@ import type { PreviewAudioMixer } from './usePreviewAudioMixer'
 import { useMediaUrl } from './useMediaUrl'
 import { overlayAnimationStyle } from './overlay-animation'
 import { isNarrationSubtitle, narrationSubtitleVisible } from '../model/narration-subtitles'
+import { AvatarCanvas } from './AvatarCanvas'
 
 interface PreviewOverlaysProps {
   session: EditSession
@@ -125,6 +126,7 @@ function MediaContent({ overlay, outputTime, playing, mixer, canvas }: {
 }
 
 function OverlayContent(props: {
+  session: EditSession
   canvas: ProjectCanvas
   overlay: Overlay
   outputTime: number
@@ -133,6 +135,7 @@ function OverlayContent(props: {
 }): React.JSX.Element {
   if (props.overlay.type === 'text') return <TextContent overlay={props.overlay} outputTime={props.outputTime} />
   if (props.overlay.type === 'image') return <ImageContent overlay={props.overlay} outputTime={props.outputTime} />
+  if (props.overlay.type === 'avatar') return <AvatarCanvas session={props.session} overlay={props.overlay} outputTime={props.outputTime} playing={props.playing} />
   return <MediaContent {...props} overlay={props.overlay} />
 }
 
@@ -198,9 +201,9 @@ export function PreviewOverlays(props: PreviewOverlaysProps): React.JSX.Element 
   const overlays = props.session.overlays.filter((overlay) => overlayAtTime(overlay, props.outputTime) &&
     narrationSubtitleVisible(overlay, props.session.overlays))
   return <>{overlays.map((overlay) => overlay.type === 'audio'
-    ? <OverlayContent key={overlay.id} canvas={props.session.canvas} overlay={overlay} outputTime={props.outputTime} playing={props.playing} mixer={props.mixer} />
+    ? <OverlayContent key={overlay.id} session={props.session} canvas={props.session.canvas} overlay={overlay} outputTime={props.outputTime} playing={props.playing} mixer={props.mixer} />
     : <VisualItem key={overlay.id} overlay={overlay} interactive={!isNarrationSubtitle(overlay)}
         selected={props.session.selectedOverlayId === overlay.id} props={props}>
-        <OverlayContent canvas={props.session.canvas} overlay={overlay} outputTime={props.outputTime} playing={props.playing} mixer={props.mixer} />
+        <OverlayContent session={props.session} canvas={props.session.canvas} overlay={overlay} outputTime={props.outputTime} playing={props.playing} mixer={props.mixer} />
       </VisualItem>)}</>
 }

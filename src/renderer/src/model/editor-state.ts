@@ -37,6 +37,7 @@ export interface EditorState {
   clearMark: (side: MarkSide) => void
   removeMarked: (cutTransition?: VideoTransition | null) => void
   addText: () => void
+  addAvatar: () => Promise<void>
   addAsset: (asset: AssetItem) => Promise<void>
   addExternalMedia: () => Promise<void>
   selectOverlay: (id: string | null) => void

@@ -46,17 +46,18 @@ export function catEyeMaskLumExpr(p: string, aspectRatio: number): string {
 /** Grayscale reveal mask (0..255) for the sculpted paw with late-stage pad merge (`catpaw`). */
 export function catPawMaskLumExpr(p: string, aspectRatio: number): string {
   const s = scaleExpr(aspectRatio, p)
-  const dx = `((${UX}-0.5)*${aspectRatio.toFixed(4)}/${s})`
-  const dy = `((${VY}-0.5)/${s})`
+  const dx0 = `((${UX}-0.5)*${aspectRatio.toFixed(4)}/${s})`
+  const dy0 = `((${VY}-0.5)/${s})`
   // Small-angle polynomial matches cos/sin(tilt) within 0.0001 rad for |tilt| <= 0.16.
   const tilt = `(-0.16*(1-${p}))`
   const ct = `(1-0.5*pow(${tilt},2))`
-  const px = `(${dx}*${ct}-${dy}*${tilt})`
-  const py = `(${dx}*${tilt}+${dy}*${ct})`
+  const px0 = `(ld(0)*${ct}-ld(1)*${tilt})`
+  const py0 = `(ld(0)*${tilt}+ld(1)*${ct})`
+  const init = `st(0,${dx0});st(1,${dy0});st(2,${px0});st(3,${py0});`
   const mergeK = `(1+3.5*max(0,${p}-0.48))`
   const boundR2 = `pow(0.58*sqrt(${mergeK}),2)`
-  const hit = `(lt(pow(${dx},2)+pow(${dy},2),${boundR2})*(${PAW_LOBES.map((lobe) => `lt(${pawLobeD2Expr(px, py, lobe)},${mergeK})`).join('+')}))`
-  return maskLumHitMiss(hit, p)
+  const hit = `(lt(pow(ld(0),2)+pow(ld(1),2),${boundR2})*(${PAW_LOBES.map((lobe) => `lt(${pawLobeD2Expr('ld(2)', 'ld(3)', lobe)},${mergeK})`).join('+')}))`
+  return `${init}${maskLumHitMiss(hit, p)}`
 }
 
 /** Grayscale reveal mask (0..255) for the sculpted cheek-tufted neon cat head (`cathead`). */
@@ -114,15 +115,16 @@ export function catEyeOverlayExprs(p: string, aspect: number): { r: string; g: s
 /** FFmpeg RGBA `geq` expressions for the sculpted Paw outline, curved claws, and stamp ring. */
 export function catPawOverlayExprs(p: string, aspect: number): { r: string; g: string; b: string; a: string } {
   const s = scaleExpr(aspect, p)
-  const dx = `((${UX}-0.5)*${aspect.toFixed(4)}/${s})`
-  const dy = `((${VY}-0.5)/${s})`
-  const r2 = `(pow(${dx},2)+pow(${dy},2))`
+  const dx0 = `((${UX}-0.5)*${aspect.toFixed(4)}/${s})`
+  const dy0 = `((${VY}-0.5)/${s})`
   const tilt = `(-0.16*(1-${p}))`
   const ct = `(1-0.5*pow(${tilt},2))`
-  const px = `(${dx}*${ct}-${dy}*${tilt})`
-  const py = `(${dx}*${tilt}+${dy}*${ct})`
+  const px0 = `(ld(0)*${ct}-ld(1)*${tilt})`
+  const py0 = `(ld(0)*${tilt}+ld(1)*${ct})`
+  const init = `st(0,${dx0});st(1,${dy0});st(2,${px0});st(3,${py0});`
+  const r2 = '(pow(ld(0),2)+pow(ld(1),2))'
   const mergeK = `(1+3.5*max(0,${p}-0.48))`
-  const normD2 = `(${PAW_LOBES.map((lobe) => pawLobeD2Expr(px, py, lobe)).reduce((acc, item) => `min(${acc},${item})`)}/${mergeK})`
+  const normD2 = `(${PAW_LOBES.map((lobe) => pawLobeD2Expr('ld(2)', 'ld(3)', lobe)).reduce((acc, item) => `min(${acc},${item})`)}/${mergeK})`
   const env = `sin(PI*${p})`
   const haloBound = `(0.62*sqrt(${mergeK}))`
   const halo = `if(lt(${r2},pow(${haloBound},2)),if(lt(${normD2},1),0,clip((1.56-${normD2})/0.56,0,1)),0)`
@@ -130,22 +132,22 @@ export function catPawOverlayExprs(p: string, aspect: number): { r: string; g: s
   const clawCore = PAW_CLAWS.map(([cx, cy, rot]) => {
     const c = Math.cos(rot).toFixed(4)
     const sn = Math.sin(rot).toFixed(4)
-    const lx = `((${px}-(${cx}))*${c}+(${py}-(${cy}))*${sn})`
-    const ly = `(-(${px}-(${cx}))*${sn}+(${py}-(${cy}))*${c})`
+    const lx = `((ld(2)-(${cx}))*${c}+(ld(3)-(${cy}))*${sn})`
+    const ly = `(-(ld(2)-(${cx}))*${sn}+(ld(3)-(${cy}))*${c})`
     const t = `((${ly}+0.095)/0.14)`
     const curve = `abs(${lx}-0.018*pow(1-${t},2))`
     const halfW = `(0.008+${t}*0.036)`
     return `(gt(${ly},-0.095)*lt(${ly},0.045)*clip(1.35-${curve}/${halfW},0,1))`
   }).reduce((acc, item) => `max(${acc},${item})`)
-  const claw = `if(gt(${clawFade},0.01)*lt(${py},0.05)*gt(${py},-0.56)*lt(abs(${px}),0.56),${clawCore}*${clawFade},0)`
+  const claw = `if(gt(${clawFade},0.01)*lt(ld(3),0.05)*gt(ld(3),-0.56)*lt(abs(ld(2)),0.56),${clawCore}*${clawFade},0)`
   const ringEnv = `(clip((${p}-0.22)/0.14,0,1)*clip((0.58-${p})/0.22,0,1))`
-  const ring = `if(gt(${ringEnv},0.01),exp(-pow((sqrt(${r2})-(0.56+${p}*0.46))/0.042,2))*(0.65+0.35*cos(atan2(${py},${px})*8))*0.72*${ringEnv},0)`
+  const ring = `if(gt(${ringEnv},0.01),exp(-pow((sqrt(${r2})-(0.56+${p}*0.46))/0.042,2))*(0.65+0.35*cos(atan2(ld(3),ld(2))*8))*0.72*${ringEnv},0)`
   const isRingZone = `gt(${r2},pow(0.50*sqrt(${mergeK}),2))`
   return {
     r: '255',
-    g: `if(gt(${claw},0.08),232,if(${isRingZone},162,115))`,
-    b: `if(gt(${claw},0.08),246,if(${isRingZone},222,196))`,
-    a: `if(gt(${claw},0.08),clip(235*${clawFade}*${env}*1.3,0,255),clip(max(${halo}*242*${env}*1.25,${ring}*255),0,255))`
+    g: `${init}if(gt(${claw},0.08),232,if(${isRingZone},162,115))`,
+    b: `${init}if(gt(${claw},0.08),246,if(${isRingZone},222,196))`,
+    a: `${init}if(gt(${claw},0.08),clip(235*${clawFade}*${env}*1.3,0,255),clip(max(${halo}*242*${env}*1.25,${ring}*255),0,255))`
   }
 }
 

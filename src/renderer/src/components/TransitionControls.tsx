@@ -308,7 +308,7 @@ export function RemoveMarkedOptions({ session, onBack, onRemoveMarked }: {
 }): React.JSX.Element {
   const total = timelineDuration(session.segments)
   const range = deletionRange(session)
-  const [effect, setEffect] = useState<TransitionEffect | 'none'>('none')
+  const [effect, setEffect] = useState<TransitionEffect | 'none'>('fade')
   const [hoveredEffect, setHoveredEffect] = useState<TransitionEffect | 'none' | null>(null)
   const [duration, setDuration] = useState(0.5)
   const removedDuration = range ? Math.max(0, range[1] - range[0]) : 0
@@ -366,10 +366,11 @@ export function RemoveMarkedOptions({ session, onBack, onRemoveMarked }: {
   )
 }
 
-export function InsertVideoPanel({ canvas, playhead, totalDuration, onBack, onInsert }: {
+export function InsertVideoPanel({ canvas, playhead, totalDuration, segments, onBack, onInsert }: {
   canvas?: Pick<ProjectCanvas, 'width' | 'height'>
   playhead?: number
   totalDuration?: number
+  segments?: EditSession['segments']
   onBack: () => void
   onInsert: (transitions: InsertTransitions) => void
 }): React.JSX.Element {
@@ -379,8 +380,12 @@ export function InsertVideoPanel({ canvas, playhead, totalDuration, onBack, onIn
   const [duration, setDuration] = useState(2)
   const atStart = playhead !== undefined && playhead <= 0.0001
   const atEnd = playhead !== undefined && totalDuration !== undefined && totalDuration > 0.0001 && playhead >= totalDuration - 0.0001
+  const nextPosition = segments && playhead !== undefined && !atEnd
+    ? positionAtOutputTime(segments, playhead + 0.0002)
+    : null
+  const nextIsFreeze = Boolean(nextPosition && isFreezeSegment(nextPosition.segment))
   const effectiveInto = atStart ? 'none' : into
-  const effectiveBack = atEnd ? 'none' : back
+  const effectiveBack = atEnd || nextIsFreeze ? 'none' : back
   const transitionsEnabled = effectiveInto !== 'none' || effectiveBack !== 'none'
   // Show floating preview only while a transition dropdown is open; selecting closes it.
   const previewSlot: 'into' | 'back' = hovered?.slot ?? 'into'
@@ -416,11 +421,12 @@ export function InsertVideoPanel({ canvas, playhead, totalDuration, onBack, onIn
           value={effectiveBack}
           options={transitionOptions}
           active={previewEffect !== 'none' && previewSlot === 'back'}
-          disabled={atEnd}
+          disabled={atEnd || nextIsFreeze}
           onChange={setBack}
           onHighlight={(effect) => setHovered(effect === null ? null : { slot: 'back', effect })}
         />
         {atEnd && <p className="transition-boundary-note">Playhead is at the end — Back to timeline needs video after the playhead.</p>}
+        {!atEnd && nextIsFreeze && <p className="transition-boundary-note">Back to timeline transitions cannot enter a freeze frame.</p>}
         <label className="stacked-control">
           <span>Transition duration</span>
           <select

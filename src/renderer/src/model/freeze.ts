@@ -1,5 +1,5 @@
-import type { EditSession, FreezeDuration, SourceSegment } from '@shared/types'
-import { isFreezeSegment, makeId, positionAtOutputTime, sourceForSegment, timeAfterOutputRemoval, timelineDuration, withTransition } from './timeline'
+import type { EditSession, FreezeDuration, Overlay, SourceSegment } from '@shared/types'
+import { isFreezeSegment, makeId, overlaysAfterInsertion, positionAtOutputTime, sourceForSegment, timeAfterOutputRemoval, timelineDuration, withTransition } from './timeline'
 import { timedRangesAfterInsertion, timedRangesAfterRemoval } from './timed-ranges'
 import { shortFramePointsAfterInsertion, shortFramePointsAfterRemoval } from './short-frame'
 
@@ -51,7 +51,13 @@ export function insertFreezeFrame(session: EditSession, outputTime: number, dura
   return {
     ...session,
     segments,
-    overlays: session.overlays.map((overlay) => ({ ...overlay, start: shiftPoint(overlay.start, outputTime, duration) })),
+    // Split Re-voice narrations & captions cleanly around the freeze hold and keep Avatar continuous (H6/H2).
+    overlays: session.overlays.flatMap((overlay) => {
+      if (overlay.type === 'avatar' || (overlay.type === 'audio' && overlay.narration) || (overlay.type === 'text' && overlay.narrationId)) {
+        return overlaysAfterInsertion([overlay], outputTime, duration)
+      }
+      return [{ ...overlay, start: shiftPoint(overlay.start, outputTime, duration) }]
+    }),
     marks: session.marks.map((mark) => shiftPoint(mark, outputTime, duration)),
     focusZooms,
     ...(session.shortFramePoints === undefined ? {} : {
@@ -79,7 +85,10 @@ export function removeFreezeFrame(session: EditSession, segmentId: string): Edit
   return {
     ...session,
     segments,
-    overlays: session.overlays.map((overlay) => ({ ...overlay, start: timeAfterOutputRemoval(overlay.start, start, end) })),
+    overlays: session.overlays.flatMap((overlay): Overlay[] => {
+      if (overlay.type !== 'avatar') return [{ ...overlay, start: timeAfterOutputRemoval(overlay.start, start, end) }]
+      return timedRangesAfterRemoval([overlay], start, end)
+    }),
     marks: session.marks.map((mark) => timeAfterOutputRemoval(mark, start, end)),
     focusZooms: timedRangesAfterRemoval(session.focusZooms, start, end),
     ...(session.shortFramePoints === undefined ? {} : {

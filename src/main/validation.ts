@@ -1,5 +1,6 @@
 import { basename } from 'node:path'
 import { validateNarrationOverlay } from './narration-validation'
+import { validateAvatarOverlay } from './avatar-validation'
 import { focusZoomMaxTransitionDuration, focusZoomMinTransitionDuration } from '../focus-zoom'
 import { record, text, identifier, number, boolean, oneOf, validateUniqueIds, type UnknownRecord } from './validation-values'
 import { parseShortFraming } from './short-frame-validation'
@@ -56,13 +57,8 @@ function optionalNumberRange(value: unknown, label: string, minimum: number, max
   if (value !== undefined) number(value, label, minimum, maximum)
 }
 
-export function parsePath(value: unknown): string {
-  return text(value, 'Path')
-}
-
-export function parseJobId(value: unknown): string {
-  return text(value, 'Job ID', 128)
-}
+export function parsePath(value: unknown): string { return text(value, 'Path') }
+export function parseJobId(value: unknown): string { return text(value, 'Job ID', 128) }
 
 export function parseDefaultName(value: unknown): string {
   const name = text(value, 'Export name', 255)
@@ -306,24 +302,15 @@ function parseFaceBlurs(value: unknown, duration: number): FaceBlurEffect[] {
 
 function validateOverlay(value: unknown, timelineDuration: number, canvas: ProjectCanvas): Overlay {
   const input = record(value, 'Overlay')
-  const type = oneOf(input.type, ['text', 'image', 'gif', 'video', 'audio'] as const, 'Overlay type')
+  const type = oneOf(input.type, ['text', 'image', 'gif', 'video', 'audio', 'avatar'] as const, 'Overlay type')
   validateOverlayBase(input, timelineDuration)
   switch (type) {
-    case 'text':
-      validateVisual(input)
-      validateTextOverlay(input, canvas)
-      break
-    case 'image':
-      validateImageOverlay(input)
-      break
-    case 'gif':
-      validateTimedVisualOverlay(input)
-      break
-    case 'video':
-      validateVideoOverlay(input)
-      break
-    case 'audio':
-      validateAudioOverlay(input)
+    case 'text': validateVisual(input); validateTextOverlay(input, canvas); break
+    case 'image': validateImageOverlay(input); break
+    case 'gif': validateTimedVisualOverlay(input); break
+    case 'video': validateVideoOverlay(input); break
+    case 'audio': validateAudioOverlay(input); break
+    case 'avatar': validateVisual(input); validateAvatarOverlay(input, timelineDuration); break
   }
   return value as Overlay
 }
@@ -458,6 +445,9 @@ function parseMarks(value: unknown, duration: number): number[] {
 function parseSavedSessionSnapshot(value: unknown): SavedSessionSnapshot {
   const input = record(value, 'Saved session snapshot')
   const timeline = parseExportRequest({ ...input, outputPath: '/saved-session.mp4' })
+  if (timeline.overlays.some((overlay) => overlay.type === 'avatar' && overlay.renderedVideoPath)) {
+    throw new Error('Saved sessions cannot include temporary rendered avatar videos')
+  }
   const duration = timelineDuration(timeline.segments)
   const selectedOverlayId = parseSelectedOverlayId(input.selectedOverlayId)
   // Legacy saved sessions used cutPoints; an explicit marks field must win so malformed current data cannot fall back.

@@ -242,7 +242,7 @@ export function useFacePreview(
       .filter(({ result }) => !samePreviewRange(result, capturedRange)))
     setRendering(true)
     try {
-      const request = await prepareExportRequest(current, previewOutputPath)
+      const request = await prepareExportRequest(current, previewOutputPath, { materializeAvatars: true })
       if (currentGeneration !== generation.current) return
       const mediaUrl = await window.otc.previewFaces({
         ...request,

@@ -46,7 +46,7 @@ interface TimelineProps {
 const WAVEFORM_POINTS_PER_TIMELINE = 500
 
 const colors: Record<Overlay['type'], string> = {
-  text: '#a477ff', image: '#47c6ff', gif: '#ff66c4', video: '#ff9c46', audio: '#57d987'
+  text: '#a477ff', image: '#47c6ff', gif: '#ff66c4', video: '#ff9c46', audio: '#57d987', avatar: '#f4c553'
 }
 
 function textOverlayTitle(overlay: Extract<Overlay, { type: 'text' }>): string {
@@ -212,8 +212,9 @@ function TimelineOverlay({ overlay, outputTime, frameHeight, canvas }: {
       <div className="timeline-hover-text timeline-hover-text-animation" style={overlayAnimationStyle(overlay, outputTime)}>{overlay.text}</div>
     </div>
   }
-  if (overlay.type === 'image') {
-    return <div className="timeline-hover-overlay" style={style} aria-label={overlay.name}><img src={imageSource(overlay, url) || undefined} alt="" style={overlayAnimationStyle(overlay, outputTime)} /></div>
+  if (overlay.type === 'image' || overlay.type === 'avatar') {
+    const src = overlay.type === 'image' ? imageSource(overlay, url) : url
+    return <div className="timeline-hover-overlay" style={style} aria-label={overlay.name}><img src={src || undefined} alt="" style={overlayAnimationStyle(overlay, outputTime)} /></div>
   }
   return (
     <div className="timeline-hover-overlay" style={style} aria-label={overlay.name}>
@@ -273,7 +274,8 @@ function TimelineHoverFrame({ session, preview }: { session: EditSession; previe
 }
 
 function segmentTitle(segment: EditSession['segments'][number], name: string): string {
-  const replay = segment.replayGroupId ? ' · Replay ½×' : ''
+  const rate = isFreezeSegment(segment) ? null : speedLabel(segment.playbackRate)
+  const replay = segment.replayGroupId ? (rate ? ` · Replay ${rate}` : ' · Replay') : ''
   if (isFreezeSegment(segment) || !segment.transition) return `${name}${replay}`
   return `${name}${replay} · ${segment.transition.effect} ${segment.transition.duration}s`
 }
@@ -422,11 +424,15 @@ export function Timeline({
                   width: `${Math.max(0.5, (overlay.duration / duration) * 100)}%`,
                   backgroundColor: colors[overlay.type]
                 }}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onSelectOverlay(overlay.id)
+                }}
                 onPointerDown={(event) => {
                   event.stopPropagation()
                   onSelectOverlay(overlay.id)
-                  // Re-voice is anchored to the recognized recording, not a movable sound clip.
-                  if (overlay.type === 'audio' && overlay.narration) return
+                  // Re-voice and Avatar are span-bound to the timeline, not draggable in time.
+                  if (overlay.type === 'avatar' || (overlay.type === 'audio' && overlay.narration)) return
                   const startX = event.clientX
                   const originalStart = overlay.start
                   const track = event.currentTarget.parentElement?.parentElement

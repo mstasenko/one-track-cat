@@ -15,7 +15,7 @@ video without an account or an upload.
 - Cut out unwanted moments with a few marks.
 - Replay a highlight, change its speed, zoom it, or freeze a frame.
   Replay repeats the footage at half speed and carries over face blur. Other effects aren't copied, but text and effects spanning the replay stay active.
-- Add text, pictures, GIFs, reaction videos, sounds, and simple transitions.
+- Add text, pictures, GIFs, reaction videos, sounds, simple transitions, and an animated 3D cat **Avatar** driven by your video's audio and gameplay motion (with customizable hats, glasses, neckwear, lighting, right-handed gaming desk, custom cat photo fitting, Randomize avatar, swear-word paw-over-mouth reaction, and local OpenVINO AI speech precision with main-voice speaker tracking).
 - Make a regular landscape video or a 9:16 Short.
 - For Shorts, use the arrows above the timeline to set the frame position at the playhead. The frame moves smoothly between these points; click a diamond to return to one.
 - Blur, pixelate, or mask faces with the optional local face pack.
@@ -163,8 +163,8 @@ commercial use. No account or paid API is needed.
 Effects apply to the section containing the playhead when marks are present. With no marks,
 they apply to the entire video.
 
-Choose **Effects → Remove** to cut the marked section cleanly (defaulting to a hard cut, or an
-optional join transition that overlaps retained footage without reusing deleted frames).
+Choose **Effects → Remove** to cut the marked section cleanly (defaulting to a 0.5s Fade, or
+choose **None** or any transition—joins overlap retained footage without reusing deleted frames).
 Choose **Effects → Intro / Outro** (no marks needed) to transition from black at the start or to
 black at the end of the whole video with a chosen effect and duration; Intro and Outro stay
 anchored to the video ends when you insert or remove clips.

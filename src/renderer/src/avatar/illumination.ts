@@ -1,0 +1,177 @@
+import type { AvatarLighting } from '@shared/types'
+
+// One cyclic clock and five dimmers feed the lamps, fur and eye reflections.
+// Lamp order runs up the left shoulder, over the crown and down the right.
+const sets: Record<Exclude<AvatarLighting, 'studio'>, readonly [number, number, number][]> = {
+  christmas: [[1, 0.63, 0.15], [1, 0.055, 0.08], [1, 0.59, 0.125], [0.035, 1, 0.445], [0.27, 0.71, 1]],
+  cyberpunk: [[0.03, 0.64, 1], [0, 0.92, 1], [0.53, 0.21, 1], [1, 0.055, 0.74], [0.82, 0.075, 1]],
+  wizard: [[1, 0.33, 0.035], [1, 0.64, 0.21], [1, 0.73, 0.25], [1, 0.48, 0.07], [1, 0.29, 0.055]]
+}
+
+const modeOrder: readonly Exclude<AvatarLighting, 'studio'>[] = ['christmas', 'cyberpunk', 'wizard']
+export const sprites = 96
+
+export function lightCue({ lighting, time }: { lighting?: AvatarLighting; time?: number }): Float32Array {
+  const mode = lighting && lighting !== 'studio' ? modeOrder.indexOf(lighting) + 1 : 0
+  const cue = new Float32Array(24)
+  if (mode > 0 && lighting && lighting !== 'studio') {
+    const t = Number.isFinite(time) ? ((time ?? 0) % 10) * Math.PI / 5 : 0
+    cue.set([mode, t])
+    sets[lighting].forEach((rgb, i) => {
+      const power = 0.79 + 0.176 * Math.cos((i + 3) * t + 2.3 * i) + 0.065 * Math.cos((9 - i) * t - 3.8 * i)
+      cue.set([...rgb, power], 4 * i + 4)
+    })
+  }
+  return cue
+}
+
+const lamps = `
+uniform highp vec4 cue[6];
+vec3 lamp(int i){return cue[i].rgb*cue[i].w;}
+`
+
+// World-space normals use +Y down. Two large side lights and a smaller
+// top light rake across silhouettes, catching tips and polished edges.
+export const bounce = lamps + `
+in vec2 screen;
+vec3 illuminate(vec3 c,vec3 n,int id,inout float alpha){
+  float y=smoothstep(-.49,.32,screen.y);
+  vec3 left=mix(lamp(2),lamp(1),y),right=mix(lamp(4),lamp(5),y);
+  vec3 top=lamp(3);
+  if(id==2){
+    vec2 p=st-.22*D.xy;
+    float l=length((p-vec2(-.40,-.18))*vec2(.84,1.));
+    float r=length(p-vec2(.49,.08));
+    c+=lamp(2)*(1.24*(1.-smoothstep(.048,.10,l))+.22*exp(-8.*l));
+    c+=lamp(4)*(1.08*(1.-smoothstep(.046,.105,r))+.26*exp(-9.*r));
+    return c;
+  }
+  if(id==3||id==10||id==11)return c;
+  vec3 nearby=mix(left,right,smoothstep(-.14,.14,screen.x));
+  if(id==4){
+    alpha*=1.92;
+    return .27*c+1.14*nearby;
+  }
+  float z=abs(n.z);
+  vec3 incidence=max(vec3(-n.x,n.x,-n.y)-.31*z,0.);
+  // Reduce spill in recessed areas of the face and under the chin.
+  incidence.xy*=.21+.79*smoothstep(.08,.40,screen.x*vec2(-1.,1.));
+  incidence.z*=1.-smoothstep(-.57,-.07,screen.y);
+  vec3 rim=left*incidence.x+right*incidence.y+top*incidence.z;
+  float grazing=1.-z;
+  vec3 edge=nearby*grazing*grazing;
+  if(id==0||id==8){
+    float tip=id==8?.85+.82*M.x:.71+.39*layer;
+    float grain=id==8?1.:.78+.48*hash(floor(st*1.47)+floor(local.z*1.47)*step(st.y,557.));
+    return c*vec3(.94,.94,.98)+grain*tip*(rim*(.31+.63*grazing)+.085*edge);
+  }
+  if(id==25||id==26){
+    float bevel=smoothstep(.61,.93,abs(st.y)*.055);
+    alpha=sat(alpha+.27*bevel);
+    return c+nearby*(.22+.56*bevel)+.22*edge;
+  }
+  if(id==5){
+    float bevel=smoothstep(.86,.99,length(st));
+    alpha=sat(alpha+.24*bevel);
+    return c+nearby*(.09+.81*bevel)+.36*edge;
+  }
+  float metal=(id==7||id==27||id==31)?1.:0.;
+  if(id==33)return c+nearby*.105*smoothstep(.4,.96,abs(screen.x));
+  if(id==32)return mix(c,nearby,.22);
+  float strength=id>=30?.51:(id==1||id==9)?.16:.67;
+  return c+strength*(rim*(.38+.59*grazing)+edge*(.22+.42*metal));
+}
+`
+
+// A full-frame glow followed by instanced, soft-edged lens discs. All quads
+// use the same analytic fade in screen space, including the drifting embers.
+export const backdropVertex = `#version 300 es
+precision highp float;
+${lamps}
+out vec2 screen,uv;
+flat out vec4 bulb;
+flat out float focus;
+float random(float i){return fract(52.982*fract(.06711*i+.00584*i*i));}
+void main(){
+  uv=vec2(gl_VertexID&1,gl_VertexID>>1)*2.-1.;
+  int j=gl_InstanceID;
+  if(j==0){
+    screen=uv;
+    bulb=vec4(0.);
+    focus=-1.;
+  }else{
+    float i=float(j),t=cue[0].y;
+    float u=random(i+12.),v=random(i+49.),w=random(i+105.);
+    bool mainArc=j<=23;
+    float a=mainArc?(i-12.)*.19+(u-.5)*.097:(v-.5)*4.74;
+    float band=mainArc?.98+.15*(w-.5):.74+.56*w;
+    vec2 p=vec2(.67*sin(a),-.748*cos(a))*band;
+    float twinkle=.65+.35*cos(6.283*u+t*(3.+floor(6.*v)));
+    float size=mainArc?.023+.025*v:.004+.032*u*u;
+    float power=mainArc?.97:.19+.43*v;
+    int tint=1+int(mod(i*2.+floor(5.*w),5.));
+    if(cue[0].x==1.){
+      p+=.012*vec2(cos(t+7.*v),sin(t*2.+7.*w));
+      // Scatter softer reflections around a deliberately spaced colour run.
+      const int garland[23]=int[23](1,5,3,4,1,2,4,2,1,4,5,3,2,5,3,4,1,5,2,1,5,4,3);
+      if(mainArc)tint=garland[j-1];
+      if(j%7==0)size*=.37;
+    }else if(cue[0].x==2.){
+      p+=.023*vec2(cos(t+7.*v),sin(t+7.*w));
+      size*=.64;
+      power*=.71;
+      tint=p.x<0.?(p.y<0.?2:1):(p.y<0.?4:5);
+    }else{
+      float age=fract((mainArc?(i+.5*u)/23.:v)+t*.159154943);
+      p.y=.62-1.6*age;
+      p.x=(j%2==0?-1.:1.)*(.42+.34*w)+.064*sin(t*2.+9.*w);
+      size*=.32+.49*u*u;
+      power*=1.3*smoothstep(.0,.13,age)*(1.-smoothstep(.82,1.,age));
+    }
+    focus=(j%7==0)?1.:mainArc?.12+.49*w:.72*u;
+    screen=p+uv*size*4.;
+    float intensity=mainArc&&cue[0].x==1.?.55+.59*twinkle:.32+.75*twinkle;
+    bulb=vec4(cue[tint].rgb,power*cue[tint].w*intensity);
+  }
+  gl_Position=vec4(screen.x,-screen.y,.999,1.);
+}`
+
+export const backdropFragment = `#version 300 es
+precision highp float;
+${lamps}
+in vec2 screen,uv;
+flat in vec4 bulb;
+flat in float focus;
+out vec4 color;
+void main(){
+  float feather=1.-smoothstep(.74,.91,max(abs(screen.x),abs(screen.y)));
+  float dist=length(screen*vec2(1.,.92));
+  if(focus<0.){
+    float y=smoothstep(-.59,.4,screen.y);
+    vec3 tint=mix(mix(lamp(2),lamp(1),y),mix(lamp(4),lamp(5),y),smoothstep(-.23,.23,screen.x));
+    tint=mix(tint,lamp(3),smoothstep(.3,.72,-screen.y-abs(screen.x)*.59));
+    float fog=1.-smoothstep(.41,.91,dist);
+    float band=exp(-35.*(dist-.54)*(dist-.54));
+    color=vec4(.09+.66*tint,.25*fog+.10*band);
+    if(cue[0].x==2.){
+      float a=atan(screen.y,screen.x);
+      float d=abs(dist-.636);
+      float sweep=.5+.5*cos(2.*a-2.*cue[0].y);
+      float arc=smoothstep(.22,.9,sweep);
+      float ring=(.32+.68*arc)*exp(-290.*d);
+      float ticks=smoothstep(.42,.52,cos(85.*a))*smoothstep(.32,.55,sweep);
+      ring+=ticks*.48*(1.-smoothstep(.002,.007,abs(dist-.663)));
+      ring+=.38*exp(-39.*d);
+      color+=vec4(tint*.43+.1,.48)*ring;
+    }
+  }else{
+    float r=length(uv)*4.;
+    float disk=1.-smoothstep(.57-focus*.3,1.32+focus*.28,r);
+    float bloom=exp(-.34*r*r)*(1.-smoothstep(3.,4.,r));
+    float edge=exp(-19.*(r-.86)*(r-.86));
+    float glint=focus>.9?exp(-23.*abs(uv.x*uv.y)*16.)*bloom:0.;
+    float core=exp(-r*r*2.)*(.17+.71*focus)+glint;
+    color=vec4(bulb.rgb+core,bulb.a*(.56*disk+.24*bloom+.18*edge+core));
+  }
+  color.a*=feather*(1.-smoothstep(.78,.926,dist));
+}`

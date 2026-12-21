@@ -1,0 +1,42 @@
+{
+  "format": 1,
+  "modelId": "otc-avatar-models",
+  "artifacts": [
+    {
+      "path": "vad/model.onnx",
+      "bytes": 1288203,
+      "sha256": "7776b81ad1b0350c15d7f1555943b9232eb53e9ca5d989c6d0cea9ebc8664d87",
+      "url": "https://raw.githubusercontent.com/snakers4/silero-vad/066409f3d9db45a30d21dfcbf9147826ffdd7052/src/silero_vad/data/silero_vad_openvino_16k.onnx"
+    },
+    {
+      "path": "ctc/model_fp16.onnx",
+      "bytes": 189192204,
+      "sha256": "378348ee38b739cc77e77e3fb8502f0f40ed53da0dbf7401b24c25c8fafe03de",
+      "url": "https://huggingface.co/Xenova/wav2vec2-base-960h/resolve/a19f851b3d42865797e410752b4c570c871e4825/onnx/model_fp16.onnx"
+    },
+    {
+      "path": "ctc/vocab.json",
+      "bytes": 358,
+      "sha256": "4178db26b3c7570f6a47f14ac6a1c7b32950b8c2800fb097287e53776934f1c5",
+      "url": "https://huggingface.co/Xenova/wav2vec2-base-960h/resolve/a19f851b3d42865797e410752b4c570c871e4825/vocab.json"
+    },
+    {
+      "path": "ser/model_fp16.onnx",
+      "bytes": 189439719,
+      "sha256": "49d4deabda1f8c37c2b1b6bb06fa4d060ab96a4dca3b4b934e174342d32d5614",
+      "url": "https://huggingface.co/onnx-community/wav2vec2-base-superb-er-ONNX/resolve/e2191e9e8b692c19c7d96e2a1d789ab1df5b7259/onnx/model_fp16.onnx"
+    },
+    {
+      "path": "ser/config.json",
+      "bytes": 2494,
+      "sha256": "949cefff2a0214d29c70097e98451f2d448c9f53677ff9aa92df336ad7dd98dd",
+      "url": "https://huggingface.co/onnx-community/wav2vec2-base-superb-er-ONNX/resolve/e2191e9e8b692c19c7d96e2a1d789ab1df5b7259/config.json"
+    },
+    {
+      "path": "speaker/model_fp16.onnx",
+      "bytes": 14695579,
+      "sha256": "62eb2d79d363c1fd5ee093a4b0dcb5470d5ad3b7452612b67cce9b89f36c8ef3",
+      "url": "https://huggingface.co/Luigi/campplus-zh-en-onnx/resolve/aa79cf9b8628a46ca362bf9bf7cde226a470a282/campplus_zh_en_fp16.onnx"
+    }
+  ]
+}
