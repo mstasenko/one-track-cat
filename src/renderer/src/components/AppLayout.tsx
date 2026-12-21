@@ -136,7 +136,8 @@ function SidePanel({ store, session, selected, selectedFaceBlur, duration, expor
               onSpeed={(rate) => { onPause(); store.setSpeed(rate) }}
               onFocusPick={(zoom, transitionDuration, mode) => { onPause(); onFocusPick(zoom, transitionDuration, mode) }}
               onRemoveFocusZoom={() => { onPause(); store.removeFocusZoom() }}
-              onVideoTransition={(into, out) => { onPause(); store.applyVideoTransition(into, out) }}
+              onVideoTransition={(position, transition) => { onPause(); store.applyVideoTransition(position, transition) }}
+              onRemoveMarked={(cutTransition) => { onPause(); store.removeMarked(cutTransition) }}
               onFreeze={(effectDuration) => { onPause(); store.insertFreeze(effectDuration) }}
               onRemoveFreeze={() => { onPause(); store.removeFreeze() }}
               onReplay={() => { onPause(); store.insertReplay() }}
@@ -241,7 +242,6 @@ export function EditorWorkspace({
           onOverlayGestureCancel={store.cancelOverlayGesture}
           onAddMark={store.addMark}
           onClearMark={store.clearMark}
-          onRemoveMarked={store.removeMarked}
           onUndo={store.undo}
           onRedo={store.redo}
           onStep={onStep}

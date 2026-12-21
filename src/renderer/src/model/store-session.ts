@@ -1,9 +1,11 @@
-import type { EditSession, Overlay, SavedSession, SavedSessionSnapshot } from '@shared/types'
+import type { EditSession, Overlay, SavedSession, SavedSessionSnapshot, VideoTransition } from '@shared/types'
 import type { EditorState } from './editor-state'
 import { isNarrationSubtitle } from './narration-subtitles'
-import { clamp, timelineDuration, withCutTransitions } from './timeline'
-import { restoreTransitionHandles } from './transition-handles'
+import { clamp, marksAfterRemoval, removeOutputRange, timelineDuration } from './timeline'
+import { timedRangesAfterRemoval } from './timed-ranges'
+import { shortFramePointsAfterRemoval } from './short-frame'
 import { fitVideoRangeTransition } from '@shared/video-range-transition'
+import { reanchorVideoEndTransitions } from './video-range-transition'
 import { legacyShortFrameMovesToPoints, normalizeShortFramePoints } from '@shared/short-frame'
 
 let sessionWriteQueue: Promise<void> = Promise.resolve()
@@ -37,6 +39,15 @@ export function mutation(
   if (!state.session) return {}
   const previous = state.session
   let next = update(previous)
+  if (next.segments !== previous.segments && previous.videoTransitions?.length) {
+    const anchored = reanchorVideoEndTransitions(
+      previous.videoTransitions,
+      timelineDuration(previous.segments),
+      next.videoTransitions ?? [],
+      timelineDuration(next.segments)
+    )
+    next = { ...next, videoTransitions: anchored }
+  }
   if (next.videoTransitions) {
     const fitted = next.videoTransitions.map(fitVideoRangeTransition)
     if (fitted.some((effect, index) => effect !== next.videoTransitions?.[index])) next = { ...next, videoTransitions: fitted }
@@ -52,6 +63,29 @@ export function mutation(
     // Session edits are immutable, so Undo can share large waveform/source arrays safely.
     history: [...state.history.slice(-49), previous],
     future: []
+  }
+}
+
+export function sessionAfterMarkedRemoval(
+  session: EditSession,
+  start: number,
+  end: number,
+  cutTransition?: VideoTransition | null
+): EditSession {
+  const result = removeOutputRange(session.segments, session.overlays, start, end, cutTransition)
+  const cutStart = start - result.overlap
+  const duration = timelineDuration(result.segments)
+  return {
+    ...session,
+    segments: result.segments,
+    overlays: result.overlays,
+    playhead: Math.min(cutStart, duration),
+    marks: marksAfterRemoval(session.marks, cutStart, end, duration),
+    focusZooms: timedRangesAfterRemoval(session.focusZooms, cutStart, end),
+    ...(session.shortFramePoints === undefined ? {} : { shortFramePoints: shortFramePointsAfterRemoval(session.shortFramePoints, cutStart, end) }),
+    ...(session.faceBlurs === undefined ? {} : { faceBlurs: timedRangesAfterRemoval(session.faceBlurs, cutStart, end) }),
+    ...(session.videoTransitions === undefined ? {} : { videoTransitions: timedRangesAfterRemoval(session.videoTransitions, cutStart, end) }),
+    selectedOverlayId: result.overlays.some((item) => item.id === session.selectedOverlayId) ? session.selectedOverlayId : null
   }
 }
 
@@ -139,10 +173,10 @@ async function restoredSession(
   const savedWithoutLegacy = { ...saved }
   delete savedWithoutLegacy.shortFrameMoves
   delete savedWithoutLegacy.shortFramePoints
-  return restoreTransitionHandles({
+  return {
     ...savedWithoutLegacy,
     selectedOverlayId: saved.overlays.some((overlay) => overlay.id === saved.selectedOverlayId && isNarrationSubtitle(overlay)) ? null : saved.selectedOverlayId,
-    segments: withCutTransitions(saved.segments),
+    segments: saved.segments,
     canvas,
     sources,
     overlays: saved.overlays.map((overlay) => normalizeOverlay(overlay, duration)),
@@ -150,7 +184,7 @@ async function restoredSession(
     shortFramePoints,
     videoTransitions: saved.videoTransitions ?? [],
     ...(saved.faceBlurs === undefined ? {} : { faceBlurs: saved.faceBlurs })
-  })
+  }
 }
 
 export async function restoredEditorState(saved: SavedSession): Promise<{

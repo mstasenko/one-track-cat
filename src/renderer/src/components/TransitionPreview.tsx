@@ -1,5 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { ProjectCanvas } from '@shared/types'
+import { evaluateRichCatPixel, isRichCatTransition } from '@shared/cat-transitions'
 import type { TransitionPreview } from '../model/transitions'
+import type { ActiveRangeTransition } from '../model/video-range-transition'
+import { createWebGlTransitionRenderer, isGpuTransitionEffect, type WebGlTransitionRenderer } from './transition-webgl'
 import type { PreviewAudioMixer } from './usePreviewAudioMixer'
 
 interface TransitionVideoProps {
@@ -181,4 +185,137 @@ export function OutgoingTransitionVideo(props: TransitionVideoProps): React.JSX.
 
 export function IncomingTransitionVideo(props: TransitionVideoProps): React.JSX.Element | null {
   return <TransitionVideo side="current" {...props} />
+}
+
+/**
+ * Draws visually rich RGBA overlays (Matrix rain, Nyan Cat, laser eyes, claw
+ * streaks, cat eye, paw stamp, neon cat) AND full-resolution GPU WebGL shaders
+ * (Vortex swirl, Liquid ripple, Shockwave ring, Cyberpunk glitch, Cyber laser
+ * scan, Hologram dissolve, Neon warp) directly over the main player.
+ */
+export function TransitionOverlayCanvas({ preview, rangeTransition, canvas, outgoingVideoRef, incomingVideoRef, fit = 'contain', shortPosition }: {
+  preview: TransitionPreview | null
+  rangeTransition?: ActiveRangeTransition | null
+  canvas: Pick<ProjectCanvas, 'width' | 'height'>
+  outgoingVideoRef?: React.RefObject<HTMLVideoElement | null>
+  incomingVideoRef?: React.RefObject<HTMLVideoElement | null>
+  fit?: 'contain' | 'cover'
+  shortPosition?: number
+}): React.JSX.Element | null {
+  const effect = preview?.active.effect ?? rangeTransition?.effect
+  const richOverlay = Boolean(effect && isRichCatTransition(effect))
+  const gpuShader = isGpuTransitionEffect(effect)
+  const active = richOverlay || gpuShader
+  const portrait = canvas.height > canvas.width
+  const pixelated = effect === 'nyancat' || effect === 'matrix'
+  const longEdge = effect === 'nyancat' ? 96 : effect === 'matrix' ? 128 : 160
+  const shortEdge = effect === 'nyancat' ? 54 : effect === 'matrix' ? 72 : 90
+  const width = portrait ? shortEdge : longEdge
+  const height = portrait ? longEdge : shortEdge
+  const progress = preview ? preview.active.progress : (rangeTransition?.progress ?? 0)
+  const rangeDirection = preview ? undefined : rangeTransition?.direction
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const imageRef = useRef<ImageData | null>(null)
+  const glRef = useRef<{ element: HTMLCanvasElement; renderer: WebGlTransitionRenderer | null } | null>(null)
+
+  useEffect(() => () => {
+    glRef.current?.renderer?.dispose()
+    glRef.current = null
+  }, [gpuShader])
+
+  useEffect(() => {
+    if (!active || !effect) return
+    const element = canvasRef.current
+    if (!element) return
+    const aspect = canvas.height > 0 ? canvas.width / canvas.height : 16 / 9
+    if (isRichCatTransition(effect)) {
+      const context = element.getContext('2d')
+      if (!context) return
+      if (imageRef.current?.width !== width || imageRef.current.height !== height) {
+        imageRef.current = context.createImageData(width, height)
+      }
+      const image = imageRef.current
+      const data = image.data
+      let offset = 0
+      for (let y = 0; y < height; y += 1) {
+        const v = (y + 0.5) / height
+        for (let x = 0; x < width; x += 1) {
+          const u = (x + 0.5) / width
+          const sample = evaluateRichCatPixel(effect, u, v, progress, aspect)
+          data[offset] = sample.r
+          data[offset + 1] = sample.g
+          data[offset + 2] = sample.b
+          data[offset + 3] = Math.min(255, Math.round(sample.a * 255))
+          offset += 4
+        }
+      }
+      context.putImageData(image, 0, 0)
+      return
+    }
+    if (!isGpuTransitionEffect(effect)) return
+    const canvasSize = { width: canvas.width, height: canvas.height }
+    const drawShader = (): void => {
+      if (glRef.current?.element !== element) {
+        glRef.current?.renderer?.dispose()
+        glRef.current = { element, renderer: createWebGlTransitionRenderer(element) }
+      }
+      // If WebGL is unavailable, leave the overlay transparent so the CSS transition underneath stays visible.
+      glRef.current.renderer?.render({
+        effect,
+        progress,
+        canvas: canvasSize,
+        fit,
+        shortPosition,
+        outgoing: rangeDirection === 'in' ? 'black' : (rangeDirection === 'out' ? incomingVideoRef : outgoingVideoRef)?.current ?? null,
+        incoming: rangeDirection === 'out' ? 'black' : incomingVideoRef?.current ?? null
+      })
+    }
+    drawShader()
+    const onContextLost = (event: Event): void => {
+      event.preventDefault()
+      glRef.current?.renderer?.dispose()
+      glRef.current = null
+    }
+    const onContextRestored = (): void => {
+      glRef.current = null
+      drawShader()
+    }
+    element.addEventListener('webglcontextlost', onContextLost)
+    element.addEventListener('webglcontextrestored', onContextRestored)
+    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(drawShader) : null
+    resizeObserver?.observe(element)
+    const outVideo = rangeDirection ? null : outgoingVideoRef?.current
+    const inVideo = incomingVideoRef?.current
+    outVideo?.addEventListener('seeked', drawShader)
+    outVideo?.addEventListener('loadeddata', drawShader)
+    inVideo?.addEventListener('seeked', drawShader)
+    inVideo?.addEventListener('loadeddata', drawShader)
+    return () => {
+      element.removeEventListener('webglcontextlost', onContextLost)
+      element.removeEventListener('webglcontextrestored', onContextRestored)
+      resizeObserver?.disconnect()
+      outVideo?.removeEventListener('seeked', drawShader)
+      outVideo?.removeEventListener('loadeddata', drawShader)
+      inVideo?.removeEventListener('seeked', drawShader)
+      inVideo?.removeEventListener('loadeddata', drawShader)
+    }
+  }, [active, effect, progress, rangeDirection, width, height, canvas.width, canvas.height, fit, outgoingVideoRef, incomingVideoRef, shortPosition])
+
+  const blackVeil = !preview && rangeTransition?.blackVeilStyle
+    ? <div className="preview-range-black-veil" style={rangeTransition.blackVeilStyle} />
+    : null
+  if (!active || !effect) return blackVeil
+  return (
+    <>
+      {blackVeil}
+      <canvas
+        key={gpuShader ? 'gl' : '2d'}
+        ref={canvasRef}
+        width={width}
+        height={height}
+        data-transition-overlay={effect}
+        className={`preview-transition-overlay${pixelated ? ' pixelated' : ''}`}
+      />
+    </>
+  )
 }

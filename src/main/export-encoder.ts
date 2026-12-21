@@ -5,12 +5,19 @@ import { basename } from 'node:path'
 import { promisify } from 'node:util'
 import type { HardwareLabel } from '../types'
 import { ffmpegPath, hardwareFfmpegCandidates } from './binaries'
+import {
+  DEFAULT_PROBE_H264_BPS,
+  softwareBitrateArgs,
+  vaapiBitrateArgs,
+  type ExportVideoCodec,
+  type VaapiVideoCodec
+} from './export-bitrate'
 
 export { hardwareFfmpegCandidates } from './binaries'
 
 const execFileAsync = promisify(execFile)
 export const vaapiCodecs = ['av1_vaapi', 'hevc_vaapi', 'h264_vaapi'] as const
-export type VaapiCodec = typeof vaapiCodecs[number]
+export type VaapiCodec = VaapiVideoCodec
 
 export interface ExportEncoder {
   executable: string
@@ -20,6 +27,8 @@ export interface ExportEncoder {
   rawVideoFilter?: string
   videoLabel: (softwareLabel: string) => string
   output: string[]
+  /** Set on real encoders so output flags can be specialized to each export's bitrate target. */
+  codec?: ExportVideoCodec
   hardwareLabel?: HardwareLabel
 }
 
@@ -29,42 +38,47 @@ interface RenderDevice {
   pciSlot?: string
 }
 
-export function softwareEncoder(): ExportEncoder {
+export function softwareEncoder(h264TargetBps?: number): ExportEncoder {
   return {
     executable: ffmpegPath(),
     input: [],
     filterSuffix: '',
     videoLabel: (label) => label,
-    output: ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-threads', '4', '-pix_fmt', 'yuv420p'],
+    output: softwareBitrateArgs(h264TargetBps),
+    codec: 'libx264',
     hardwareLabel: 'CPU'
   }
 }
 
+function isIntelVendor(vendor: string): boolean {
+  return vendor.trim().toLowerCase() === '0x8086'
+}
+
 function renderDeviceHardwareLabel(device: RenderDevice): HardwareLabel | undefined {
-  if (device.vendor.trim().toLowerCase() !== '0x8086' || !device.pciSlot) return undefined
-  // Intel's PCI slot identifies the integrated controller; the other Intel
-  // render nodes are discrete controllers. Unknown vendors remain unlabeled.
+  if (!isIntelVendor(device.vendor) || !device.pciSlot) return undefined
+  // Intel's integrated controller occupies PCI slot 00:02.0; other Intel render
+  // nodes are discrete controllers. Non-Intel vendors remain unlabeled.
   return device.pciSlot.trim().endsWith(':00:02.0') ? 'iGPU' : 'dGPU'
 }
 
-// AV1 uses a 0–255 quality scale. 110 keeps bitrate variable and was calibrated
-// on representative 4K samples; it is not a source-quality guarantee.
-export function vaapiCodecOutput(codec: VaapiCodec): string[] {
-  return codec === 'av1_vaapi'
-    ? ['-c:v', codec, '-rc_mode', 'CQP', '-global_quality', '110']
-    : ['-c:v', codec, '-qp', '18']
+export function vaapiCodecOutput(codec: VaapiCodec, h264TargetBps = DEFAULT_PROBE_H264_BPS): string[] {
+  return vaapiBitrateArgs(codec, h264TargetBps)
+}
+
+async function readRenderDevice(entry: string): Promise<RenderDevice> {
+  const [vendor, uevent] = await Promise.all([
+    readFile(`/sys/class/drm/${entry}/device/vendor`, 'utf8').catch(() => ''),
+    readFile(`/sys/class/drm/${entry}/device/uevent`, 'utf8').catch(() => '')
+  ])
+  const pciSlot = /^PCI_SLOT_NAME=(.+)$/m.exec(uevent)?.[1]
+  return { path: `/dev/dri/${entry}`, vendor, ...(pciSlot ? { pciSlot } : {}) }
 }
 
 /** Reads the same sysfs identity used for VAAPI discovery without guessing unknown vendors. */
 export async function hardwareLabelForRenderNode(renderNode: string): Promise<HardwareLabel | undefined> {
   const entry = basename(renderNode)
   if (!/^renderD\d+$/.test(entry)) return undefined
-  const [vendor, uevent] = await Promise.all([
-    readFile(`/sys/class/drm/${entry}/device/vendor`, 'utf8').catch(() => ''),
-    readFile(`/sys/class/drm/${entry}/device/uevent`, 'utf8').catch(() => '')
-  ])
-  const pciSlot = /^PCI_SLOT_NAME=(.+)$/m.exec(uevent)?.[1]
-  return renderDeviceHardwareLabel({ path: renderNode, vendor, pciSlot })
+  return renderDeviceHardwareLabel(await readRenderDevice(entry))
 }
 
 function vaapiEncoder(executable: string, device: RenderDevice, codec: VaapiCodec): ExportEncoder {
@@ -76,36 +90,30 @@ function vaapiEncoder(executable: string, device: RenderDevice, codec: VaapiCode
     rawVideoFilter: 'format=nv12,hwupload',
     videoLabel: () => 'hardwarev',
     output: vaapiCodecOutput(codec),
+    codec,
     ...(hardwareLabel === undefined ? {} : { hardwareLabel })
   }
 }
 
 export function rankRenderDevices(devices: RenderDevice[]): RenderDevice[] {
-  // Intel's integrated graphics conventionally occupies PCI slot 00:02.0.
-  // Prefer another Intel device (such as Arc) while retaining every render node.
-  return [...devices].sort((left, right) => {
-    const rank = (device: RenderDevice): number => {
-      if (device.vendor.trim().toLowerCase() !== '0x8086') return 2
-      return device.pciSlot && !device.pciSlot.endsWith(':00:02.0') ? 0 : 1
-    }
-    return rank(left) - rank(right) || left.path.localeCompare(right.path)
-  })
+  // Prefer an Intel discrete GPU (e.g. Arc) over the integrated 00:02.0 controller,
+  // while keeping deterministic ordering across all render nodes.
+  const rank = (device: RenderDevice): number => {
+    if (!isIntelVendor(device.vendor)) return 2
+    return device.pciSlot && !device.pciSlot.endsWith(':00:02.0') ? 0 : 1
+  }
+  return [...devices].sort((left, right) => rank(left) - rank(right) || left.path.localeCompare(right.path))
 }
 
 async function renderDevices(): Promise<RenderDevice[]> {
   try {
     const entries = await readdir('/dev/dri', { withFileTypes: true })
-    const devices = await Promise.all(entries
-      .filter((entry) => entry.isCharacterDevice() && /^renderD\d+$/.test(entry.name))
-      .map(async (entry) => {
-        const path = `/dev/dri/${entry.name}`
-        const vendor = await readFile(`/sys/class/drm/${entry.name}/device/vendor`, 'utf8').catch(() => '')
-        const pciSlot = await readFile(`/sys/class/drm/${entry.name}/device/uevent`, 'utf8')
-          .then((value) => /^PCI_SLOT_NAME=(.+)$/m.exec(value)?.[1] ?? '')
-          .catch(() => '')
-        return { path, vendor, pciSlot }
-      }))
-    return rankRenderDevices(devices.filter((device) => device.vendor.trim().toLowerCase() === '0x8086'))
+    const devices = await Promise.all(
+      entries
+        .filter((entry) => entry.isCharacterDevice() && /^renderD\d+$/.test(entry.name))
+        .map((entry) => readRenderDevice(entry.name))
+    )
+    return rankRenderDevices(devices.filter((device) => isIntelVendor(device.vendor)))
   } catch {
     return []
   }

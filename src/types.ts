@@ -21,8 +21,12 @@ export interface AssetMetadata {
 }
 
 export const transitionEffects = [
-  'fade', 'dissolve', 'wipeleft', 'wiperight', 'slideleft',
-  'slideright', 'circleopen', 'zoomin', 'hblur', 'spin'
+  'fade', 'dissolve', 'fadewhite', 'fadeblack',
+  'glitch', 'cyberglitch', 'cyberscan', 'holowipe', 'datamosh', 'matrix', 'pullout', 'vortex', 'ripple', 'shockwave', 'hexshatter',
+  'nyancat', 'catlaser', 'catclaw', 'cateye', 'catpaw', 'cathead', 'catpounce',
+  'wipeleft', 'wiperight', 'slideleft', 'slideright', 'slideup',
+  'diagtl', 'radial', 'circleopen', 'vertopen', 'horzopen',
+  'zoomin', 'squeezeh', 'squeezev', 'pixelize', 'hblur', 'spin'
 ] as const
 
 export type TransitionEffect = typeof transitionEffects[number]
@@ -106,8 +110,7 @@ export interface InsertTransitions {
   back?: VideoTransition
 }
 
-export const videoRangeTransitionEffects = ['fade', 'dissolve', 'hblur'] as const
-export type VideoRangeTransitionEffect = typeof videoRangeTransitionEffects[number]
+export const videoRangeTransitionEffects = transitionEffects
 
 export interface VideoRangeTransition {
   id: string

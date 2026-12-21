@@ -21,18 +21,38 @@ function withRate(segment: VideoSegment, rate: VideoSpeed): VideoSegment {
 function splitSegments(segments: SourceSegment[], start: number, end: number, rate: VideoSpeed): SourceSegment[] {
   const result: SourceSegment[] = []
   let cursor = 0
+  // Track the outgoing segment's previous rate so speeding up a predecessor shrinks any
+  // transition handle into the next clip rather than reading past its reserved source span.
+  let previousRateScale = 1
   for (const segment of segments) {
     const duration = segmentOutputDuration(segment)
     const parts = splitSegmentForOutputRange(segment, cursor, start, end)
     const inside = parts.inside
+    const adjustedHead = (head: SourceSegment): SourceSegment => {
+      if (isFreezeSegment(head) || !head.transition || previousRateScale >= 1) return head
+      const scaled = head.transition.duration * previousRateScale
+      return withTransition(head, scaled >= 0.05 ? { ...head.transition, duration: scaled } : undefined)
+    }
     if (!inside || isFreezeSegment(inside) || segmentPlaybackRate(segment) === rate) {
-      result.push(segment)
+      result.push(adjustedHead(segment))
+      previousRateScale = 1
       cursor += duration
       continue
     }
-    if (parts.before) result.push(parts.before)
-    result.push(withTransition(withRate(inside, rate), inside.transition))
-    if (parts.after) result.push(parts.after)
+    const oldRate = segmentPlaybackRate(segment)
+    if (parts.before) {
+      result.push(adjustedHead(parts.before))
+      result.push(withTransition(withRate(inside, rate), inside.transition))
+    } else {
+      const scaledInside = adjustedHead(inside)
+      result.push(withTransition(withRate(scaledInside as VideoSegment, rate), !isFreezeSegment(scaledInside) ? scaledInside.transition : undefined))
+    }
+    if (parts.after) {
+      result.push(parts.after)
+      previousRateScale = 1
+    } else {
+      previousRateScale = oldRate / rate
+    }
     cursor += duration
   }
   return result

@@ -30,7 +30,7 @@ function previewProps(session: EditSession, playing: boolean): PreviewProps {
     onPlayingChange: vi.fn(), onZoom: vi.fn(), onPlayhead: vi.fn(), onSelect: vi.fn(),
     onOverlayChange: vi.fn(), onOverlayGestureStart: vi.fn(), onOverlayGestureEnd: vi.fn(),
     onOverlayGestureCancel: vi.fn(), onAddMark: vi.fn(), onClearMark: vi.fn(),
-    onRemoveMarked: vi.fn(), onUndo: vi.fn(), onRedo: vi.fn(), onStep: vi.fn(),
+    onUndo: vi.fn(), onRedo: vi.fn(), onStep: vi.fn(),
     focusPicking: null, onFocusZoom: vi.fn(), onCancelFocusPick: vi.fn(), renderedPreview: null
   }
 }

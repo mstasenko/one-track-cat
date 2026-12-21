@@ -34,7 +34,6 @@ export function props(overrides: Partial<PreviewProps> = {}): PreviewProps {
     onOverlayGestureCancel: vi.fn(),
     onAddMark: vi.fn(),
     onClearMark: vi.fn(),
-    onRemoveMarked: vi.fn(),
     onUndo: vi.fn(),
     onRedo: vi.fn(),
     onStep: vi.fn(),

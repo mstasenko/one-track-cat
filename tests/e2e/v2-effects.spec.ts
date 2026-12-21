@@ -111,7 +111,7 @@ test('Zoom and freeze match hover preview', async () => {
     await expect(page.getByRole('button', { name: 'Clear left mark', exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: 'Clear right mark', exact: true })).toBeVisible()
     const controls = page.locator('.transport').locator(':scope > *')
-    await expect(controls).toHaveCount(13)
+    await expect(controls).toHaveCount(12)
     const layout = await controls.evaluateAll((elements) => elements.map((element) => {
       const rect = element.getBoundingClientRect()
       return { center: rect.top + rect.height / 2, right: rect.right }

@@ -9,6 +9,7 @@ import type {
 } from '@shared/types'
 import { timedRangesAfterInsertion } from './timed-ranges'
 import { shortFramePointsAfterInsertion } from './short-frame'
+import { reanchorVideoEndTransitions } from './video-range-transition'
 import { isFreezeSegment, segmentOutputDuration, segmentPlaybackRate, segmentSourceDuration, timelineDuration } from '@shared/segment-time'
 
 export { isFreezeSegment, segmentOutputDuration, segmentPlaybackRate, segmentSourceDuration, timelineDuration } from '@shared/segment-time'
@@ -167,19 +168,52 @@ function trimOverlaysForRemoval(overlays: Overlay[], start: number, end: number)
   })
 }
 
+function applyCutJoinTransition(
+  cleaned: SourceSegment[],
+  joinIndex: number,
+  cutTransition: VideoTransition | null | undefined
+): number {
+  if (joinIndex <= 0 || joinIndex >= cleaned.length) return 0
+  const previous = cleaned[joinIndex - 1]
+  const joined = cleaned[joinIndex]
+  if (!previous || !joined || isFreezeSegment(joined)) return 0
+  if (cutTransition && !isFreezeSegment(previous)) {
+    // Reserve the transition handle strictly from retained footage in `previous` so deleted
+    // frames inside [start, end] are never read back during preview or export.
+    const candidate = Math.min(
+      cutTransition.duration,
+      segmentOutputDuration(previous) / 2,
+      segmentOutputDuration(joined)
+    )
+    if (candidate >= 0.05) {
+      const rate = segmentPlaybackRate(previous)
+      cleaned[joinIndex - 1] = withTransition(
+        { ...previous, sourceEnd: previous.sourceEnd - candidate * rate },
+        previous.transition
+      )
+      cleaned[joinIndex] = withTransition(joined, { effect: cutTransition.effect, duration: candidate })
+      return candidate
+    }
+  }
+  cleaned[joinIndex] = withTransition(joined)
+  return 0
+}
+
 export function removeOutputRange(
   segments: SourceSegment[],
   overlays: Overlay[],
   rawStart: number,
-  rawEnd: number
-): { segments: SourceSegment[]; overlays: Overlay[] } {
+  rawEnd: number,
+  cutTransition?: VideoTransition | null
+): { segments: SourceSegment[]; overlays: Overlay[]; overlap: number } {
   const duration = timelineDuration(segments)
   const start = clamp(Math.min(rawStart, rawEnd), 0, duration)
   const end = clamp(Math.max(rawStart, rawEnd), 0, duration)
-  if (end - start <= EPSILON) return { segments, overlays }
+  if (end - start <= EPSILON) return { segments, overlays, overlap: 0 }
 
   const output: SourceSegment[] = []
   let outputCursor = 0
+  let joinIndex = -1
   for (const segment of segments) {
     const segmentDuration = segmentOutputDuration(segment)
     const segmentOutputEnd = outputCursor + segmentDuration
@@ -187,9 +221,15 @@ export function removeOutputRange(
     const keepAfter = clamp(segmentOutputEnd - end, 0, segmentDuration)
     const rate = segmentPlaybackRate(segment)
 
+    const bordersCutEnd = start > EPSILON && output.length > 0 &&
+      outputCursor <= end + EPSILON && segmentOutputEnd > end + EPSILON
+
     if (isFreezeSegment(segment)) {
       const keptDuration = keepBefore + keepAfter
-      if (keptDuration > EPSILON) output.push({ ...segment, id: makeId('freeze'), duration: keptDuration })
+      if (keptDuration > EPSILON) {
+        if (joinIndex < 0 && bordersCutEnd && keepAfter > EPSILON) joinIndex = output.length
+        output.push({ ...segment, id: makeId('freeze'), duration: keptDuration })
+      }
       outputCursor = segmentOutputEnd
       continue
     }
@@ -202,6 +242,10 @@ export function removeOutputRange(
       }, segment.transition))
     }
     if (keepAfter > EPSILON) {
+      if (joinIndex < 0 && start > EPSILON && output.length > 0 &&
+        outputCursor <= end + EPSILON && segmentOutputEnd > end + EPSILON) {
+        joinIndex = output.length
+      }
       output.push(withTransition({
         ...segment,
         id: makeId('segment'),
@@ -212,11 +256,13 @@ export function removeOutputRange(
     outputCursor = segmentOutputEnd
   }
 
+  // A transition cannot lead into the first remaining clip because there is no outgoing frame.
+  const cleaned = output.map((segment, index) => index === 0 ? withTransition(segment) : segment)
+  const overlap = applyCutJoinTransition(cleaned, joinIndex, cutTransition)
   return {
-    // A transition cannot lead into the first remaining clip because there is no
-    // outgoing frame. Removing it also keeps restored projects deterministic.
-    segments: withCutTransitions(output.map((segment, index) => index === 0 ? withTransition(segment) : segment)),
-    overlays: trimOverlaysForRemoval(overlays, start, end)
+    segments: cleaned,
+    overlays: trimOverlaysForRemoval(overlays, start - overlap, end),
+    overlap
   }
 }
 
@@ -237,21 +283,6 @@ export function withTransition(
   delete plainSegment.transition
   const fitted = fittedTransition(transition, segmentOutputDuration(segment))
   return fitted ? { ...plainSegment, transition: fitted } : plainSegment
-}
-
-/** Soften removed sections without changing timing or fades chosen for inserts. */
-export function withCutTransitions(segments: SourceSegment[]): SourceSegment[] {
-  const result = segments.map((segment, index) => {
-    const previous = segments[index - 1]
-    if (!previous || isFreezeSegment(previous) || isFreezeSegment(segment) || segment.transition ||
-      previous.sourceId !== segment.sourceId) return segment
-    // A forward source gap identifies a cut; contiguous footage and replays stay untouched.
-    const gap = (segment.sourceStart - previous.sourceEnd) / segmentPlaybackRate(previous)
-    const duration = Math.min(0.5, gap, segmentOutputDuration(previous), segmentOutputDuration(segment))
-    if (duration < 0.05) return segment
-    return withTransition(segment, { effect: 'fade', duration })
-  })
-  return result.some((segment, index) => segment !== segments[index]) ? result : segments
 }
 
 function overlaysAfterInsertion(overlays: Overlay[], point: number, duration: number): Overlay[] {
@@ -280,7 +311,8 @@ export function normalizedMarks(marks: number[], total: number): number[] {
 
 /** Ripple output-timed edits around inserted base media. */
 export function insertOutputGap(session: EditSession, point: number, duration: number): EditSession {
-  const total = timelineDuration(session.segments) + duration
+  const previousTotal = timelineDuration(session.segments)
+  const total = previousTotal + duration
   const faceBlurs = session.faceBlurs === undefined
     ? undefined
     : timedRangesAfterInsertion(session.faceBlurs, point, duration)
@@ -293,7 +325,12 @@ export function insertOutputGap(session: EditSession, point: number, duration: n
     }),
     ...(faceBlurs === undefined ? {} : { faceBlurs }),
     ...(session.videoTransitions === undefined ? {} : {
-      videoTransitions: timedRangesAfterInsertion(session.videoTransitions, point, duration)
+      videoTransitions: reanchorVideoEndTransitions(
+        session.videoTransitions,
+        previousTotal,
+        timedRangesAfterInsertion(session.videoTransitions, point, duration),
+        total
+      )
     }),
     marks: normalizedMarks(session.marks.map((mark) =>
       mark > point + EPSILON ? mark + duration : mark

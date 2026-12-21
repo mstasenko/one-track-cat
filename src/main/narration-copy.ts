@@ -1,6 +1,7 @@
 import type { ExportRequest } from '../types'
 import { isAudioEnabledOverlay } from '../audio-envelope'
 import { addAudioOverlayFilters } from './audio-filters'
+import { STRIP_METADATA_ARGS } from './export-bitrate'
 
 /** Audio-only narration changes need no video decoder/encoder, and no new frames. */
 export function narrationCopyArgs(request: ExportRequest, output: string): string[] | null {
@@ -24,6 +25,6 @@ export function narrationCopyArgs(request: ExportRequest, output: string): strin
   addAudioOverlayFilters(filters, inputs, source.duration)
   return [...args, '-filter_complex_threads', '2', '-filter_complex', filters.join(';'),
     '-map', '0:v:0', '-map', '[aout]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '256k',
-    '-t', String(source.duration), '-map_metadata:g', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
+    '-t', String(source.duration), ...STRIP_METADATA_ARGS,
     '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', output]
 }

@@ -20,12 +20,12 @@ import { gameAudioGainAtOutputTime } from '@shared/audio-envelope'
 import { usePreviewAudioMixer, type PreviewAudioMixer } from './usePreviewAudioMixer'
 import { RenderedPreview } from './RenderedPreview'
 import { FocusZoomCircle } from './FocusZoomCircle'
-import { IncomingTransitionVideo, OutgoingTransitionVideo } from './TransitionPreview'
+import { IncomingTransitionVideo, OutgoingTransitionVideo, TransitionOverlayCanvas } from './TransitionPreview'
 import { mediaSource } from './preview-media'
 import type { RenderedFacePreview } from '../model/use-face-preview'
-import { videoRangeStyleAtTime } from '../model/video-range-transition'
+import { activeComplexRangeTransitionAtTime, videoRangeStyleAtTime } from '../model/video-range-transition'
 import { isShortCanvas } from '@shared/short-frame'
-import { previewContext, previewHandoff, previewSeekTime, previewSourceFps, shortFrameGuideRect, shortFrameGuideStyle, previewAudioCut, updateIncomingTransitionPlayhead, type AudioTail, type TransitionPreviewSnapshot } from './preview-context'
+import { previewContext, previewHandoff, previewSeekTime, previewSourceFps, shortFrameGuideRect, shortFrameGuideStyle, shortTransitionPosition, previewAudioCut, updateIncomingTransitionPlayhead, type AudioTail, type TransitionPreviewSnapshot } from './preview-context'
 import { ShortSourceBackdrop } from './ShortSourceBackdrop'
 
 export interface PreviewProps {
@@ -44,7 +44,6 @@ export interface PreviewProps {
   onOverlayGestureCancel: () => void
   onAddMark: () => void
   onClearMark: (side: MarkSide) => void
-  onRemoveMarked: () => void
   onUndo: () => void
   onRedo: () => void
   onStep: (direction: -1 | 1) => void
@@ -164,7 +163,9 @@ function SourcePreview(props: SourcePreviewProps): React.JSX.Element {
   })
   const { waitingForSwitchedFrame, secondary, incomingTransition, incomingRenderPreview, incomingAudioFallback,
     fallbackAudio, audibleFallback, primaryHidden, mainTransition, clockPreview, fallbackClock } = handoff
-  const rangeStyle = videoRangeStyleAtTime(props.session.videoTransitions ?? [], visualTime)
+  const rangeTransitions = props.session.videoTransitions ?? []
+  const rangeTransition = activeComplexRangeTransitionAtTime(rangeTransitions, visualTime, props.session.canvas)
+  const rangeStyle = videoRangeStyleAtTime(rangeTransitions, visualTime, props.session.canvas)
   const short = isShortCanvas(props.session.canvas)
   const shortFrameStyle = shortFrameGuideStyle(props.session, visualTime)
   const previewFit = short ? 'contain' : props.session.canvas.fit
@@ -309,6 +310,8 @@ function SourcePreview(props: SourcePreviewProps): React.JSX.Element {
     if (props.session.playhead >= props.total && props.playing) onPlayingChangeRef.current(false)
   }, [props.playing, props.session.playhead, props.total])
 
+  const transitionLayer = <TransitionOverlayCanvas preview={mainTransition ?? incomingRenderPreview} rangeTransition={rangeTransition} canvas={props.session.canvas} outgoingVideoRef={secondaryVideoRef} incomingVideoRef={incomingAudioFallback ? incomingVideoRef : videoRef} fit={short ? 'cover' : previewFit} shortPosition={shortTransitionPosition(props.session, visualTime)} />
+
   const overlays = <PreviewOverlays
     session={props.session}
     playing={props.playing}
@@ -391,11 +394,13 @@ function SourcePreview(props: SourcePreviewProps): React.JSX.Element {
           updatePlayback(video, props.session, activeSegment, mediaTimeOffset, props.total, onPlayheadRef.current, onPlayingChangeRef.current)
         }}
       />
+      {!short && transitionLayer}
       {!short && <FocusZoomCircle {...circleProps} />}
       {mediaError && <div className="preview-error" role="alert">{mediaError}</div>}
       {!short && overlays}
     </div>
     {short && shortFrameStyle && <div ref={shortFrameRef} className="short-frame-guide" style={shortFrameStyle}>
+      {transitionLayer}
       <FocusZoomCircle {...circleProps} />
       {overlays}
     </div>}
@@ -480,7 +485,6 @@ export function Preview(props: PreviewProps): React.JSX.Element {
         onStep={props.onStep}
         onAddMark={props.onAddMark}
         onClearMark={props.onClearMark}
-        onRemoveMarked={props.onRemoveMarked}
         onUndo={props.onUndo}
         onRedo={props.onRedo}
       />

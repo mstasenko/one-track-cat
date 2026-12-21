@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rename, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { ExportRequest, Overlay, SourceSegment, VisualOverlayBase } from '../types'
+import { exportBitrateTarget, STRIP_METADATA_ARGS, withExportBitrate } from './export-bitrate'
 import { exportEncoders, integratedDecodeDevice, softwareEncoder } from './export-encoder'
 import { ensureDiskSpace, ensureFaceExportDiskSpace } from './export-space'
 import { jobs } from './jobs'
@@ -26,6 +27,7 @@ import { audioTempoFilter, segmentAudioEnvelope } from './segment-audio'
 import { narrationCopyArgs } from './narration-copy'
 import { ffmpegPath } from './binaries'
 import { spinTransitionFilters } from '../spin-transition'
+import { creativeTransitionFilters } from '../creative-transitions'
 import { addFocusZoomFilters } from './focus-zoom'
 import { prepareFfmpegArguments } from './ffmpeg-arguments'
 export { loopsInput } from './export-inputs'
@@ -178,53 +180,50 @@ function addVideoBaseFilters(
     const nextLabel = required(videoSegments[index], 'A timeline video segment is missing')
     const joinedLabel = `[vjoin${index}]`
     if (segment.kind !== 'freeze' && segment.transition) {
+      // Split the preceding clip's tail handle and the incoming clip's head so
+      // the overlap transition consumes only the handle without shortening audio.
       const duration = segment.transition.duration
       const prefix = `vprefix${index}`
       const outgoing = `voutgoing${index}`
-      const mixed = `vmixed${index}`
+      const mixed = `[vmixed${index}]`
       const incomingHead = `vincoming${index}`
       const incomingRemainder = `vremainder${index}`
-      const prefixLabel = `[${prefix}]`
-      const outgoingLabel = `[${outgoing}]`
-      const mixedLabel = `[${mixed}]`
-      const incomingHeadLabel = `[${incomingHead}]`
-      const incomingRemainderLabel = `[${incomingRemainder}]`
-      const trimmedPrefixLabel = `[${prefix}trimmed]`
-      const trimmedOutgoingLabel = `[${outgoing}trimmed]`
-      const trimmedIncomingHeadLabel = `[${incomingHead}trimmed]`
-      const trimmedIncomingRemainderLabel = `[${incomingRemainder}trimmed]`
       const nextSegment = request.segments[index + 1]
       const nextHandle = nextSegment?.kind !== 'freeze' ? nextSegment?.transition?.duration ?? 0 : 0
-      const incomingVideoDuration = segmentOutputDuration(segment) + nextHandle
-      const hasRemainder = incomingVideoDuration > duration
-      const resetVideoTimestamps = 'setpts=PTS-STARTPTS,settb=AVTB'
+      const hasRemainder = segmentOutputDuration(segment) + nextHandle > duration
+      const resetTs = 'setpts=PTS-STARTPTS,settb=AVTB'
 
       filters.push(
-        `${currentLabel}split=2${prefixLabel}${outgoingLabel}`,
-        `${prefixLabel}trim=end=${seconds(outputDuration)},${resetVideoTimestamps}${trimmedPrefixLabel}`,
-        `${outgoingLabel}trim=start=${seconds(outputDuration)}:duration=${seconds(duration)},${resetVideoTimestamps},fps=${request.canvas.fps}${trimmedOutgoingLabel}`
+        `${currentLabel}split=2[${prefix}][${outgoing}]`,
+        `[${prefix}]trim=end=${seconds(outputDuration)},${resetTs}[${prefix}trimmed]`,
+        `[${outgoing}]trim=start=${seconds(outputDuration)}:duration=${seconds(duration)},${resetTs},fps=${request.canvas.fps}[${outgoing}trimmed]`
       )
       if (hasRemainder) {
         filters.push(
-          `${nextLabel}split=2${incomingHeadLabel}${incomingRemainderLabel}`,
-          `${incomingHeadLabel}trim=duration=${seconds(duration)},${resetVideoTimestamps},fps=${request.canvas.fps}${trimmedIncomingHeadLabel}`,
-          `${incomingRemainderLabel}trim=start=${seconds(duration)},${resetVideoTimestamps}${trimmedIncomingRemainderLabel}`
+          `${nextLabel}split=2[${incomingHead}][${incomingRemainder}]`,
+          `[${incomingHead}]trim=duration=${seconds(duration)},${resetTs},fps=${request.canvas.fps}[${incomingHead}trimmed]`,
+          `[${incomingRemainder}]trim=start=${seconds(duration)},${resetTs}[${incomingRemainder}trimmed]`
         )
       } else {
-        filters.push(`${nextLabel}trim=duration=${seconds(duration)},${resetVideoTimestamps},fps=${request.canvas.fps}${trimmedIncomingHeadLabel}`)
+        filters.push(`${nextLabel}trim=duration=${seconds(duration)},${resetTs},fps=${request.canvas.fps}[${incomingHead}trimmed]`)
       }
-      if (segment.transition.effect === 'spin') filters.push(...spinTransitionFilters(trimmedOutgoingLabel,
-        trimmedIncomingHeadLabel, outgoing, incomingHead, mixedLabel, request.canvas.fps, duration, request.canvas.width, request.canvas.height))
+      const creative = creativeTransitionFilters(
+        segment.transition.effect, `[${outgoing}trimmed]`, `[${incomingHead}trimmed]`,
+        outgoing, incomingHead, mixed, request.canvas.fps, duration, request.canvas.width, request.canvas.height
+      )
+      if (creative) filters.push(...creative)
+      else if (segment.transition.effect === 'spin') filters.push(...spinTransitionFilters(`[${outgoing}trimmed]`,
+        `[${incomingHead}trimmed]`, outgoing, incomingHead, mixed, request.canvas.fps, duration, request.canvas.width, request.canvas.height))
       else if (segment.transition.effect === 'fade' || segment.transition.effect === 'dissolve') filters.push(
-        `${trimmedOutgoingLabel}${trimmedIncomingHeadLabel}${clipFadeFilter(`vfade${index}`, duration, request.canvas.fps, segment.transition.effect)}${mixedLabel}`
+        `[${outgoing}trimmed][${incomingHead}trimmed]${clipFadeFilter(`vfade${index}`, duration, request.canvas.fps, segment.transition.effect)}${mixed}`
       )
       else filters.push(
-        `${trimmedOutgoingLabel}${trimmedIncomingHeadLabel}xfade=transition=${segment.transition.effect}:` +
-        `duration=${seconds(duration)}:offset=0${mixedLabel}`
+        `[${outgoing}trimmed][${incomingHead}trimmed]xfade=transition=${segment.transition.effect}:` +
+        `duration=${seconds(duration)}:offset=0${mixed}`
       )
       const concatInputs = hasRemainder
-        ? `${trimmedPrefixLabel}${mixedLabel}${trimmedIncomingRemainderLabel}`
-        : `${trimmedPrefixLabel}${mixedLabel}`
+        ? `[${prefix}trimmed]${mixed}[${incomingRemainder}trimmed]`
+        : `[${prefix}trimmed]${mixed}`
       filters.push(`${concatInputs}concat=n=${hasRemainder ? 3 : 2}:v=1:a=0${joinedLabel}`)
     } else {
       filters.push(`${currentLabel}${nextLabel}concat=n=2:v=1:a=0${joinedLabel}`)
@@ -412,6 +411,9 @@ async function encodeVideo(
     await encodeWithFaces(workerRequest, inputArgs, filter, directory, output, duration, jobId, faceContext)
     return
   }
+  // Compute target from the original un-trimmed request sources so full-file
+  // size/duration reflects true source bitrate rather than a trimmed segment span.
+  const bitrateTarget = exportBitrateTarget(request)
   const restrictedNode = await restrictedIntelRenderNode()
   if (restrictedNode) {
     await ensureFaceExportDiskSpace(request, directory)
@@ -421,21 +423,22 @@ async function encodeVideo(
     } catch (error) {
       if (isCancellation(error)) throw error
     }
-    const encoder = softwareEncoder()
+    const encoder = withExportBitrate(softwareEncoder(), bitrateTarget)
     const graph = encoderGraph(encoder, filter.graph, filter.videoLabel)
     await jobs.run(
-      encoder.executable, await prepareFfmpegArguments(encoderArgs(encoder, inputArgs, filter, graph, duration, output), directory),
+      encoder.executable, await prepareFfmpegArguments(encoderArgs(encoder, inputArgs, filter, graph, duration, request.canvas.fps, output), directory),
       'export', duration, jobId, 'GPU authorization or encoding unavailable; using CPU',
       { phase: 'encoding', hardwareLabel: 'CPU' }
     )
     return
   }
   const encoders = await exportEncoders()
-  for (const [index, encoder] of encoders.entries()) {
+  for (const [index, candidate] of encoders.entries()) {
+    const encoder = withExportBitrate(candidate, bitrateTarget)
     const graph = encoderGraph(encoder, filter.graph, filter.videoLabel)
     try {
       await jobs.run(
-        encoder.executable, await prepareFfmpegArguments(encoderArgs(encoder, inputArgs, filter, graph, duration, output), directory),
+        encoder.executable, await prepareFfmpegArguments(encoderArgs(encoder, inputArgs, filter, graph, duration, request.canvas.fps, output), directory),
         'export', duration, jobId, '',
         { phase: 'encoding', hardwareLabel: encoder.hardwareLabel }
       )
@@ -454,15 +457,17 @@ function encoderArgs(
   filter: ReturnType<typeof buildFilterGraph>,
   graph: string,
   duration: number,
+  fps: number,
   output: string
 ): string[] {
   return [
     ...encoder.input, ...inputArgs,
     '-filter_complex_threads', '4', '-filter_complex', graph,
     '-map', `[${encoder.videoLabel(filter.videoLabel)}]`, '-map', `[${filter.audioLabel}]`,
+    '-r:v', String(fps), '-fps_mode:v', 'cfr',
     '-t', seconds(duration), ...encoder.output,
     '-c:a', 'aac', '-b:a', '256k',
-    '-map_metadata:g', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
+    ...STRIP_METADATA_ARGS,
     '-movflags', '+faststart',
     '-progress', 'pipe:1', '-nostats', output
   ]

@@ -321,7 +321,8 @@ describe('IPC input validation', () => {
     })).toThrow('overlap')
     expect(() => parseExportRequest({ ...request, videoTransitions: 'bad' })).toThrow('array')
     expect(() => parseExportRequest({ ...request, videoTransitions: [{ ...transition, start: 2 }] })).toThrow('past')
-    expect(() => parseExportRequest({ ...request, videoTransitions: [{ ...transition, into: { effect: 'wipeleft', duration: 0.5 } }] })).toThrow('not supported')
+    expect(parseExportRequest({ ...request, videoTransitions: [{ ...transition, into: { effect: 'wipeleft', duration: 0.5 } }] }).videoTransitions?.[0]?.into?.effect).toBe('wipeleft')
+    expect(() => parseExportRequest({ ...request, videoTransitions: [{ ...transition, into: { effect: 'bogus', duration: 0.5 } }] })).toThrow('not supported')
     expect(() => parseExportRequest({ ...request, videoTransitions: [{ ...transition, into: undefined, out: undefined }] })).toThrow('start or end')
     expect(() => parseExportRequest({ ...request, videoTransitions: [transition, { ...transition }] })).toThrow('unique')
     expect(() => parseSavedSession({

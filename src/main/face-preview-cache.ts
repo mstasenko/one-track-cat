@@ -6,6 +6,7 @@ import type { ExportRequest } from '../types'
 import { focusZoomDefaultTransitionDuration } from '../focus-zoom'
 import { timelineDuration } from '../segment-time'
 import { ffmpegPath } from './binaries'
+import { STRIP_METADATA_ARGS } from './export-bitrate'
 import { requireFacePack } from './face-pack'
 import { jobs } from './jobs'
 
@@ -37,7 +38,9 @@ interface CompletedPreview {
 let completedPreview: CompletedPreview | undefined
 
 const cacheVersion = 1
-const currentEncodingPolicy = 2
+// Bump whenever export encoder rate control changes so stale previews are re-encoded.
+// Policy 3: YouTube-targeted, source-bitrate-capped VAAPI VBR / x264 VBV encoding.
+const currentEncodingPolicy = 3
 const cacheFileName = 'preview.json'
 const maximumCacheBytes = 16 * 1024
 const rangeTolerance = 0.0001
@@ -207,12 +210,20 @@ export async function rememberFacePreview(key: string, path: string, range?: Fac
   }).catch(() => undefined)
 }
 
-export async function loadFacePreview(key: string, path: string): Promise<FacePreviewCacheRecord | undefined> {
-  const record = await readPersistedRecord(cachePath(path))
+async function loadStampedRecord(
+  metadataPath: string,
+  key: string,
+  path: string
+): Promise<FacePreviewCacheRecord | undefined> {
+  const record = await readPersistedRecord(metadataPath)
   if (record?.key !== key) return undefined
   const outputStamp = await fileStamp(path)
   if (!outputStamp || !sameStamp(outputStamp, record.outputStamp)) return undefined
   return record
+}
+
+export function loadFacePreview(key: string, path: string): Promise<FacePreviewCacheRecord | undefined> {
+  return loadStampedRecord(cachePath(path), key, path)
 }
 
 /** Persist and reload metadata for the immutable range media itself. */
@@ -232,15 +243,11 @@ export async function rememberFacePreviewRange(
   }).catch(() => undefined)
 }
 
-export async function loadFacePreviewRange(
+export function loadFacePreviewRange(
   key: string,
   path: string
 ): Promise<FacePreviewCacheRecord | undefined> {
-  const record = await readPersistedRecord(rangeCachePath(path))
-  if (record?.key !== key) return undefined
-  const outputStamp = await fileStamp(path)
-  if (!outputStamp || !sameStamp(outputStamp, record.outputStamp)) return undefined
-  return record
+  return loadStampedRecord(rangeCachePath(path), key, path)
 }
 
 function fullRange(range: FacePreviewRange | undefined, request: ExportRequest): boolean {
@@ -280,7 +287,7 @@ export async function tryReuseFacePreview(
   }
   await jobs.run(ffmpegPath(), [
     '-hide_banner', '-y', '-i', record.path, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy',
-    '-map_metadata:g', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1', '-movflags', '+faststart',
+    ...STRIP_METADATA_ARGS, '-movflags', '+faststart',
     '-progress', 'pipe:1', '-nostats', temporaryOutput
   ], 'export', duration, jobId, 'Reusing completed face preview', { phase: 'finalizing' })
   const afterKey = await snapshotFacePreview(request)

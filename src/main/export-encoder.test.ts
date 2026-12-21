@@ -79,12 +79,21 @@ describe('export encoder', () => {
     expect(args).toEqual(expect.arrayContaining(['-frames:v', '1']))
   })
 
-  it('uses AV1 CQP options while retaining QP options for HEVC and H.264', () => {
-    expect(vaapiCodecOutput('av1_vaapi')).toEqual(['-c:v', 'av1_vaapi', '-rc_mode', 'CQP', '-global_quality', '110'])
-    expect(vaapiCodecOutput('hevc_vaapi')).toEqual(['-c:v', 'hevc_vaapi', '-qp', '18'])
-    expect(vaapiCodecOutput('h264_vaapi')).toEqual(['-c:v', 'h264_vaapi', '-qp', '18'])
+  it('uses VAAPI VBR options scaled to codec efficiency and target bitrate', () => {
+    expect(vaapiCodecOutput('av1_vaapi')).toEqual([
+      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '3250k', '-maxrate', '4063k', '-bufsize', '6500k'
+    ])
+    expect(vaapiCodecOutput('hevc_vaapi')).toEqual([
+      '-c:v', 'hevc_vaapi', '-rc_mode', 'VBR', '-b:v', '3750k', '-maxrate', '4688k', '-bufsize', '7500k'
+    ])
+    expect(vaapiCodecOutput('h264_vaapi')).toEqual([
+      '-c:v', 'h264_vaapi', '-rc_mode', 'VBR', '-b:v', '5000k', '-maxrate', '6250k', '-bufsize', '10000k'
+    ])
+    expect(vaapiCodecOutput('av1_vaapi', 24_000_000)).toEqual([
+      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '15600k', '-maxrate', '19500k', '-bufsize', '31200k'
+    ])
     expect(vaapiProbeArgs('/dev/dri/renderD128', 'av1_vaapi')).toEqual(expect.arrayContaining([
-      '-rc_mode', 'CQP', '-global_quality', '110'
+      '-rc_mode', 'VBR', '-b:v', '3250k', '-maxrate', '4063k', '-bufsize', '6500k'
     ]))
   })
 
@@ -186,5 +195,39 @@ describe('export encoder', () => {
     fsMocks.readdir.mockResolvedValue([])
     await expect(integratedDecodeDevice()).resolves.toBeUndefined()
     expect(fsMocks.access).not.toHaveBeenCalled()
+  })
+
+  it('discovers working Intel VAAPI encoders ahead of CPU fallback and caches the result', async () => {
+    vi.resetModules()
+    vi.stubEnv('otc_CPU_ONLY', '0')
+    fsMocks.readdir.mockResolvedValue([
+      { name: 'renderD128', isCharacterDevice: () => true },
+      { name: 'renderD129', isCharacterDevice: () => true }
+    ])
+    fsMocks.readFile.mockImplementation((path: string) => Promise.resolve(
+      path.endsWith('/vendor')
+        ? '0x8086\n'
+        : path.includes('renderD129') ? 'PCI_SLOT_NAME=0000:03:00.0\n' : 'PCI_SLOT_NAME=0000:00:02.0\n'
+    ))
+    fsMocks.access.mockImplementation((path: string) =>
+      path === '/usr/bin/ffmpeg' ? Promise.reject(new Error('missing')) : Promise.resolve(undefined))
+    childMocks.execFile.mockImplementation((_file: string, args: string[], _options: object,
+      callback: (error: Error | null) => void) => {
+      const codec = args[args.indexOf('-c:v') + 1]
+      const device = args[args.indexOf('-vaapi_device') + 1]
+      callback(device === '/dev/dri/renderD129' && codec === 'av1_vaapi' ? null : new Error('unsupported'))
+    })
+    const fresh = await import('./export-encoder')
+    const encoders = await fresh.exportEncoders()
+    expect(encoders).toHaveLength(2)
+    expect(encoders[0]).toMatchObject({
+      executable: '/usr/local/bin/ffmpeg',
+      codec: 'av1_vaapi',
+      hardwareLabel: 'dGPU',
+      input: ['-vaapi_device', '/dev/dri/renderD129']
+    })
+    expect(encoders[0]?.videoLabel('ignored')).toBe('hardwarev')
+    expect(encoders[1]).toMatchObject({ codec: 'libx264', hardwareLabel: 'CPU' })
+    expect(await fresh.hardwareLabelForRenderNode('/dev/dri/invalid')).toBeUndefined()
   })
 })

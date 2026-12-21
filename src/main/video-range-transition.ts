@@ -1,6 +1,8 @@
-import type { ExportRequest } from '../types'
+import type { ExportRequest, TransitionEffect } from '../types'
 import { segmentOutputDuration, timelineDuration } from '../segment-time'
 import { fitVideoRangeTransition } from '../video-range-transition'
+import { creativeTransitionFilters } from '../creative-transitions'
+import { spinTransitionFilters } from '../spin-transition'
 
 function seconds(value: number): string {
   return Math.max(0, value).toFixed(6)
@@ -74,11 +76,126 @@ export function addClipDissolveFilter(filters: string[], request: ExportRequest,
   return 'clipdissolve'
 }
 
+function isSimpleRangeEffect(effect: TransitionEffect | undefined): boolean {
+  return effect === 'fade' || effect === 'dissolve' || effect === 'hblur'
+}
+
+/**
+ * Transitions one range edge between the timeline video and a black screen
+ * using the full clip-transition filter library (wipes, shaders, Matrix, cats).
+ */
+function applyBlackEdgeTransition(
+  filters: string[],
+  request: ExportRequest,
+  input: string,
+  tag: string,
+  start: number,
+  duration: number,
+  effect: TransitionEffect,
+  direction: 'in' | 'out'
+): string {
+  const total = timelineDuration(request.segments)
+  const { width, height, fps } = request.canvas
+  const totalFrames = Math.max(1, Math.round(total * fps))
+  const startFrame = Math.max(0, Math.min(totalFrames, Math.round(start * fps)))
+  const endFrame = Math.max(startFrame, Math.min(totalFrames, Math.round(Math.min(total, start + duration) * fps)))
+  const edgeFrames = endFrame - startFrame
+  if (edgeFrames <= 0) return input
+
+  const resetTs = `setpts=N/(${fps}*TB),settb=AVTB,fps=${fps}`
+  const hasPrefix = startFrame > 0
+  const hasSuffix = endFrame < totalFrames
+  const splitOutputs: string[] = []
+  const preLabel = `${tag}pre`
+  const midLabel = `${tag}mid`
+  const sufLabel = `${tag}suf`
+  if (hasPrefix) splitOutputs.push(`[${preLabel}]`)
+  splitOutputs.push(`[${midLabel}]`)
+  if (hasSuffix) splitOutputs.push(`[${sufLabel}]`)
+  if (splitOutputs.length > 1) {
+    filters.push(`[${input}]split=${splitOutputs.length}${splitOutputs.join('')}`)
+  } else {
+    filters.push(`[${input}]null[${midLabel}]`)
+  }
+  const concatInputs: string[] = []
+  if (hasPrefix) {
+    filters.push(`[${preLabel}]trim=end_frame=${startFrame},${resetTs},format=yuv420p[${preLabel}t]`)
+    concatInputs.push(`[${preLabel}t]`)
+  }
+
+  const midTrim = `${tag}midt`
+  const blackLabel = `${tag}blk`
+  const rawMixed = `[${tag}mixr]`
+  const mixed = `[${tag}mix]`
+  const blackDur = seconds((edgeFrames + 1) / fps)
+  filters.push(
+    `[${midLabel}]trim=start_frame=${startFrame}:end_frame=${endFrame},${resetTs},format=yuv420p[${midTrim}]`,
+    `color=c=black:s=${width}x${height}:r=${fps}:d=${blackDur},trim=end_frame=${edgeFrames},${resetTs},format=yuv420p[${blackLabel}]`
+  )
+  if (edgeFrames === 1) {
+    // A 1-frame Intro/Outro has only the black endpoint frame; avoid 0-duration xfade.
+    filters.push(`[${midTrim}]nullsink`, `[${blackLabel}]null${mixed}`)
+  } else {
+    // On Outro, reserve the final frame as guaranteed pure black so no xfade boundary sliver survives.
+    const mixFrames = direction === 'out' ? edgeFrames - 1 : edgeFrames
+    const effectDuration = Math.max(0.001, mixFrames / fps)
+    const outgoing = direction === 'in' ? `[${blackLabel}]` : `[${midTrim}]`
+    const incoming = direction === 'in' ? `[${midTrim}]` : `[${blackLabel}]`
+    if (mixFrames === 1) {
+      filters.push(`${outgoing}trim=end_frame=1,${resetTs},format=yuv420p${rawMixed}`, `${incoming}nullsink`)
+    } else {
+      const creative = creativeTransitionFilters(
+        effect, outgoing, incoming, `${tag}out`, `${tag}in`, rawMixed, fps, effectDuration, width, height
+      )
+      if (creative) filters.push(...creative)
+      else if (effect === 'spin') {
+        filters.push(...spinTransitionFilters(outgoing, incoming, `${tag}out`, `${tag}in`, rawMixed, fps, effectDuration, width, height))
+      } else {
+        filters.push(`${outgoing}${incoming}xfade=transition=${effect}:duration=${seconds(effectDuration)}:offset=0,format=yuv420p${rawMixed}`)
+      }
+    }
+    if (direction === 'out') {
+      const mixBody = `[${tag}mixb]`
+      const blackEnd = `[${tag}blke]`
+      filters.push(
+        `${rawMixed}tpad=stop_mode=clone:stop=1,trim=end_frame=${mixFrames},${resetTs},format=yuv420p${mixBody}`,
+        `color=c=black:s=${width}x${height}:r=${fps}:d=${seconds(2 / fps)},trim=end_frame=1,${resetTs},format=yuv420p${blackEnd}`,
+        `${mixBody}${blackEnd}concat=n=2:v=1:a=0,${resetTs},format=yuv420p${mixed}`
+      )
+    } else {
+      filters.push(`${rawMixed}tpad=stop_mode=clone:stop=1,trim=end_frame=${edgeFrames},${resetTs},format=yuv420p${mixed}`)
+    }
+  }
+  concatInputs.push(mixed)
+  if (hasSuffix) {
+    filters.push(`[${sufLabel}]trim=start_frame=${endFrame},${resetTs},format=yuv420p[${sufLabel}t]`)
+    concatInputs.push(`[${sufLabel}t]`)
+  }
+  const output = `${tag}done`
+  if (concatInputs.length === 1) {
+    filters.push(`${mixed}${resetTs},format=yuv420p[${output}]`)
+  } else {
+    filters.push(`${concatInputs.join('')}concat=n=${concatInputs.length}:v=1:a=0,${resetTs},format=yuv420p[${output}]`)
+  }
+  return output
+}
+
 export function addVideoRangeTransitionFilters(filters: string[], request: ExportRequest, input: string): string {
   let current = input
   const nextTime = nextFrameTime(request.canvas.fps)
   for (const [index, rawEffect] of (request.videoTransitions ?? []).entries()) {
     const effect = fitVideoRangeTransition(rawEffect)
+    if (effect.into && !isSimpleRangeEffect(effect.into.effect)) {
+      current = applyBlackEdgeTransition(
+        filters, request, current, `vrci${index}`, effect.start, effect.into.duration, effect.into.effect, 'in'
+      )
+    }
+    if (effect.out && !isSimpleRangeEffect(effect.out.effect)) {
+      const outStart = effect.start + effect.duration - effect.out.duration
+      current = applyBlackEdgeTransition(
+        filters, request, current, `vrco${index}`, outStart, effect.out.duration, effect.out.effect, 'out'
+      )
+    }
     const fadeWeights: string[] = []
     if (effect.into?.effect === 'fade' || effect.into?.effect === 'dissolve') {
       fadeWeights.push(edgeWeight(nextTime, effect.start, effect.into.duration))

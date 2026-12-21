@@ -298,4 +298,32 @@ describe('face export encoder selection', () => {
     expect(call[0][2]?.args).toContain(join(directory ?? '', 'masked.mp4'))
     expect(call[3]).toMatchObject({ phase: 'encoding', encodingHardwareLabel: 'dGPU' })
   })
+
+  it('specializes face-export VAAPI encoder output to the source-capped YouTube bitrate', async () => {
+    mocks.exportEncoders.mockResolvedValue([{
+      executable: '/hardware/ffmpeg', input: ['-vaapi_device', '/dev/dri/renderD129'],
+      filterSuffix: 'format=nv12,hwupload[hardwarev]', rawVideoFilter: 'format=nv12,hwupload',
+      videoLabel: () => 'hardwarev', output: ['-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '3250k'],
+      codec: 'av1_vaapi', hardwareLabel: 'dGPU'
+    }])
+    const output = join(directory ?? '', 'out.mp4')
+    const request: ExportRequest = {
+      canvas: { width: 2560, height: 1440, fps: 60, fit: 'contain' },
+      sources: [{
+        id: 'source',
+        metadata: {
+          path: '/input.mp4', name: 'input.mp4', size: 67_375_000, modifiedAt: 1, duration: 100,
+          width: 2560, height: 1440, fps: 60, videoCodec: 'av1', hasAudio: false
+        }
+      }],
+      segments: [{ id: 'segment', sourceId: 'source', sourceStart: 0, sourceEnd: 5 }],
+      overlays: [], outputPath: output,
+      faceBlurs: [{ id: 'face', start: 0, duration: 1, sensitivity: 0.7, detail: 'standard', holdSeconds: 0, strength: 1, style: 'blur' }]
+    }
+    await encodeWithFaces(request, ['-hide_banner', '-y'], { graph: 'graph', videoLabel: 'video', audioLabel: 'audio' }, directory ?? '', output, 5, 'face-bitrate')
+    const call = mocks.runFacePipeline.mock.calls[0] as [FaceCommand[], string, number, Record<string, unknown>]
+    expect(call[0][2]?.args).toEqual(expect.arrayContaining([
+      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '5390k', '-maxrate', '6738k', '-bufsize', '10780k'
+    ]))
+  })
 })

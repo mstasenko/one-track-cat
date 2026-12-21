@@ -40,7 +40,7 @@ test('Five-second transitions fit the next clip', async () => {
     await click(page.getByRole('button', { name: 'Video', exact: true }))
     const duration = page.getByLabel('Transition duration')
     await expect(duration.locator('option')).toHaveText([
-      '0.35 seconds', '0.65 seconds', '1 second', '1.5 seconds',
+      '0.35 seconds', '0.5 seconds', '0.65 seconds', '1 second', '1.5 seconds',
       '2 seconds', '3 seconds', '4 seconds', '5 seconds'
     ])
     await page.getByLabel('Into inserted video').selectOption('fade')

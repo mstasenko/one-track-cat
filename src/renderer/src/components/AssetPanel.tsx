@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { AssetItem, EditSession, FaceBlurEffect, FaceBlurSettings, FocusZoomAmount, FocusZoomMode, FreezeDuration, InsertTransitions, TransitionEffect, VideoSpeed, VideoTransition } from '@shared/types'
+import type { AssetItem, EditSession, FaceBlurEffect, FaceBlurSettings, FocusZoomAmount, FocusZoomMode, FreezeDuration, InsertTransitions, VideoSpeed, VideoTransition } from '@shared/types'
 import { focusZoomAmounts, freezeDurations, videoSpeeds } from '@shared/types'
 import { focusZoomDefaultTransitionDuration, focusZoomMaxTransitionDuration, focusZoomMinTransitionDuration } from '@shared/focus-zoom'
 import { deletionRange, isFreezeSegment, positionAtOutputTime, segmentPlaybackRate, timelineDuration } from '../model/timeline'
@@ -11,6 +11,7 @@ import { FaceBlurPanel } from './FaceBlurPanel'
 import { OnlineTemplates } from './OnlineTemplates'
 import { NumberControl } from './NumberControl'
 import { NarrationPanel } from './NarrationPanel'
+import { InsertVideoPanel, RemoveMarkedOptions, VideoTransitionOptions } from './TransitionControls'
 
 export type AssetCategory = Exclude<AssetItem['type'], 'gif'>
 
@@ -28,7 +29,8 @@ interface AssetPanelProps {
   onSpeed: (rate: VideoSpeed) => void
   onFocusPick: (zoom: FocusZoomAmount, transitionDuration: number, mode: FocusZoomMode) => void
   onRemoveFocusZoom: () => void
-  onVideoTransition?: (into?: VideoTransition, out?: VideoTransition) => void
+  onVideoTransition?: (position: 'start' | 'end', transition?: VideoTransition) => void
+  onRemoveMarked?: (cutTransition?: VideoTransition | null) => void
   onFreeze: (duration: FreezeDuration) => void
   onRemoveFreeze: () => void
   onReplay: () => void
@@ -40,25 +42,11 @@ interface AssetPanelProps {
   onRemoveFaceBlur: (id: string) => void
 }
 
-type EffectView = 'speed' | 'zoom' | 'freeze' | 'face-blur' | 'transition' | 'narration'
+type EffectView = 'speed' | 'zoom' | 'freeze' | 'face-blur' | 'transition' | 'narration' | 'remove'
 
 const categoryNames: Record<AssetCategory, string> = {
   image: 'Images', video: 'Videos', audio: 'Audio'
 }
-
-const transitionOptions: { value: TransitionEffect | 'none'; label: string }[] = [
-  { value: 'none', label: 'None' },
-  { value: 'fade', label: 'Fade' },
-  { value: 'dissolve', label: 'Soft dissolve' },
-  { value: 'wipeleft', label: 'Wipe left' },
-  { value: 'wiperight', label: 'Wipe right' },
-  { value: 'slideleft', label: 'Slide left' },
-  { value: 'slideright', label: 'Slide right' },
-  { value: 'circleopen', label: 'Circle reveal' },
-  { value: 'zoomin', label: 'Zoom in' },
-  { value: 'spin', label: 'Spin' },
-  { value: 'hblur', label: 'Blur' }
-]
 
 function inCategory(asset: AssetItem, category: AssetCategory | null): boolean {
   if (category === 'video') return asset.type === 'video' || asset.type === 'gif'
@@ -150,7 +138,8 @@ function AddMenu({ onCategory, onText, onNew, onInsert, onEffect, session, onRep
         </button>
         <button disabled={!selection} title="Focus Zoom" onClick={() => onEffect('zoom')}>Zoom</button>
         <button title="Freeze Frame" onClick={() => onEffect('freeze')}>Freeze</button>
-        <button title="Video transition" onClick={() => onEffect('transition')}>Transition</button>
+        <button disabled={!selection} title="Remove marked section" onClick={() => onEffect('remove')}>Remove</button>
+        <button title="Intro or outro transition" onClick={() => onEffect('transition')}>Intro / Outro</button>
         <button title="Blur faces" onClick={() => onEffect('face-blur')}>Blur faces</button>
         <button disabled={!voiceAvailable} title={voiceAvailable ? undefined : 'Extract otc-voice-pack.zip to enable Re-voice'}
           onClick={() => onEffect('narration')}>Re-voice</button>
@@ -214,118 +203,14 @@ function FreezeOptions(props: Pick<AssetPanelProps, 'session' | 'onFreeze' | 'on
   </section>
 }
 
-const rangeTransitionOptions = transitionOptions.filter(({ value }) =>
-  value === 'none' || value === 'fade' || value === 'dissolve' || value === 'hblur'
-)
-
-function RangeTransitionSelect({ label, value, onChange }: {
-  label: string
-  value: TransitionEffect | 'none'
-  onChange: (effect: TransitionEffect | 'none') => void
-}): React.JSX.Element {
-  return <label className="stacked-control"><span>{label}</span><select value={value} onChange={(event) => onChange(event.target.value as TransitionEffect | 'none')}>
-    {rangeTransitionOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-  </select></label>
-}
-
-type RangeTransitionDirection = 'in' | 'out'
-
-function VideoTransitionOptions(props: Pick<AssetPanelProps, 'session' | 'onVideoTransition'> & { onBack: () => void }): React.JSX.Element {
-  const [effect, setEffect] = useState<TransitionEffect | 'none'>('fade')
-  const [direction, setDirection] = useState<RangeTransitionDirection>('in')
-  const range = deletionRange(props.session) ?? [0, timelineDuration(props.session.segments)]
-  const transitionDuration = Math.max(0, range[1] - range[0])
-  return <section className="asset-panel effect-menu"><EffectHeading title="Video transition" onBack={props.onBack} />
-    <p className="empty-note">Applies to the highlighted range, or the whole video when there are no marks. Duration follows the selected range.</p>
-    <RangeTransitionSelect label="Effect" value={effect} onChange={setEffect} />
-    <label className="stacked-control"><span>Direction</span><select value={direction} onChange={(event) => setDirection(event.target.value as RangeTransitionDirection)}>
-      <option value="in">In</option>
-      <option value="out">Out</option>
-    </select></label>
-    <p className="empty-note">{transitionDuration.toFixed(2)} seconds.</p>
-    <button className="wide-button" disabled={transitionDuration < 0.05} onClick={() => {
-      if (effect === 'none') {
-        props.onVideoTransition?.(undefined, undefined)
-        return
-      }
-      const transition = { effect, duration: transitionDuration }
-      props.onVideoTransition?.(
-        direction === 'out' ? undefined : transition,
-        direction === 'in' ? undefined : transition
-      )
-    }}>Apply transition</button>
-  </section>
-}
-
 function EffectOptions({ effect, onBack, ...props }: AssetPanelProps & { effect: EffectView; onBack: () => void }): React.JSX.Element {
   if (effect === 'narration') return <NarrationPanel session={props.session} onBack={onBack} onPause={props.onPause} />
   if (effect === 'speed') return <SpeedOptions session={props.session} onBack={onBack} onSpeed={props.onSpeed} />
   if (effect === 'zoom') return <ZoomOptions session={props.session} onBack={onBack} onFocusPick={props.onFocusPick} onRemoveFocusZoom={props.onRemoveFocusZoom} />
   if (effect === 'face-blur') return <FaceBlurPanel session={props.session} effects={props.faceBlurs} selectedEffect={props.selectedFaceBlur} onBack={onBack} onApply={props.onApplyFaceBlur} onRemove={props.onRemoveFaceBlur} />
   if (effect === 'transition') return <VideoTransitionOptions session={props.session} onBack={onBack} onVideoTransition={props.onVideoTransition} />
+  if (effect === 'remove') return <RemoveMarkedOptions session={props.session} onBack={onBack} onRemoveMarked={(transition) => { props.onRemoveMarked?.(transition); onBack() }} />
   return <FreezeOptions session={props.session} onBack={onBack} onFreeze={props.onFreeze} onRemoveFreeze={props.onRemoveFreeze} />
-}
-
-function TransitionSelect({ label, value, onChange }: {
-  label: string
-  value: TransitionEffect | 'none'
-  onChange: (effect: TransitionEffect | 'none') => void
-}): React.JSX.Element {
-  return (
-    <label className="stacked-control">
-      <span>{label}</span>
-      <select value={value} onChange={(event) => onChange(event.target.value as TransitionEffect | 'none')}>
-        {transitionOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-      </select>
-    </label>
-  )
-}
-
-function InsertVideoPanel({ onBack, onInsert }: {
-  onBack: () => void
-  onInsert: AssetPanelProps['onInsert']
-}): React.JSX.Element {
-  const [into, setInto] = useState<TransitionEffect | 'none'>('none')
-  const [back, setBack] = useState<TransitionEffect | 'none'>('none')
-  const [duration, setDuration] = useState(2)
-  const transitionsEnabled = into !== 'none' || back !== 'none'
-
-  const selectVideo = (): void => {
-    onInsert({
-      ...(into === 'none' ? {} : { into: { effect: into, duration } }),
-      ...(back === 'none' ? {} : { back: { effect: back, duration } })
-    })
-  }
-
-  return (
-    <section className="asset-panel insert-menu">
-      <div className="panel-heading">
-        <button onClick={onBack}>← Back</button>
-        <strong>Insert video</strong>
-      </div>
-      <p className="empty-note">Choose optional transitions for both sides of the inserted clip.</p>
-      <TransitionSelect label="Into inserted video" value={into} onChange={setInto} />
-      <TransitionSelect label="Back to timeline" value={back} onChange={setBack} />
-      <label className="stacked-control">
-        <span>Transition duration</span>
-        <select
-          disabled={!transitionsEnabled}
-          value={duration}
-          onChange={(event) => setDuration(Number(event.target.value))}
-        >
-          <option value={0.35}>0.35 seconds</option>
-          <option value={0.65}>0.65 seconds</option>
-          <option value={1}>1 second</option>
-          <option value={1.5}>1.5 seconds</option>
-          <option value={2}>2 seconds</option>
-          <option value={3}>3 seconds</option>
-          <option value={4}>4 seconds</option>
-          <option value={5}>5 seconds</option>
-        </select>
-      </label>
-      <button className="wide-button select-video-button" onClick={selectVideo}>Select video</button>
-    </section>
-  )
 }
 
 export function AssetPanel(props: AssetPanelProps): React.JSX.Element {
@@ -393,7 +278,13 @@ export function AssetPanel(props: AssetPanelProps): React.JSX.Element {
     />
   }
   if (inserting) {
-    return <InsertVideoPanel onBack={() => setInserting(false)} onInsert={props.onInsert} />
+    return <InsertVideoPanel
+      canvas={props.session.canvas}
+      playhead={props.session.playhead}
+      totalDuration={timelineDuration(props.session.segments)}
+      onBack={() => setInserting(false)}
+      onInsert={props.onInsert}
+    />
   }
   if (effect) return <EffectOptions {...props} effect={effect} onBack={() => setEffect(null)} />
   if (!props.category) {

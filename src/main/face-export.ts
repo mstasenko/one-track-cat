@@ -2,6 +2,7 @@ import { rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { ExportRequest, FaceBlurEffect, HardwareLabel } from '../types'
 import { ffmpegPath } from './binaries'
+import { exportBitrateTarget, muxVideoAudioArgs, withExportBitrate } from './export-bitrate'
 import { exportEncoders, hardwareLabelForRenderNode, softwareEncoder, type ExportEncoder } from './export-encoder'
 import { requireFacePack } from './face-pack'
 import { ensureFaceModels } from './face-models'
@@ -91,12 +92,11 @@ function pipelineCommands(
   encoder: ExportEncoder
 ): FacePipelineCommands {
   const { width, height, fps } = request.canvas
-  const commands: FacePipelineCommands = [
+  return [
     decoderCommand(inputArgs, filter, duration, audio),
     worker,
     rawVideoEncoderCommand(encoder, width, height, fps, duration, video)
   ]
-  return commands
 }
 
 function privilegedPipelineCommands(
@@ -108,10 +108,13 @@ function privilegedPipelineCommands(
   video: string,
   worker: FaceCommand,
   renderNode: string,
-  hardwareExecutable: string
+  hardwareExecutable: string,
+  bitrateTarget: number
 ): FacePipelineCommands {
   const { width, height, fps } = request.canvas
-  const encoder = privilegedVideoEncoderCommand({ width, height, fps }, duration, renderNode, hardwareExecutable)
+  const encoder = privilegedVideoEncoderCommand(
+    { width, height, fps }, duration, renderNode, hardwareExecutable, 'rgb24', undefined, bitrateTarget
+  )
   if (worker.elevated && encoder.elevated) {
     return [
       decoderCommand(inputArgs, filter, duration, audio),
@@ -119,13 +122,12 @@ function privilegedPipelineCommands(
       nutVideoRemuxCommand(video)
     ]
   }
-  const commands: FacePipelineCommands = [
+  return [
     decoderCommand(inputArgs, filter, duration, audio),
     worker,
     encoder,
     nutVideoRemuxCommand(video)
   ]
-  return commands
 }
 
 function isCancellation(error: unknown): boolean {
@@ -177,7 +179,9 @@ export async function encodeWithFaces(
       await cache.cleanup()
       cache = await prepareFaceDetectionCache(cacheRequest, cacheFrameOffset)
     }
-    const runAttempt = async (encoder: ExportEncoder, forceCpu: boolean, message?: string): Promise<void> => {
+    const bitrateTarget = exportBitrateTarget(request)
+    const runAttempt = async (candidate: ExportEncoder, forceCpu: boolean, message?: string): Promise<void> => {
+      const encoder = withExportBitrate(candidate, bitrateTarget)
       const worker = await workerForAttempt(forceCpu)
       await rm(video, { force: true })
       const commands = pipelineCommands(request, inputArgs, filter, duration, audio, video, worker, encoder)
@@ -212,7 +216,9 @@ export async function encodeWithFaces(
         const hardware = await hardwareLabelForRenderNode(restrictedNode)
         await rm(video, { force: true })
         restrictedAttemptStarted = true
-        const commands = privilegedPipelineCommands(request, inputArgs, filter, duration, audio, video, worker, restrictedNode, executable)
+        const commands = privilegedPipelineCommands(
+          request, inputArgs, filter, duration, audio, video, worker, restrictedNode, executable, bitrateTarget
+        )
         commands[0].args = await prepareFfmpegArguments(commands[0].args, directory)
         await runFacePipeline(
           commands,
@@ -252,11 +258,10 @@ export async function encodeWithFaces(
         }
       }
     }
-    await jobs.run(ffmpegPath(), [
-      '-hide_banner', '-y', '-i', video, '-i', audio, '-map', '0:v:0', '-map', '1:a:0',
-      '-c', 'copy', '-map_metadata:g', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
-      '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', output
-    ], 'export', duration, jobId, fallbackMessage, { phase: 'finalizing', announce: false })
+    await jobs.run(
+      ffmpegPath(), muxVideoAudioArgs(video, audio, output),
+      'export', duration, jobId, fallbackMessage, { phase: 'finalizing', announce: false }
+    )
     await cache.commit()
   } finally {
     try {

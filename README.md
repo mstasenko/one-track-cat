@@ -140,7 +140,7 @@ unchanged models again; resetting a project does not delete installed models.
 
 1. Drop a gameplay video into OneTrackCat or choose **Open**.
 2. Move the playhead and add marks around a moment.
-3. Click inside a section, then choose **Remove Marked**, **Speed**, **Zoom**, **Freeze**, or **Replay**.
+3. Click inside a section, then choose **Effects → Remove**, **Speed**, **Zoom**, **Freeze**, or **Replay**.
 4. Add text, a picture, a reaction clip, or a sound from the side panel.
 5. Choose **Export**, click **Start**, and select where to save the finished video.
 
@@ -163,8 +163,11 @@ commercial use. No account or paid API is needed.
 Effects apply to the section containing the playhead when marks are present. With no marks,
 they apply to the entire video.
 
-Choose **Effects → Transition** to fade or blur a section. Pick an effect and **In** or **Out**;
-the effect uses the selected section's full duration.
+Choose **Effects → Remove** to cut the marked section cleanly (defaulting to a hard cut, or an
+optional join transition that overlaps retained footage without reusing deleted frames).
+Choose **Effects → Intro / Outro** (no marks needed) to transition from black at the start or to
+black at the end of the whole video with a chosen effect and duration; Intro and Outro stay
+anchored to the video ends when you insert or remove clips.
 After inserting a video, the playhead moves to its end so you can insert the next clip there.
 Inserted-video transitions overlap the two clips while both play, shortening the combined
 video by the overlap duration. Long transitions automatically fit the clips.

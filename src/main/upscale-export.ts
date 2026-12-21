@@ -4,6 +4,7 @@ import { upscalePlan, upscaleSourceFrame, flashSpatialSupportMessage, isFlashSpa
 import type { UpscaleMode, ExportRequest, ProjectCanvas } from '../types'
 import type { UpscalePack } from './upscale-pack'
 import { ffmpegPath } from './binaries'
+import { exportBitrateTarget, muxVideoAudioArgs, withExportBitrate } from './export-bitrate'
 import { exportEncoders, softwareEncoder, type ExportEncoder } from './export-encoder'
 import { prepareFaceDetectionCache, type FaceDetectionCacheSession } from './face-detection-cache'
 import { decoderCommand, faceEffectRows, rawVideoEncoderCommand } from './face-export'
@@ -145,12 +146,16 @@ export async function encodeWithUpscale(
     }
     let encoded = false
     let fallbackMessage = ''
+    const bitrateTarget = exportBitrateTarget(request, canvas, plan.spatial || plan.interpolate)
     const restricted = cpuOnly ? undefined : await restrictedIntelRenderNode()
     if (restricted) {
       try {
         const executable = await vaapiFfmpegPath()
         const { face, upscale } = workers(false)
-        let combined = privilegedFacePipelineCommand(upscale, privilegedVideoEncoderCommand(canvas, duration, restricted, executable, 'rgb24', outputFrames))
+        const privilegedEncoder = privilegedVideoEncoderCommand(
+          canvas, duration, restricted, executable, 'rgb24', outputFrames, bitrateTarget
+        )
+        let combined = privilegedFacePipelineCommand(upscale, privilegedEncoder)
         if (face) combined = privilegedFacePipelineCommand(face, combined)
         // A single prompt covers all privileged workers. Only the normal user writes files.
         await run([decoder, combined, nutVideoRemuxCommand(video)])
@@ -187,16 +192,17 @@ export async function encodeWithUpscale(
       }
     }
     if (!encoded) throw new Error('No video encoder is available')
-    await jobs.run(ffmpegPath(), [
-      '-hide_banner', '-y', '-i', video, '-i', audio, '-map', '0:v:0', '-map', '1:a:0',
-      '-c', 'copy', '-map_metadata:g', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
-      '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', output
-    ], 'export', duration, jobId, '', { phase: 'finalizing', announce: false })
+    await jobs.run(
+      ffmpegPath(), muxVideoAudioArgs(video, audio, output),
+      'export', duration, jobId, '', { phase: 'finalizing', announce: false }
+    )
     await cache?.commit()
 
     function ordinaryCommands(encoder: ExportEncoder, cpu: boolean): FacePipelineCommands {
       const { face, upscale } = workers(cpu)
-      const writer = rawVideoEncoderCommand(encoder, canvas.width, canvas.height, canvas.fps, duration, video, outputFrames)
+      const writer = rawVideoEncoderCommand(
+        withExportBitrate(encoder, bitrateTarget), canvas.width, canvas.height, canvas.fps, duration, video, outputFrames
+      )
       return face ? [decoder, face, upscale, writer] : [decoder, upscale, writer]
     }
   } finally {

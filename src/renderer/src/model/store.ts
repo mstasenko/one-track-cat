@@ -6,13 +6,11 @@ import type { EditorState } from './editor-state'
 import {
   clamp,
   createSession,
-  marksAfterRemoval,
   defaultTextOverlay,
   deletionRange,
   makeId,
   markAtBoundary,
   primarySource,
-  removeOutputRange,
   timelineDuration,
   positionAtOutputTime,
   isFreezeSegment
@@ -21,11 +19,10 @@ import { insertSourceAtOutputTime } from './segment-ranges'
 import { applySpeedToOutputRange } from './speed'
 import { addFocusZoom, removeFocusZoomFromRange } from './focus-zoom'
 import { insertFreezeFrame, removeFreezeFrame } from './freeze'
-import { timedRangesAfterRemoval } from './timed-ranges'
 import { insertReplay as insertReplayEdit, removeReplayAtPlayhead, replayEligibility } from './replay'
 import { removeFaceBlurById, replaceFaceBlurRange, updateFaceBlurById } from './face-blur'
-import { replaceVideoRangeTransition } from './video-range-transition'
-import { nudgeShortFrame, shortFramePointsAfterRemoval } from './short-frame'
+import { replaceVideoEndTransition } from './video-range-transition'
+import { nudgeShortFrame } from './short-frame'
 import { isShortCanvas } from '@shared/short-frame'
 import { chooseVideo } from './video-picker'
 import {
@@ -34,7 +31,8 @@ import {
   patchedOverlaySession,
   queueSessionWrite,
   restoredEditorState,
-  retainEditorState
+  retainEditorState,
+  sessionAfterMarkedRemoval
 } from './store-session'
 
 export const useEditorStore = create<EditorState>((set, get) => {
@@ -194,7 +192,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       return mutation(state, (session) => ({ ...session, marks }))
     })
   },
-  removeMarked() {
+  removeMarked(cutTransition) {
     set((state) => {
       if (!state.session) return state
       const range = deletionRange(state.session)
@@ -204,24 +202,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
           ? mutation(state, (session) => removeFreezeFrame(session, position.segment.id))
           : state
       }
-      return mutation(state, (session) => {
-        const [start, end] = range
-        const result = removeOutputRange(session.segments, session.overlays, start, end)
-        const duration = timelineDuration(result.segments)
-        return {
-          ...session,
-          ...result,
-          playhead: Math.min(start, duration),
-          marks: marksAfterRemoval(session.marks, start, end, duration),
-          focusZooms: timedRangesAfterRemoval(session.focusZooms, start, end),
-          ...(session.shortFramePoints === undefined ? {} : { shortFramePoints: shortFramePointsAfterRemoval(session.shortFramePoints, start, end) }),
-          ...(session.faceBlurs === undefined ? {} : { faceBlurs: timedRangesAfterRemoval(session.faceBlurs, start, end) }),
-          ...(session.videoTransitions === undefined ? {} : { videoTransitions: timedRangesAfterRemoval(session.videoTransitions, start, end) }),
-          selectedOverlayId: result.overlays.some((item) => item.id === session.selectedOverlayId)
-            ? session.selectedOverlayId
-            : null
-        }
-      })
+      return mutation(state, (session) => sessionAfterMarkedRemoval(session, range[0], range[1], cutTransition))
     })
   },
   setSpeed(rate) {
@@ -256,16 +237,15 @@ export const useEditorStore = create<EditorState>((set, get) => {
       return range ? mutation(state, (session) => removeFocusZoomFromRange(session, range[0], range[1])) : state
     })
   },
-  applyVideoTransition(into, out) {
+  applyVideoTransition(position, transition) {
     set((state) => {
       if (!state.session) return state
       const total = timelineDuration(state.session.segments)
-      const range = deletionRange(state.session) ?? [0, total]
-      if (range[1] - range[0] <= 0.0001) return state
+      if (total <= 0.0001) return state
       return mutation(state, (session) => ({
         ...session,
-        videoTransitions: replaceVideoRangeTransition(
-          session.videoTransitions ?? [], range[0], range[1], into, out
+        videoTransitions: replaceVideoEndTransition(
+          session.videoTransitions ?? [], total, position, transition
         )
       }))
     })

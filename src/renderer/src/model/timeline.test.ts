@@ -17,8 +17,7 @@ import {
   segmentPlaybackRate,
   segmentSourceDuration,
   segmentOutputDuration,
-  timelineDuration,
-  withCutTransitions
+  timelineDuration
 } from './timeline'
 import { insertSourceAtOutputTime } from './segment-ranges'
 import { applySpeedToOutputRange } from './speed'
@@ -272,7 +271,7 @@ describe('timeline model', () => {
     const result = removeOutputRange(segments, [], 3, 7)
     expect(result.segments.map((segment) => [video(segment).sourceStart, video(segment).sourceEnd])).toEqual([[0, 3], [12, 15]])
     expect(video(result.segments[0]).transition).toBeUndefined()
-    expect(video(result.segments[1]).transition).toEqual({ effect: 'fade', duration: 0.5 })
+    expect(video(result.segments[1]).transition).toBeUndefined()
     expect(timelineDuration(result.segments)).toBe(6)
   })
 
@@ -399,49 +398,40 @@ describe('timeline model', () => {
   })
 })
 
-describe('cut dissolves', () => {
-  const segments: SourceSegment[] = [
-    { id: 'before', sourceId: 'source', sourceStart: 0, sourceEnd: 4 },
-    { id: 'after', sourceId: 'source', sourceStart: 6, sourceEnd: 10 }
-  ]
-
-  it('softens an internal removal without shifting the timeline', () => {
+describe('cut removals and retained-overlap joins', () => {
+  it('defaults internal removal to a clean hard cut without modifying timeline handles', () => {
     const result = removeOutputRange([{ id: 'whole', sourceId: 'source', sourceStart: 0, sourceEnd: 10 }], [], 4, 6)
     expect(video(result.segments[0]).transition).toBeUndefined()
-    expect(video(result.segments[1]).transition).toEqual({ effect: 'fade', duration: 0.5 })
+    expect(video(result.segments[1]).transition).toBeUndefined()
+    expect(video(result.segments[0]).sourceEnd).toBe(4)
+    expect(video(result.segments[1]).sourceStart).toBe(6)
+    expect(result.overlap).toBe(0)
     expect(timelineDuration(result.segments)).toBe(8)
-    expect(withCutTransitions(result.segments)).toBe(result.segments)
   })
 
-  it('leaves head and tail trims without fades', () => {
+  it('reserves an explicit join transition strictly from retained footage so deleted frames never reappear', () => {
+    const result = removeOutputRange(
+      [{ id: 'whole', sourceId: 'source', sourceStart: 0, sourceEnd: 3 }],
+      [],
+      1,
+      2,
+      { effect: 'cyberglitch', duration: 1 }
+    )
+    // Left retained span is [0, 1]; reserving up to half (0.5s) ends seg0 at 0.5 so handle [0.5, 1.0] never reads deleted [1, 2).
+    expect(result.overlap).toBe(0.5)
+    expect(video(result.segments[0]).sourceEnd).toBe(0.5)
+    expect(video(result.segments[1]).sourceStart).toBe(2)
+    expect(video(result.segments[1]).transition).toEqual({ effect: 'cyberglitch', duration: 0.5 })
+    expect(timelineDuration(result.segments)).toBe(1.5)
+  })
+
+  it('leaves head and tail trims without transitions', () => {
     const whole: SourceSegment[] = [{ id: 'whole', sourceId: 'source', sourceStart: 0, sourceEnd: 10 }]
     for (const [start, end] of [[0, 2], [8, 10]] as const) {
-      const result = removeOutputRange(whole, [], start, end)
+      const result = removeOutputRange(whole, [], start, end, { effect: 'fade', duration: 0.5 })
       expect(result.segments).toHaveLength(1)
       expect(video(result.segments[0]).transition).toBeUndefined()
-    }
-  })
-
-  it('fits short cuts and clips', () => {
-    const tiny = withCutTransitions([
-      { ...video(segments[0]), sourceEnd: 0.2 },
-      { ...video(segments[1]), sourceStart: 0.3, sourceEnd: 0.4 }
-    ])
-    expect(video(tiny[1]).transition?.duration).toBeCloseTo(0.1)
-    expect(withCutTransitions([
-      video(segments[0]), { ...video(segments[1]), sourceStart: 4.01 }
-    ])[1]).toEqual({ ...video(segments[1]), sourceStart: 4.01 })
-  })
-
-  it('preserves explicit effects, inserts, contiguous footage, and replays', () => {
-    for (const after of [
-      { ...video(segments[1]), transition: { effect: 'wipeleft' as const, duration: 1 } },
-      { ...video(segments[1]), sourceId: 'inserted' },
-      { ...video(segments[1]), sourceStart: 4 },
-      { ...video(segments[1]), sourceStart: 0 }
-    ]) {
-      const unchanged = [video(segments[0]), after]
-      expect(withCutTransitions(unchanged)).toBe(unchanged)
+      expect(result.overlap).toBe(0)
     }
   })
 })

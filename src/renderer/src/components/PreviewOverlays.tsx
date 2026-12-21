@@ -160,7 +160,7 @@ function VisualItem({ overlay, children, selected, props, interactive = true }: 
   }
   return <div
     className={`visual-overlay ${selected && interactive ? 'selected' : ''}`}
-    style={{ left: `${overlay.x * 100}%`, top: `${overlay.y * 100}%`, width: `${overlay.width * 100}%`, height: `${overlay.height * 100}%`, opacity: overlay.opacity, zIndex: overlay.zIndex,
+    style={{ left: `${overlay.x * 100}%`, top: `${overlay.y * 100}%`, width: `${overlay.width * 100}%`, height: `${overlay.height * 100}%`, opacity: overlay.opacity, zIndex: 10 + overlay.zIndex,
       pointerEvents: interactive ? undefined : 'none' }}
     onPointerDown={(event) => {
       if (!interactive) return

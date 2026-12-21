@@ -134,7 +134,7 @@ describe('asset panel', () => {
     const onInsert = vi.fn()
     const app = mount({ onText, onNew, onCategory, onReplay, onInsert })
     expect([...app.querySelectorAll('.effect-add button')].map((candidate) => candidate.textContent)).toEqual([
-      'Speed', 'Replay', 'Zoom', 'Freeze', 'Transition', 'Blur faces', 'Re-voice'
+      'Speed', 'Replay', 'Zoom', 'Freeze', 'Remove', 'Intro / Outro', 'Blur faces', 'Re-voice'
     ])
 
     act(() => { button(app, 'Text').click() })
@@ -166,8 +166,10 @@ describe('asset panel', () => {
   })
 
   it('configures insertion transitions and reports the chosen values', () => {
+    const session = createSession(metadata)
+    session.playhead = 3
     const onInsert = vi.fn()
-    const app = mount({ onInsert })
+    const app = mount({ session, onInsert })
     act(() => { button(app, 'Video').click() })
     const selects = [...app.querySelectorAll('select')]
     expect(selects).toHaveLength(3)
@@ -188,47 +190,73 @@ describe('asset panel', () => {
     })
   })
 
-  it('configures an In video range transition with the full range duration', () => {
+  it('enables Intro / Outro without marks and configures start/end transitions with duration', () => {
     const onVideoTransition = vi.fn()
-    const app = mount({ onVideoTransition })
+    const plainApp = mount({ onVideoTransition })
+    expect(button(plainApp, 'Intro / Outro').disabled).toBe(false)
+    expect(button(plainApp, 'Remove').disabled).toBe(true)
 
-    act(() => { button(app, 'Transition').click() })
-    expect(app.textContent).toContain('Video transition')
-    const selects = [...app.querySelectorAll('select')]
-    expect(selects).toHaveLength(2)
-    const effect = selects[0]
-    const direction = selects[1]
-    if (!effect || !direction) throw new Error('video transition controls missing')
-    expect(direction.value).toBe('in')
-    expect([...direction.options].map((option) => option.value)).toEqual(['in', 'out'])
+    act(() => { button(plainApp, 'Intro / Outro').click() })
+    expect(plainApp.textContent).toContain('Intro / Outro')
+    const selects = [...plainApp.querySelectorAll('select')]
+    expect(selects).toHaveLength(3)
+    const where = selects[0]
+    const effect = selects[1]
+    const duration = selects[2]
+    if (!where || !effect || !duration) throw new Error('intro/outro controls missing')
+    expect(where.value).toBe('start')
+    expect([...where.options].map((option) => option.value)).toEqual(['start', 'end'])
+    expect([...effect.options].map((option) => option.value)).toContain('nyancat')
+    expect([...effect.options].map((option) => option.value)).toContain('cyberglitch')
     selectValue(effect, 'dissolve')
+    selectValue(duration, '2')
 
-    act(() => { button(app, 'Apply transition').click() })
-    expect(onVideoTransition).toHaveBeenCalledWith(
-      { effect: 'dissolve', duration: 10 },
-      undefined
-    )
+    act(() => { button(plainApp, 'Apply intro').click() })
+    expect(onVideoTransition).toHaveBeenCalledWith('start', { effect: 'dissolve', duration: 2 })
   })
 
-  it('uses the selected range for an Out transition', () => {
+  it('removes a marked range with an optional join transition via Effects -> Remove', () => {
     const session = createSession(metadata)
     session.marks = [2, 6]
     session.playhead = 3
+    const onRemoveMarked = vi.fn()
+    const app = mount({ session, onRemoveMarked })
+
+    act(() => { button(app, 'Remove').click() })
+    expect(app.textContent).toContain('Removes 4.00 seconds')
+    const selects = [...app.querySelectorAll('select')]
+    const joinSelect = selects[0]
+    const durSelect = selects[1]
+    if (!joinSelect || !durSelect) throw new Error('remove controls missing')
+    selectValue(joinSelect, 'matrix')
+    selectValue(durSelect, '1.5')
+    act(() => { button(app, 'Remove marked').click() })
+    expect(onRemoveMarked).toHaveBeenCalledWith({ effect: 'matrix', duration: 1.5 })
+  })
+
+  it('configures an Outro transition and removes existing transitions with None', () => {
+    const session = createSession(metadata)
+    session.videoTransitions = [{ id: 'outro', start: 8.5, duration: 1.5, out: { effect: 'fade', duration: 1.5 } }]
     const onVideoTransition = vi.fn()
     const app = mount({ session, onVideoTransition })
 
-    act(() => { button(app, 'Transition').click() })
+    act(() => { button(app, 'Intro / Outro').click() })
     const selects = [...app.querySelectorAll('select')]
-    const effect = selects[0]
-    const direction = selects[1]
-    if (!effect || !direction) throw new Error('video transition controls missing')
-    selectValue(direction, 'out')
-    act(() => { button(app, 'Apply transition').click() })
+    const where = selects[0]
+    const effect = selects[1]
+    const duration = selects[2]
+    if (!where || !effect || !duration) throw new Error('intro/outro controls missing')
+    selectValue(where, 'end')
+    expect(duration.value).toBe('1.5')
+    selectValue(effect, 'matrix')
+    selectValue(duration, '3')
+    act(() => { button(app, 'Apply outro').click() })
+    expect(onVideoTransition).toHaveBeenCalledWith('end', { effect: 'matrix', duration: 3 })
 
-    expect(onVideoTransition).toHaveBeenCalledWith(
-      undefined,
-      { effect: 'fade', duration: 4 }
-    )
+    selectValue(effect, 'none')
+    expect(duration.disabled).toBe(true)
+    act(() => { button(app, 'Remove outro').click() })
+    expect(onVideoTransition).toHaveBeenCalledWith('end', undefined)
   })
 
   it('handles speed, zoom, freeze, and replay controls for a selected range', () => {

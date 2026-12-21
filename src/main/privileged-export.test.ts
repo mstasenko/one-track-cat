@@ -118,7 +118,7 @@ describe('privileged ordinary-video export', () => {
     expect(encoder.args).toEqual(expect.arrayContaining([
       '/bundled/ffmpeg', '/dev/dri/renderD128', 'av1_vaapi', 'hevc_vaapi', 'h264_vaapi',
       '-f', 'rawvideo', '-pixel_format', 'nv12', '-video_size', '1280x720', '-framerate', '60',
-      '-rc_mode', 'CQP', '-global_quality', '110', '-qp', '18'
+      '-rc_mode', 'VBR', '-b:v', '4875k', '-b:v', '5625k', '-b:v', '7500k'
     ]))
     expect(encoder.args).not.toContain('/home/user/otc-export-123/gpu-video.mp4')
     expect(muxer).toEqual({
@@ -201,7 +201,7 @@ describe('privileged ordinary-video export', () => {
       expect.any(String), '--'
     ])
     expect(command.args).toEqual(expect.arrayContaining([
-      'av1_vaapi', 'hevc_vaapi', 'h264_vaapi', '-pixel_format', 'rgb24', '-rc_mode', 'CQP', '-global_quality', '110'
+      'av1_vaapi', 'hevc_vaapi', 'h264_vaapi', '-pixel_format', 'rgb24', '-rc_mode', 'VBR', '-b:v', '4875k'
     ]))
     expect(command.args).not.toContain('/tmp/ffmpeg with space;trusted -hide_banner')
   })
@@ -300,10 +300,10 @@ describe('privileged ordinary-video export', () => {
         ...probes.map((codec) => ({ probe: true, codec })),
         { probe: false, codec: selected }
       ])
-      expect(calls[0]?.args).toEqual(expect.arrayContaining(['-rc_mode', 'CQP', '-global_quality', '110']))
-      expect(calls.at(-1)?.args).toEqual(expect.arrayContaining(selected === 'av1_vaapi'
-        ? ['-c:v', selected, '-rc_mode', 'CQP', '-global_quality', '110']
-        : ['-c:v', selected, '-qp', '18']))
+      expect(calls[0]?.args).toEqual(expect.arrayContaining(['-rc_mode', 'VBR', '-b:v', '3250k']))
+      expect(calls.at(-1)?.args).toEqual(expect.arrayContaining([
+        '-c:v', selected, '-rc_mode', 'VBR', '-b:v', '500k', '-maxrate', '625k', '-bufsize', '1000k'
+      ]))
     } finally {
       if (previousFailures === undefined) delete process.env.otc_FAKE_VAAPI_FAILURES
       else process.env.otc_FAKE_VAAPI_FAILURES = previousFailures

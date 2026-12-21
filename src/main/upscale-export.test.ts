@@ -443,4 +443,27 @@ describe('Upscale export fallback and cleanup behavior', () => {
 
     await expect(runExport()).rejects.toThrow('pipeline failed')
   })
+
+  it('specializes upscale encoder output to the upscaled 4K60 target rather than the 1080p source cap', async () => {
+    mocks.exportEncoders.mockResolvedValue([{
+      ...hardwareEncoder,
+      codec: 'av1_vaapi',
+      output: ['-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '3250k']
+    }])
+    await runExport({
+      canvas: { width: 1920, height: 1080, fps: 60, fit: 'contain' },
+      sources: [{
+        id: 'source',
+        metadata: {
+          path: '/input.mp4', name: 'input.mp4', size: 150_000_000, modifiedAt: 1, duration: 100,
+          width: 1920, height: 1080, fps: 60, videoCodec: 'h264', hasAudio: false
+        }
+      }],
+      upscale: { mode: 'turbo' }
+    })
+    const encoderArg = mocks.rawVideoEncoderCommand.mock.calls[0]?.[0] as { output: string[] } | undefined
+    expect(encoderArg?.output).toEqual([
+      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '39000k', '-maxrate', '48750k', '-bufsize', '78000k'
+    ])
+  })
 })

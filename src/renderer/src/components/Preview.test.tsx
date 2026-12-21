@@ -93,7 +93,7 @@ describe('Preview', () => {
     act(() => {
       root?.render(<Preview {...props({ session: { ...session, playhead: 4.325 }, playing: true, onPlayhead })} />)
     })
-    expect(parseFloat(incomingTransitionVideo(app).style.clipPath.split(' ')[1] ?? '')).toBeCloseTo(50)
+    expect(parseFloat(incomingTransitionVideo(app).style.clipPath.split(' ')[3] ?? '')).toBeCloseTo(50)
   })
 
   it('offers side-aware non-destructive mark clearing', () => {
@@ -127,16 +127,15 @@ describe('Preview', () => {
     const session = createSession(metadata)
     session.marks = [2, 6]
     const onAddMark = vi.fn()
-    const onRemoveMarked = vi.fn()
-    const app = mount({ session, onAddMark, onRemoveMarked })
+    const app = mount({ session, onAddMark })
     const button = (label: string): HTMLButtonElement => {
       const element = [...app.querySelectorAll('button')].find((candidate) => candidate.textContent === label)
       if (!(element instanceof HTMLButtonElement)) throw new Error(`${label} button missing`)
       return element
     }
-    act(() => { button('Mark').click(); button('Remove Marked').click() })
+    act(() => { button('Mark').click() })
     expect(onAddMark).toHaveBeenCalledOnce()
-    expect(onRemoveMarked).toHaveBeenCalledOnce()
+    expect([...app.querySelectorAll('button')].some((candidate) => candidate.textContent === 'Remove Marked')).toBe(false)
   })
 
   it('renders the ordinary source preview and advances across segments', () => {

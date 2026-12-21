@@ -18,12 +18,12 @@ import {
 import { transitionPreviewAtOutputTime } from '../model/transitions'
 import { focusCameraTransformAtTime } from '../model/focus-zoom'
 import { waveformPath } from '../model/waveform'
-import { OutgoingTransitionVideo } from './TransitionPreview'
+import { OutgoingTransitionVideo, TransitionOverlayCanvas } from './TransitionPreview'
 import { replayRanges } from '../model/replay'
 import { effectiveFadeDurations, isAudioEnabledOverlay } from '@shared/audio-envelope'
 import { useMediaUrl } from './useMediaUrl'
 import { overlayAnimationStyle } from './overlay-animation'
-import { videoRangeStyleAtTime } from '../model/video-range-transition'
+import { activeComplexRangeTransitionAtTime, videoRangeStyleAtTime } from '../model/video-range-transition'
 import { isShortCanvas, shortFramePositionAtTime } from '@shared/short-frame'
 import { FocusZoomCircle } from './FocusZoomCircle'
 
@@ -224,12 +224,14 @@ function TimelineOverlay({ overlay, outputTime, frameHeight, canvas }: {
 
 function TimelineHoverFrame({ session, preview }: { session: EditSession; preview: HoverPreview }): React.JSX.Element {
   const previewVideo = useRef<HTMLVideoElement>(null)
+  const outgoingVideo = useRef<HTMLVideoElement>(null)
   const transitionPreview = transitionPreviewAtOutputTime(session, preview.outputTime)
   const overlays = session.overlays
     .filter((overlay): overlay is Exclude<Overlay, { type: 'audio' }> => overlay.type !== 'audio' && overlayAtTime(overlay, preview.outputTime) && narrationSubtitleVisible(overlay, session.overlays))
     .sort((left, right) => left.zIndex - right.zIndex)
   const focusTransform = focusCameraTransformAtTime(session.focusZooms, preview.outputTime)
-  const rangeStyle = videoRangeStyleAtTime(session.videoTransitions ?? [], preview.outputTime)
+  const rangeTransition = activeComplexRangeTransitionAtTime(session.videoTransitions ?? [], preview.outputTime, session.canvas)
+  const rangeStyle = videoRangeStyleAtTime(session.videoTransitions ?? [], preview.outputTime, session.canvas)
   const shortPosition = isShortCanvas(session.canvas)
     ? shortFramePositionAtTime(session.shortFramePoints ?? [], preview.outputTime, session.canvas.shortFramePosition)
     : 0.5
@@ -243,15 +245,25 @@ function TimelineHoverFrame({ session, preview }: { session: EditSession; previe
       aria-label={`Frame at ${formatTime(preview.outputTime, session.canvas.fps)}`}
     >
       <div className="timeline-hover-camera" style={{ transform: focusTransform }}>
-        <OutgoingTransitionVideo preview={transitionPreview} fit={session.canvas.fit} objectPosition={`${shortPosition * 100}% 50%`} />
+        <OutgoingTransitionVideo preview={transitionPreview} fit={session.canvas.fit} objectPosition={`${shortPosition * 100}% 50%`} mediaRef={outgoingVideo} />
         <video
           ref={previewVideo}
+          crossOrigin="anonymous"
           src={preview.path}
           muted
           preload="auto"
           playsInline
           style={{ objectFit: session.canvas.fit, objectPosition: `${shortPosition * 100}% 50%`, ...rangeStyle, ...transitionPreview?.styles.current }}
           data-transition={transitionPreview?.active.effect}
+        />
+        <TransitionOverlayCanvas
+          preview={transitionPreview}
+          rangeTransition={rangeTransition}
+          canvas={session.canvas}
+          outgoingVideoRef={outgoingVideo}
+          incomingVideoRef={previewVideo}
+          fit={session.canvas.fit}
+          shortPosition={isShortCanvas(session.canvas) ? shortPosition : undefined}
         />
       </div>
       <FocusZoomCircle effects={session.focusZooms} outputTime={preview.outputTime} canvas={session.canvas} />
@@ -373,7 +385,7 @@ export function Timeline({
           <div className="video-track">
             {session.segments.map((segment) => <TimelineVideoSegment key={segment.id} session={session} segment={segment} duration={duration} zoom={zoom} />)}
             {session.focusZooms.map((effect) => <div key={effect.id} className="focus-zoom-range" style={{ left: `${percentage(effect.start, duration)}%`, width: `${percentage(effect.duration, duration)}%` }}><span>{effect.mode === 'circle' ? `Circle ${effect.zoom}×` : `${effect.zoom}×`}</span></div>)}
-            {(session.videoTransitions ?? []).map((effect) => <div key={effect.id} className="video-transition-range" style={{ left: `${percentage(effect.start, duration)}%`, width: `${percentage(effect.duration, duration)}%` }}><span>Transition</span></div>)}
+            {(session.videoTransitions ?? []).map((effect) => <div key={effect.id} className="video-transition-range" style={{ left: `${percentage(effect.start, duration)}%`, width: `${percentage(effect.duration, duration)}%` }}><span>{effect.into && !effect.out ? 'Intro' : effect.out && !effect.into ? 'Outro' : 'Transition'}</span></div>)}
             {isShortCanvas(session.canvas) && (session.shortFramePoints ?? []).map((point) => <button
               key={point.id}
               className="short-frame-point"

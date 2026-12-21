@@ -42,8 +42,8 @@ function legacySession(): EditSession {
   return session
 }
 
-describe('legacy transition handles', () => {
-  it('restores cut dissolves in preview and saved history without moving edits', async () => {
+describe('transition handles and reload fidelity', () => {
+  it('preserves explicit hard cuts across saved current, undo, and redo snapshots without adding fades', async () => {
     const session = createSession(source)
     const sourceId = session.sources[0]?.id ?? 'source'
     session.segments = [
@@ -54,25 +54,22 @@ describe('legacy transition handles', () => {
     const restored = await restoredEditorState(savedSession(session, [session], [session]))
     for (const item of [restored.session, ...restored.history, ...restored.future]) {
       expect(timelineDuration(item.segments)).toBe(8)
-      expect(video(item.segments[1]).transition).toEqual({ effect: 'fade', duration: 0.5 })
+      expect(video(item.segments[1]).transition).toBeUndefined()
       expect(transitionPreviewAtOutputTime(item, 0)).toBeNull()
+      expect(transitionPreviewAtOutputTime(item, 3.25)).toBeNull()
       expect(transitionPreviewAtOutputTime(item, 7.9)).toBeNull()
-      const preview = transitionPreviewAtOutputTime(item, 3.25)
-      expect(preview?.previousSourceTime).toBe(3.25)
-      expect(preview?.currentSourceTime).toBe(5.25)
-      expect(preview?.styles.current.opacity).toBe(0.5)
     }
   })
 
-  it('repairs saved current, undo, and redo snapshots on reopening', async () => {
+  it('does not silently shorten saved segments or shift playhead on reopening', async () => {
     const session = legacySession()
     vi.stubGlobal('otc', undefined)
     Object.defineProperty(window, 'otc', { configurable: true, value: { getPathUrl: vi.fn((path: string) => Promise.resolve(path)) } })
     try {
       const restored = await restoredEditorState(savedSession(session, [session], [session]))
       for (const item of [restored.session, ...restored.history, ...restored.future]) {
-        expect(video(item.segments[0]).sourceEnd).toBe(9)
-        expect(item.playhead).toBe(9.5)
+        expect(video(item.segments[0]).sourceEnd).toBe(10)
+        expect(item.playhead).toBe(10.5)
       }
     } finally {
       vi.unstubAllGlobals()

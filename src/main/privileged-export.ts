@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { ExportRequest, ProjectCanvas } from '../types'
 import { ffmpegPath, hardwareFfmpegCandidates } from './binaries'
+import { exportBitrateTarget, muxVideoAudioArgs, youtubeH264BitrateBps } from './export-bitrate'
 import { hardwareLabelForRenderNode, vaapiCodecOutput, vaapiCodecs, vaapiProbeArgs } from './export-encoder'
 import { runFacePipeline, type FaceCommand } from './face-process'
 import { jobs } from './jobs'
@@ -65,8 +66,10 @@ export function privilegedVideoEncoderCommand(
   renderNode: string,
   hardwareExecutable: string,
   pixelFormat: 'rgb24' | 'nv12' = 'rgb24',
-  frames?: number
+  frames?: number,
+  h264TargetBps?: number
 ): FaceCommand {
+  const targetBps = h264TargetBps ?? youtubeH264BitrateBps(canvas)
   // Face and AI workers emit RGB24; ordinary export opts into NV12 below.
   const candidateArgs = vaapiCodecs.flatMap((codec) => {
     const probe = [hardwareExecutable, ...vaapiProbeArgs(renderNode, codec)]
@@ -74,7 +77,7 @@ export function privilegedVideoEncoderCommand(
       hardwareExecutable, '-hide_banner', '-loglevel', 'error', '-filter_threads', '4', '-threads', '4',
       '-vaapi_device', renderNode,
       '-f', 'rawvideo', '-pixel_format', pixelFormat, '-video_size', `${canvas.width}x${canvas.height}`, '-framerate', String(canvas.fps),
-      '-i', 'pipe:0', '-an', '-vf', 'format=nv12,hwupload', ...vaapiCodecOutput(codec),
+      '-i', 'pipe:0', '-an', '-vf', 'format=nv12,hwupload', ...vaapiCodecOutput(codec, targetBps),
       ...(frames === undefined ? ['-t', String(duration)] : ['-frames:v', String(frames)]), '-f', 'nut', 'pipe:1'
     ]
     return [String(probe.length), ...probe, String(stream.length), ...stream]
@@ -129,6 +132,7 @@ function privilegedPipelineCommands(
   hardwareExecutable: string
 ): [FaceCommand, FaceCommand, FaceCommand] {
   const { width, height, fps } = request.canvas
+  const bitrateTarget = exportBitrateTarget(request)
   const normalExecutable = ffmpegPath()
   const audio = join(directory, 'gpu-audio.m4a')
   const video = join(directory, 'gpu-video.mp4')
@@ -138,7 +142,7 @@ function privilegedPipelineCommands(
       '-map', `[${filter.videoLabel}]`, '-t', String(duration), '-an', '-pix_fmt', 'nv12', '-threads', '2', '-f', 'rawvideo', 'pipe:1',
       '-map', `[${filter.audioLabel}]`, '-t', String(duration), '-vn', '-c:a', 'aac', '-b:a', '256k', audio
     ] },
-    privilegedVideoEncoderCommand({ width, height, fps }, duration, renderNode, hardwareExecutable, 'nv12'),
+    privilegedVideoEncoderCommand({ width, height, fps }, duration, renderNode, hardwareExecutable, 'nv12', undefined, bitrateTarget),
     nutVideoRemuxCommand(video, normalExecutable)
   ]
 }
@@ -169,9 +173,8 @@ export async function encodeWithPrivilegedGpu(
       ...(hardwareLabel === undefined ? {} : { hardwareLabel })
     }
   )
-  await jobs.run(ffmpegPath(), [
-    '-hide_banner', '-y', '-i', video, '-i', audio, '-map', '0:v:0', '-map', '1:a:0',
-    '-c', 'copy', '-map_metadata:g', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1',
-    '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', output
-  ], 'export', duration, jobId, '', { phase: 'finalizing', announce: false })
+  await jobs.run(
+    ffmpegPath(), muxVideoAudioArgs(video, audio, output),
+    'export', duration, jobId, '', { phase: 'finalizing', announce: false }
+  )
 }

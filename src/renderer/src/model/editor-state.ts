@@ -35,7 +35,7 @@ export interface EditorState {
   setPlayhead: (time: number) => void
   addMark: () => void
   clearMark: (side: MarkSide) => void
-  removeMarked: () => void
+  removeMarked: (cutTransition?: VideoTransition | null) => void
   addText: () => void
   addAsset: (asset: AssetItem) => Promise<void>
   addExternalMedia: () => Promise<void>
@@ -50,7 +50,7 @@ export interface EditorState {
   addFocusZoom: (zoom: FocusZoomAmount, focusX: number, focusY: number, transitionDuration?: number, mode?: FocusZoomMode) => void
   nudgeShortFrame: (direction: ShortFrameDirection) => void
   removeFocusZoom: () => void
-  applyVideoTransition: (into?: VideoTransition, out?: VideoTransition) => void
+  applyVideoTransition: (position: 'start' | 'end', transition?: VideoTransition) => void
   applyFaceBlur: (settings: FaceBlurSettings) => void
   updateFaceBlurSettings: (id: string, settings: FaceBlurSettings) => void
   removeFaceBlur: (id: string) => void

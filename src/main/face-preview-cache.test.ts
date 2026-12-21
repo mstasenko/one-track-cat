@@ -93,13 +93,13 @@ describe('completed face preview cache', () => {
     expect(sidecar.version).toBe(1)
     expect(sidecar.key).toBe(key)
     expect(sidecar.range).toEqual([1, 2])
-    expect(sidecar.encodingPolicy).toBe(2)
+    expect(sidecar.encodingPolicy).toBe(3)
     clearFacePreview()
 
     vi.resetModules()
     const freshCache = await import('./face-preview-cache')
     await expect(freshCache.loadFacePreview(key, output)).resolves.toEqual(expect.objectContaining({
-      key, range: [1, 2], encodingPolicy: 2
+      key, range: [1, 2], encodingPolicy: 3
     }))
   })
 
@@ -141,7 +141,7 @@ describe('completed face preview cache', () => {
     vi.resetModules()
     const freshCache = await import('./face-preview-cache')
     await expect(freshCache.loadFacePreviewRange(key, output)).resolves.toEqual(expect.objectContaining({
-      key, range: [0, 1], encodingPolicy: 2
+      key, range: [0, 1], encodingPolicy: 3
     }))
   })
 

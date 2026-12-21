@@ -3,10 +3,12 @@ import { dirname } from 'node:path'
 import type { ExportRequest } from '../types'
 import { timelineDuration } from '../segment-time'
 import { upscalePlan, upscaleSourceFrame } from '../upscale'
+import { youtubeH264BitrateBps } from './export-bitrate'
 
 export function estimatedExportBytes(request: ExportRequest): number {
   const duration = timelineDuration(request.segments)
-  const conservativeBitsPerSecond = request.upscale ? 100_000_000 : 50_000_000
+  const canvasBps = youtubeH264BitrateBps(request.canvas)
+  const conservativeBitsPerSecond = request.upscale ? Math.max(100_000_000, canvasBps) : Math.max(50_000_000, canvasBps)
   const fixedReserve = 256 * 1024 ** 2
   return Math.ceil(fixedReserve + duration * conservativeBitsPerSecond / 8 * 1.5)
 }

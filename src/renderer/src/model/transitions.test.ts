@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { EditSession, SourceSegment } from '@shared/types'
 import { transitionAtOutputTime, transitionPreviewAtOutputTime, transitionStyles } from './transitions'
+import { evaluateCyberpunkPixel } from '@shared/cyberpunk-transitions'
+import { evaluateShaderPixel } from '@shared/shader-transitions'
 
 const segments: SourceSegment[] = [
   { id: 'first', sourceId: 'source', sourceStart: 0, sourceEnd: 2 },
@@ -86,18 +88,48 @@ describe('timeline transitions', () => {
   it.each([
     ['fade', 'opacity'],
     ['dissolve', 'filter'],
+    ['fadewhite', 'filter'],
+    ['fadeblack', 'filter'],
+    ['glitch', 'maskImage'],
+    ['cyberglitch', 'maskImage'],
+    ['cyberscan', 'maskImage'],
+    ['holowipe', 'maskImage'],
+    ['datamosh', 'transform'],
+    ['matrix', 'maskImage'],
+    ['pullout', 'transform'],
+    ['vortex', 'transform'],
+    ['ripple', 'clipPath'],
+    ['shockwave', 'clipPath'],
+    ['hexshatter', 'maskImage'],
+    ['nyancat', 'clipPath'],
+    ['catlaser', 'clipPath'],
+    ['catclaw', 'maskImage'],
+    ['cateye', 'clipPath'],
+    ['catpaw', 'maskImage'],
+    ['cathead', 'maskImage'],
+    ['catpounce', 'transform'],
     ['wipeleft', 'clipPath'],
     ['wiperight', 'clipPath'],
     ['slideleft', 'transform'],
     ['slideright', 'transform'],
+    ['slideup', 'transform'],
+    ['diagtl', 'clipPath'],
+    ['radial', 'clipPath'],
     ['circleopen', 'clipPath'],
+    ['vertopen', 'clipPath'],
+    ['horzopen', 'clipPath'],
     ['zoomin', 'transform'],
+    ['squeezeh', 'transform'],
+    ['squeezev', 'transform'],
+    ['pixelize', 'filter'],
     ['hblur', 'filter'],
     ['spin', 'transform']
-  ] as const)('creates bounded %s preview styles', (effect, currentProperty) => {
-    const styles = transitionStyles({ effect, progress: 1.5 })
-    expect(styles.current).toHaveProperty(currentProperty)
-    expect(styles.previous).toBeTypeOf('object')
+  ] as const)('creates bounded %s preview styles across start, middle, and end', (effect, currentProperty) => {
+    for (const progress of [0, 0.25, 0.75, 1.5]) {
+      const styles = transitionStyles({ effect, progress })
+      expect(styles.current).toHaveProperty(currentProperty)
+      expect(styles.previous).toBeTypeOf('object')
+    }
   })
 
   it('eases fades at both ends', () => {
@@ -114,6 +146,51 @@ describe('timeline transitions', () => {
       expect(styles.current.filter).toBe(`blur(${sigma}px)`)
       expect(styles.previous.filter).toBe(`blur(${sigma}px)`)
     }
+  })
+
+  it('matches FFmpeg geometry for diagtl, squeezeh, squeezev, fadewhite, vertopen, horzopen, and slideup', () => {
+    // diagtl sweeps from bottom-right (100% 100%) toward top-left (0% 0%).
+    expect(transitionStyles({ effect: 'diagtl', progress: 0.25 }).current.clipPath)
+      .toBe('polygon(100% 100%, 50.00% 100%, 100% 50.00%)')
+    expect(transitionStyles({ effect: 'diagtl', progress: 0.75 }).current.clipPath)
+      .toBe('polygon(100% 100%, 0% 100%, 0% 50.00%, 50.00% 0%, 100% 0%)')
+    // squeezeh collapses vertically into a horizontal band; squeezev collapses horizontally into a vertical band.
+    expect(transitionStyles({ effect: 'squeezeh', progress: 0.5 }).current.transform).toBe('scaleY(0.5)')
+    expect(transitionStyles({ effect: 'squeezev', progress: 0.5 }).current.transform).toBe('scaleX(0.5)')
+    // fadewhite peaks brightly enough at midpoint to wash dark frames white.
+    expect(transitionStyles({ effect: 'fadewhite', progress: 0.5 }).current).toEqual({
+      opacity: 1, filter: 'brightness(13)'
+    })
+    expect(transitionStyles({ effect: 'vertopen', progress: 0.5 }).current.clipPath).toBe('inset(0 25% 0 25%)')
+    expect(transitionStyles({ effect: 'horzopen', progress: 0.5 }).current.clipPath).toBe('inset(25% 0 25% 0)')
+    expect(transitionStyles({ effect: 'slideup', progress: 0.5 }).current.transform).toBe('translateY(50%)')
+    // Cat eye opens a vertical slit polygon; Cat claw/paw/silhouette render inline SVG masks; Pull out shrinks 1.6x -> 1.0x.
+    expect(transitionStyles({ effect: 'cateye', progress: 0.25 }).current.clipPath).toContain('polygon(')
+    expect(transitionStyles({ effect: 'catclaw', progress: 0.5 }).current.maskImage).toContain('data:image/svg+xml')
+    expect(transitionStyles({ effect: 'catpaw', progress: 0.5 }).current.maskImage).toContain('ellipse')
+    expect(transitionStyles({ effect: 'cathead', progress: 0.5 }).current.maskImage).toContain('polygon')
+    expect(transitionStyles({ effect: 'catpounce', progress: 0.2 }).previous.transform).toContain('rotate(')
+    expect(transitionStyles({ effect: 'catpounce', progress: 0.8 }).current.opacity).toBeGreaterThan(0.5)
+    expect(transitionStyles({ effect: 'glitch', progress: 0.5 }).current.maskImage).toContain('data:image/svg+xml')
+    expect(transitionStyles({ effect: 'pullout', progress: 0 }).current.transform).toBe('scale(1.6000)')
+    expect(transitionStyles({ effect: 'pullout', progress: 1 }).current.transform).toBe('scale(1.0000)')
+    expect(transitionStyles({ effect: 'hexshatter', progress: 0.5 }).current.maskImage).toContain('data:image/svg+xml')
+    expect(transitionStyles({ effect: 'vortex', progress: 0.5 }).current.transform).toContain('rotate(')
+    expect(transitionStyles({ effect: 'shockwave', progress: 0.5 }).current.filter).toContain('brightness(')
+    expect(transitionStyles({ effect: 'nyancat', progress: 0.5 }).current.clipPath).toContain('inset(')
+    expect(transitionStyles({ effect: 'catlaser', progress: 0.5 }).current.filter).toContain('drop-shadow(')
+    expect(transitionStyles({ effect: 'wipeleft', progress: 0.5 }).current.clipPath).toBe('inset(0 0 0 50%)')
+    expect(transitionStyles({ effect: 'wiperight', progress: 0.5 }).current.clipPath).toBe('inset(0 50% 0 0)')
+    expect(transitionStyles({ effect: 'catlaser', progress: 0.5 }).current.clipPath).toContain('100% 100.0%, 50% 50.7%')
+    // Clean p=0 endpoints on ripple/shockwave and spread band thresholds on cyberglitch.
+    expect(evaluateShaderPixel('ripple', 0.5, 0.5, 0).mix).toBe(0)
+    expect(evaluateShaderPixel('shockwave', 0.5, 0.5, 0).mix).toBe(0)
+    let switchedAtMid = 0
+    for (let band = 0; band < 20; band += 1) {
+      if (evaluateCyberpunkPixel('cyberglitch', 0.5, (band + 0.5) / 20, 0.5).mix > 0.5) switchedAtMid += 1
+    }
+    expect(switchedAtMid).toBeGreaterThanOrEqual(8)
+    expect(switchedAtMid).toBeLessThanOrEqual(13)
   })
 
   it('spins both sources while covering the frame and ends on normal incoming video', () => {

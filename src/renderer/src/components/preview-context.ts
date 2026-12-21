@@ -88,6 +88,12 @@ export function shortFrameGuideRect(session: EditSession, time: number): ReturnT
   )
 }
 
+export function shortTransitionPosition(session: EditSession, time: number): number | undefined {
+  return isShortCanvas(session.canvas)
+    ? shortFramePositionAtTime(session.shortFramePoints ?? [], time, session.canvas.shortFramePosition)
+    : undefined
+}
+
 export function shortFrameGuideStyle(session: EditSession, time: number): React.CSSProperties | undefined {
   const rectangle = shortFrameGuideRect(session, time)
   if (!rectangle) return undefined
