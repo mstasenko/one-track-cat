@@ -1,6 +1,6 @@
 {
   "name": "one-track-cat",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "A simple, local gameplay video editor for Linux",
   "author": "OneTrackCat contributors",
   "desktopName": "OneTrackCat.desktop",
@@ -101,6 +101,7 @@
     "@electron/universal": "3.0.6",
     "@isaacs/nonrecursive-glob-match": "1.0.3",
     "minimatch@>=5": "11.0.13",
+    "parse5": "8.1.1",
     "path-scurry": "3.0.0",
     "plist": "5.1.3",
     "semver@>=7": "7.8.6",

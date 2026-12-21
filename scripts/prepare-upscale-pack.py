@@ -468,7 +468,7 @@ def main():
         crypto = work / "openssl"
         for name, size, sha in DEBS:
             package = fetch(cache, name, size, sha,
-                            "https://us.archive.ubuntu.com/ubuntu/pool/main/o/openssl/" + name)
+                            "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/o/openssl/" + name)
             subprocess.run(["dpkg-deb", "-x", str(package), str(crypto)], check=True)
         runtime = work / "runtime" / "lib"
         runtime.mkdir(parents=True)
