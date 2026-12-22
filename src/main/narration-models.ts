@@ -10,6 +10,38 @@ import { ensurePrivateModelDirectory } from './model-directory'
 
 interface Assembly { target: ModelArtifact; parts: ModelArtifact[] }
 
+const retiredVoiceArtifacts: Record<string, { bytes: number; sha256: string }> = {
+  'whisper/README.md': { bytes: 4378, sha256: '2b40049be4b23e7aa98af1a7ee9135524c01dcb26f901c6b997ac94c122de941' },
+  'whisper/config.json': { bytes: 1195, sha256: '2efba1fd9d65450929e2d917a32cf9dec2fd5682d29baa6ff48d31d3a61fb501' },
+  'whisper/generation_config.json': { bytes: 3898, sha256: '041bb1619064440f4cb37a53326f5394de3df380f52ca1e2bfae599535414a7b' },
+  'whisper/openvino_decoder_model.bin': { bytes: 1813043356, sha256: '13542f8948ac82e3ffa1bacb54e38de784f35383bb2cda495ddd53e9f864577e' },
+  'whisper/openvino_decoder_model.xml': { bytes: 2514921, sha256: '301f769e85b11f28f0b742c4a2ad92ba59ab6267df6b8ebfc5a29ffa8ce49055' },
+  'whisper/openvino_detokenizer.xml': { bytes: 9699, sha256: '55ba846c7ab78518b1e8f21923ef0c42fc78e86a0a5bd0b3f488a2e29a236775' },
+  'whisper/openvino_encoder_model.bin': { bytes: 1273938026, sha256: '76de5b22435747d7f0d7f74b003acd23ab5c10b7e1198d36373cdf0f6975b630' },
+  'whisper/openvino_encoder_model.xml': { bytes: 1239276, sha256: 'd913c09a5c5c1f86e6b5dced2a44df0b69b9aacf8218451d9100ee4fa12dec3d' },
+  'whisper/openvino_tokenizer.xml': { bytes: 27011, sha256: '11ae95e07936a776ef7e547160acdce17e1b05d6b9e4da623f253120903272d6' }
+}
+
+/** Remove only exact, SHA-256-verified superseded v0.4.0 model files during upgrades. */
+export async function retireSupersededArtifacts(
+  artifacts: readonly ModelArtifact[],
+  signal: AbortSignal,
+  retiredMap: Readonly<Record<string, { bytes: number; sha256: string }>> = retiredVoiceArtifacts
+): Promise<void> {
+  for (const item of artifacts) {
+    const retired = retiredMap[item.name]
+    if (!retired || retired.sha256 === item.sha256) continue
+    const info = await lstat(item.destination).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined
+      throw error
+    })
+    if (!info || !info.isFile() || (process.getuid && info.uid !== process.getuid()) || info.size !== retired.bytes) continue
+    if (!await isModelArtifactComplete({ ...item, bytes: retired.bytes, sha256: retired.sha256 }, signal)) continue
+    signal.throwIfAborted()
+    await unlink(item.destination)
+  }
+}
+
 /** The ordinary pinned downloader handles every file, including resumable chunks.
  * Only the GitHub-oversized file needs a bounded, verified reassembly step. */
 export function parseVoiceSources(value: unknown, root: string): { manifest: ModelManifest; assemblies: Assembly[] } {
@@ -83,9 +115,14 @@ async function assembleModel({ target, parts }: Assembly, signal: AbortSignal,
   }
 }
 
+export type VoiceModelFamily = 'whisper' | 'cleanup' | 'voice' | 'separator' | 'vad'
+const allVoiceModelFamilies: readonly VoiceModelFamily[] = ['whisper', 'cleanup', 'voice', 'separator', 'vad']
+
 export async function ensureNarrationModels(pack: string, signal: AbortSignal,
   progress: (value: NarrationProgress) => void, options: {
     root?: string; downloader?: ModelArtifactDownloader
+    retiredMap?: Readonly<Record<string, { bytes: number; sha256: string }>>
+    families?: readonly VoiceModelFamily[]
   } = {}): Promise<string> {
   signal.throwIfAborted()
   // Keep the qualified development install usable without duplicating models.
@@ -95,15 +132,15 @@ export async function ensureNarrationModels(pack: string, signal: AbortSignal,
   ].map((path) => access(join(pack, path)).then(() => true, () => false))).then((found) => found.every(Boolean))
   const root = options.root ?? (developmentModels ? pack : join(app.getPath('userData'), 'otc-voice-models'))
   await ensurePrivateModelDirectory(root, 'Voice models need a private, owned directory, not a symlink')
-  for (const name of developmentModels ? ['vad'] : ['whisper', 'cleanup', 'voice', 'separator', 'vad']) {
+  const requestedFamilies = new Set<string>(developmentModels ? ['vad'] : (options.families ?? allVoiceModelFamilies))
+  for (const name of requestedFamilies) {
     const path = join(root, name)
     await ensurePrivateModelDirectory(path, 'Unsafe voice model directory')
   }
   const catalog = parseVoiceSources(JSON.parse(await readFile(join(pack, 'sources.json'), 'utf8')), root)
-  const manifest = developmentModels
-    ? { ...catalog.manifest, artifacts: catalog.manifest.artifacts.filter((item) => item.path.startsWith('vad/')) }
-    : catalog.manifest
-  const assemblies = developmentModels ? [] : catalog.assemblies
+  const inFamily = (path: string): boolean => requestedFamilies.has(path.split('/', 1)[0] ?? '')
+  const manifest = { ...catalog.manifest, artifacts: catalog.manifest.artifacts.filter((item) => inFamily(item.path)) }
+  const assemblies = developmentModels ? [] : catalog.assemblies.filter((item) => inFamily(item.target.name))
   progress({ stage: 'Checking voice models', fraction: 0 })
   const pending: Assembly[] = []
   const completeParts = new Set<string>()
@@ -113,6 +150,7 @@ export async function ensureNarrationModels(pack: string, signal: AbortSignal,
   }
   const required = { ...manifest, artifacts: manifest.artifacts.filter((item) => !completeParts.has(join(root, item.path))) }
   const artifacts = required.artifacts.length ? modelManifestArtifacts(required, root) : []
+  if (!developmentModels) await retireSupersededArtifacts(artifacts, signal, options.retiredMap)
   const missing = await missingModelArtifactBytes(artifacts, signal)
   const reserve = missing + pending.reduce((sum, item) => sum + item.target.bytes, 0) + 512 * 1024 ** 2
   const disk = await statfs(root, { bigint: true })

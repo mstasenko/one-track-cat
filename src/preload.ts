@@ -18,6 +18,8 @@ import type { OnlineTemplate, TemplateCategory, TemplateSource } from './online-
 const api: otcApi = {
   narration: {
     status: () => ipcRenderer.invoke('narration:status'),
+    voices: () => ipcRenderer.invoke('narration:voices'),
+    previewVoice: (options) => ipcRenderer.invoke('narration:preview-voice', options),
     analyze: (...args) => ipcRenderer.invoke('narration:analyze', ...args),
     load: (id) => ipcRenderer.invoke('narration:load', id),
     generate: (...args) => ipcRenderer.invoke('narration:generate', ...args),

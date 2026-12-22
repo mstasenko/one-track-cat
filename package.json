@@ -137,6 +137,10 @@
         "to": "resources/avatar-sources.json"
       },
       {
+        "from": "assets/voice-presets",
+        "to": "resources/voice-presets"
+      },
+      {
         "from": "scripts/avatar_ov_gpu.py",
         "to": "resources/avatar_ov_gpu.py"
       },

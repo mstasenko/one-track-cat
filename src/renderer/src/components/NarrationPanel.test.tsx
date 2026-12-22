@@ -19,7 +19,7 @@ let container: HTMLDivElement
 const originalShowModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
 const originalClose = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'close')
 const api = {
-  status: vi.fn(), analyze: vi.fn(), load: vi.fn(), generate: vi.fn(), cancel: vi.fn(), progress: vi.fn()
+  status: vi.fn(), voices: vi.fn().mockResolvedValue([]), previewVoice: vi.fn(), analyze: vi.fn(), load: vi.fn(), generate: vi.fn(), cancel: vi.fn(), progress: vi.fn()
 }
 const pause = vi.fn()
 function Wrapper() {
@@ -138,7 +138,7 @@ describe('Re-voice desktop', () => {
     expectGenerationControls(true)
     expect(container.querySelector<HTMLInputElement>('[aria-label="Slowdown (%)"]')?.value).toBe('20')
     await click('Edit transcript')
-    const field = container.querySelector<HTMLTextAreaElement>('textarea')
+    const field = container.querySelector<HTMLTextAreaElement>('dialog textarea')
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(field, 'Please stop here.')
       field?.dispatchEvent(new Event('input', { bubbles: true }))
@@ -203,7 +203,7 @@ describe('Re-voice desktop', () => {
     expectGenerationControls(false)
     await click('Recognize')
     expect(api.analyze).toHaveBeenLastCalledWith(expect.anything(), [5, 10], 'auto', false,
-      { speechDetection: 'balanced', audio: 'original' })
+      { speechDetection: 'balanced', audio: 'original' }, false)
     expectGenerationControls(true)
     expect(useEditorStore.getState().session?.overlays[0]).toEqual(firstEffect)
     await fill('Slowdown (%)', '35')
@@ -237,7 +237,7 @@ describe('Re-voice desktop', () => {
     expect(controls.indexOf('Even voice volume')).toBeGreaterThan(controls.indexOf('Background'))
     await click('Recognize')
     expect(api.analyze).toHaveBeenCalledWith(expect.anything(), [0, 10], 'auto', false,
-      { speechDetection: 'balanced', audio: 'original' })
+      { speechDetection: 'balanced', audio: 'original' }, false)
     expectGenerationControls(true)
     await fill('Background', '25')
     await click('Generate')
@@ -259,7 +259,7 @@ describe('Re-voice desktop', () => {
     expect(translate?.checked).toBe(true)
     await click('Recognize')
     expect(api.analyze).toHaveBeenCalledWith(expect.anything(), [0, 10], 'auto', true,
-      { speechDetection: 'balanced', audio: 'original' })
+      { speechDetection: 'balanced', audio: 'original' }, false)
   })
   it('restores a saved translation choice without changing the loaded draft when toggled', async () => {
     const loaded = { ...draft, translateToEnglish: true }
@@ -274,7 +274,7 @@ describe('Re-voice desktop', () => {
     expect(loaded.translateToEnglish).toBe(true)
     await click('Recognize')
     expect(api.analyze).toHaveBeenCalledWith(expect.anything(), [0, 10], 'auto', false,
-      { speechDetection: 'balanced', audio: 'original' })
+      { speechDetection: 'balanced', audio: 'original' }, false)
   })
   it('preserves a saved disabled leveling choice instead of replacing it with the new default', async () => {
     useEditorStore.setState((state) => ({ session: state.session && { ...state.session, selectedOverlayId: generated.id,
@@ -286,7 +286,7 @@ describe('Re-voice desktop', () => {
     await mount()
     await click('Recognize')
     await click('Edit transcript')
-    const field = container.querySelector<HTMLTextAreaElement>('textarea')
+    const field = container.querySelector<HTMLTextAreaElement>('dialog textarea')
     for (let index = 0; index < 60; index++) {
       act(() => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(field, `Edited ${index}.`)
@@ -322,10 +322,10 @@ describe('Re-voice desktop', () => {
     await mount()
     await click('Recognize')
     await click('Edit transcript')
-    expect([...container.querySelectorAll('textarea')].every((field) => !field.readOnly)).toBe(true)
+    expect([...container.querySelectorAll<HTMLTextAreaElement>('dialog textarea')].every((field) => !field.readOnly)).toBe(true)
     await click('Apply')
     await click('Generate')
-    expect([...container.querySelectorAll('textarea')].map((field) => field.readOnly)).toEqual([true, false, false])
+    expect([...container.querySelectorAll<HTMLTextAreaElement>('dialog textarea')].map((field) => field.readOnly)).toEqual([true, false, false])
     expect(container.querySelector('dialog select')).toBeNull()
     expect(container.querySelector('[role=tab]')).toBeNull()
     const phrase = container.querySelector<HTMLTextAreaElement>('[aria-label="Revised phrase 2"]')
@@ -333,7 +333,7 @@ describe('Re-voice desktop', () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(phrase, 'Wait.')
       phrase?.dispatchEvent(new Event('input', { bubbles: true }))
     })
-    expect([...container.querySelectorAll('textarea')].map((field) => field.readOnly)).toEqual([true, false, false])
+    expect([...container.querySelectorAll<HTMLTextAreaElement>('dialog textarea')].map((field) => field.readOnly)).toEqual([true, false, false])
   })
   it('opens the improved transcript for overruns and blocks retry until the line is edited', async () => {
     const review: NarrationReview = { ...draft, id: 'cccccccc-cccc-cccc-cccc-cccccccccccc', stage: 'cleaned',
@@ -383,7 +383,7 @@ describe('Re-voice desktop', () => {
     await click('Recognize')
     expect(pause).toHaveBeenCalled()
     expect(api.analyze).toHaveBeenCalledWith(expect.anything(), [0, 10], 'auto', false,
-      { speechDetection: 'balanced', audio: 'original' })
+      { speechDetection: 'balanced', audio: 'original' }, false)
     expect(container.textContent).not.toContain('Whisper language')
     expect(useEditorStore.getState().session?.overlays[0]).toMatchObject({ narration: { enabled: false, draftId: id } })
     await click('Edit transcript')
@@ -415,7 +415,7 @@ describe('Re-voice desktop', () => {
   })
   it('generates the already cleaned text without opening the transcript', async () => {
     await mount()
-    expect(container.querySelectorAll('input[type=checkbox]')).toHaveLength(3)
+    expect(container.querySelectorAll('input[type=checkbox]')).toHaveLength(4)
     expect(container.querySelector<HTMLInputElement>('[aria-label="Even voice volume"]')?.checked).toBe(true)
     expect(container.textContent).not.toContain('Recognition always')
     expect(container.textContent).not.toContain('Cleanup strength')

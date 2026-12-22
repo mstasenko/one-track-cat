@@ -144,7 +144,7 @@ describe('Narration analysis', () => {
     const draft = await analyze(worker)
     const cleanup = calls.filter((call) => call.kind === 'cleanup').flatMap(({ payload }) =>
       (payload as { segments: { id: string; text: string }[] }).segments)
-    expect(calls.map(({ kind }) => kind)).toEqual(['boundary', 'cleanup', 'cleanup'])
+    expect(calls.map(({ kind }) => kind)).toEqual(['boundary', 'cleanup'])
     expect(cleanup.map(({ id, text }) => [id, text])).toEqual([
       ['phrase-0', 'This is the first sentence'], ['phrase-1', 'Here is the second thought']
     ])
@@ -176,7 +176,7 @@ describe('Narration analysis', () => {
     const draft = await analyzeNarration(project(), [0, 20], settings, models, worker, new AbortController().signal)
     expect(vi.mocked(worker.rewrite)).toHaveBeenCalledTimes(3)
     expect(vi.mocked(worker.rewrite).mock.calls[1]?.[0]).toHaveLength(1)
-    expect(calls.map(({ kind }) => kind)).toEqual(['boundary', 'boundary', 'cleanup', 'cleanup'])
+    expect(calls.map(({ kind }) => kind)).toEqual(['boundary', 'boundary', 'cleanup'])
     expect(draft.phrases).toHaveLength(2)
     expect(draft.phrases[0]?.text).toContain('word119.')
   })
@@ -196,7 +196,7 @@ describe('Narration analysis', () => {
       { text: 'Теперь наживляем.', start: 1, end: 1.6 },
       { text: 'Затем ждем немного', start: 2, end: 2.9 }
     ])
-    expect(calls.map(({ kind }) => kind)).toEqual(['boundary', 'boundary', 'cleanup', 'cleanup', 'cleanup'])
+    expect(calls.map(({ kind }) => kind)).toEqual(['boundary', 'boundary', 'cleanup'])
   })
 
   it('honors cancellation during an automatic boundary repair', async () => {
@@ -215,17 +215,18 @@ describe('Narration analysis', () => {
     const originalWords = Array.from({ length: 9 }, (_, index) => ({ start: index, end: index + 0.2, text: `Word${index}.` }))
     const ids = originalWords.map((_, index) => `phrase-${index}`)
     const response = (segmentIds: readonly string[]): string => JSON.stringify({ segments: segmentIds.map((id) => ({ id, text: `Clean ${id}.` })) })
-    const responses = [JSON.stringify({ segments: [{ id: 'wrong', text: 'bad' }] }), ...ids.slice(1).map((id) => response([id]))]
     const calls: number[] = []
     let attempt = 0
     const worker = workers()
     worker.transcribe = vi.fn().mockResolvedValue(originalWords)
     worker.rewrite = vi.fn<NarrationAnalysisWorkers['rewrite']>((batches) => {
       calls.push(batches.length)
-      return Promise.resolve(attempt++ === 0 ? responses : [response(ids.slice(0, 1))])
+      attempt += 1
+      if (attempt === 1) return Promise.resolve([response(ids.slice(0, 8)), JSON.stringify({ segments: [{ id: 'wrong', text: 'bad' }] })])
+      return Promise.resolve([response(ids.slice(8))])
     })
     const draft = await analyzeNarration(project(), [0, 20], settings, models, worker, new AbortController().signal)
-    expect(calls).toEqual([9, 1])
+    expect(calls).toEqual([2, 1])
     expect(draft.phrases.map(({ revisedText }) => revisedText)).toEqual(ids.map((id) => `Clean ${id}.`))
   })
 
@@ -261,7 +262,7 @@ describe('Narration analysis', () => {
       { id: 'p2', start: 3.9, end: 6, text: 'Second original.', revisedText: 'Second original.', needsTimingReview: true }
     ]
     const segments = [{ id: 'p1', text: 'First.' }, { id: 'p2', text: 'Second.' }]
-    const rewrite = vi.fn().mockResolvedValue(segments.map((segment) => JSON.stringify({ segments: [segment] })))
+    const rewrite = vi.fn().mockResolvedValue([JSON.stringify({ segments })])
     const cleaned = await cleanNarrationDraft(draft, rewrite, new AbortController().signal)
     expect(cleaned.phrases.map((phrase) => phrase.revisedText)).toEqual(['First.', 'Second.'])
     expect(cleaned.phrases.map((phrase) => phrase.start)).toEqual([1, 3.9])
@@ -369,22 +370,48 @@ describe('Narration analysis', () => {
     expect(() => approveNarrationDraft(draft, reviewed)).toThrow('timing')
   })
 
-  it('sends one anchored phrase per prompt within a single rewrite worker lifetime', async () => {
+  it('batches up to 8 phrases per prompt, skips cleanup when disabled, and falls back 1-by-1 on malformed batches', async () => {
     const worker = workers()
     worker.transcribe = vi.fn().mockResolvedValue(Array.from({ length: 20 }, (_, index) => ({
       start: index * 0.4, end: index * 0.4 + 0.2, text: 'Wait.'
     })))
+    const skipped = await analyzeNarration(project(), range, settings, models, worker, new AbortController().signal, { improveTranscript: false })
+    expect(worker.rewrite).not.toHaveBeenCalled()
+    expect(skipped).toMatchObject({ stage: 'cleaned', approved: false })
+    expect(skipped.phrases).toHaveLength(20)
+
     const draft = await analyze(worker)
     expect(worker.rewrite).toHaveBeenCalledTimes(1)
     const prompts = vi.mocked(worker.rewrite).mock.calls[0]?.[0] ?? []
-    expect(prompts).toHaveLength(20)
-    expect(prompts.map((messages) => {
-      const user = messages[1]
-      if (!user) throw new Error('Missing cleanup prompt')
-      const { segments } = JSON.parse(user.content) as { segments: { id: string; text: string }[] }
-      return { segments }
-    })).toEqual(Array.from({ length: 20 }, (_, index) => ({ segments: [{ id: `phrase-${index}`, text: 'Wait.' }] })))
+    expect(prompts.map((messages) => (JSON.parse(messages[1]?.content ?? '{}') as { segments: unknown[] }).segments.length)).toEqual([8, 8, 4])
     expect(draft.phrases).toHaveLength(20)
+
+    // Multi-phrase batch failing initial + repair falls back to 1-by-1 cleanup.
+    let call = 0
+    const fallbackWorker = workers()
+    fallbackWorker.transcribe = vi.fn().mockResolvedValue([
+      { start: 0, end: 0.4, text: 'First.' }, { start: 1, end: 1.4, text: 'Second.' }
+    ])
+    fallbackWorker.rewrite = vi.fn<NarrationAnalysisWorkers['rewrite']>((batches) => {
+      call += 1
+      if (call <= 2) return Promise.resolve(['{"segments":[]}'])
+      return Promise.resolve(batches.map((m) => JSON.stringify({
+        segments: (JSON.parse(m[1]?.content ?? '{}') as { segments: { id: string }[] }).segments.map((s) => ({ id: s.id, text: `Ok ${s.id}.` }))
+      })))
+    })
+    const recovered = await analyze(fallbackWorker)
+    expect(vi.mocked(fallbackWorker.rewrite)).toHaveBeenCalledTimes(3)
+    expect(recovered.phrases.map((p) => p.revisedText)).toEqual(['Ok phrase-0.', 'Ok phrase-1.'])
+
+    // preservePhrases keeps unpunctuated boundaries and skips empty muted phrases.
+    const preserved = await cleanNarrationDraft({ ...recovered, phrases: [
+      { id: 'p0', start: 0, end: 1, text: '', revisedText: '', needsTimingReview: false },
+      { id: 'p1', start: 1, end: 2, text: 'hello', revisedText: 'hello', needsTimingReview: false },
+      { id: 'p2', start: 2.1, end: 3, text: 'world', revisedText: 'world', needsTimingReview: false }
+    ] }, (batches) => Promise.resolve(batches.map((m) => JSON.stringify({
+      segments: (JSON.parse(m[1]?.content ?? '{}') as { segments: { id: string }[] }).segments.map((s) => ({ id: s.id, text: `${s.id}!` }))
+    }))), new AbortController().signal, undefined, { preservePhrases: true })
+    expect(preserved.phrases.map((p) => [p.id, p.revisedText])).toEqual([['p0', ''], ['p1', 'p1!'], ['p2', 'p2!']])
   })
 
   it('rejects missing batches or model attempts to change anchors', async () => {

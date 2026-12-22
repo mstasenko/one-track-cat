@@ -14,7 +14,7 @@ const draft: NarrationReview = { id, stage: 'cleaned', approved: false, contentK
   phrases: [{ id: 'phrase-0', start: 1, end: 5, text: 'Um, wait here.', revisedText: 'Wait here.', needsTimingReview: false }] }
 const generated: AudioOverlay = { id: 'generated', name: 'AI Narration', type: 'audio', path: '/AI.wav', sourceIn: 0,
   start: 0, duration: 10, volume: 1, zIndex: 0, narration: { draftId: id, enabled: true } }
-const api = { status: vi.fn(), analyze: vi.fn(), load: vi.fn(), generate: vi.fn(), cancel: vi.fn(), progress: vi.fn() }
+const api = { status: vi.fn(), voices: vi.fn().mockResolvedValue([]), previewVoice: vi.fn(), analyze: vi.fn(), load: vi.fn(), generate: vi.fn(), cancel: vi.fn(), progress: vi.fn() }
 let root: Root
 let container: HTMLDivElement
 
@@ -62,7 +62,7 @@ describe('Re-voice recognition settings', () => {
     })
     await recognize()
     expect(api.analyze).toHaveBeenCalledWith(expect.anything(), [0, 10], 'auto', false,
-      { speechDetection: 'sensitive', audio: 'original' })
+      { speechDetection: 'sensitive', audio: 'original' }, false)
   })
 
   it('passes cleaned speech when selected', async () => {
@@ -74,7 +74,7 @@ describe('Re-voice recognition settings', () => {
     })
     await recognize()
     expect(api.analyze).toHaveBeenCalledWith(expect.anything(), [0, 10], 'auto', false,
-      { speechDetection: 'balanced', audio: 'speech' })
+      { speechDetection: 'balanced', audio: 'speech' }, false)
   })
 
   it('restores saved speech detection and recognition audio before recognizing again', async () => {
@@ -85,6 +85,6 @@ describe('Re-voice recognition settings', () => {
     expect(container.querySelector<HTMLSelectElement>('[aria-label="Recognition audio"]')?.value).toBe('speech')
     await recognize()
     expect(api.analyze).toHaveBeenCalledWith(expect.anything(), [0, 10], 'auto', false,
-      { speechDetection: 'strict', audio: 'speech' })
+      { speechDetection: 'strict', audio: 'speech' }, false)
   })
 })

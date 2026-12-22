@@ -14,9 +14,12 @@ export interface NarrationVoiceReference { path: string; start: number; end: num
 
 export interface NarrationDraft extends NarrationMixSettings {
   translateToEnglish?: boolean
+  improveTranscript?: boolean
   recognition?: NarrationRecognitionSettings
   voiceStyle?: NarrationVoiceStyle
   voiceReference?: NarrationVoiceReference
+  secondarySpeechPreserved?: boolean
+  mainSpeakerSpans?: [number, number][]
   stage?: 'recognized' | 'cleaned'
   contentKey: string
   range: [number, number]
@@ -110,8 +113,39 @@ export function narrationVoiceReference(draft: NarrationDraft): NarrationVoiceRe
 export interface NarrationAnalysisWorkers {
   renderAudio: (request: ExportRequest, range: readonly [number, number], signal: AbortSignal) => Promise<string>
   separate: (originalPath: string, signal: AbortSignal) => Promise<{ speechPath: string; backgroundPath: string }>
+  detectMainSpeaker?: (speechPath: string, signal: AbortSignal) => Promise<{ detected: boolean; mainSpans: [number, number][] } | null>
   transcribe: (speechPath: string, language: NarrationLanguage, signal: AbortSignal) => Promise<unknown>
   rewrite: (batches: ReturnType<typeof narrationCleanupMessages>[], signal: AbortSignal) => Promise<string[]>
+}
+
+function validSpeakerSpan(item: unknown): item is [number, number] {
+  if (!Array.isArray(item) || item.length !== 2) return false
+  const [start, end] = item as unknown[]
+  return typeof start === 'number' && typeof end === 'number' &&
+    Number.isFinite(start) && Number.isFinite(end) && end > start
+}
+
+export function parseMainSpeakerResult(value: unknown): { detected: boolean; mainSpans: [number, number][] } | null {
+  if (!value || typeof value !== 'object') return null
+  const { detected, mainSpans } = value as { detected?: unknown; mainSpans?: unknown }
+  if (detected !== true || !Array.isArray(mainSpans)) return null
+  const spans = mainSpans.filter(validSpeakerSpan)
+  return spans.length ? { detected: true, mainSpans: spans } : null
+}
+
+export function filterMainSpeakerWords(
+  words: unknown,
+  spans?: readonly (readonly [number, number])[]
+): { words: unknown; filtered: boolean } {
+  if (!spans?.length || !Array.isArray(words) || !words.length) return { words, filtered: false }
+  const kept = words.filter((item) => {
+    if (!item || typeof item !== 'object') return false
+    const { start, end } = item as { start?: unknown; end?: unknown }
+    if (typeof start !== 'number' || typeof end !== 'number' || !Number.isFinite(start) || !Number.isFinite(end)) return false
+    const mid = (start + end) / 2
+    return spans.some(([a, b]) => mid >= a - 0.05 && mid <= b + 0.05)
+  })
+  return kept.length > 0 ? { words: kept, filtered: true } : { words, filtered: false }
 }
 
 function checkCancellation(signal: AbortSignal): void {
@@ -121,7 +155,7 @@ function checkCancellation(signal: AbortSignal): void {
 /** Repair one malformed model response, not the audio or application-owned anchors. */
 async function rewriteValidated<T>(batches: ReturnType<typeof narrationCleanupMessages>[],
   rewrite: NarrationAnalysisWorkers['rewrite'], parse: (raw: string, index: number) => T, signal: AbortSignal,
-  fallback?: (index: number) => T): Promise<T[]> {
+  fallback?: (index: number, error: unknown) => T): Promise<T[]> {
   const raw = await rewrite(batches, signal)
   checkCancellation(signal)
   if (raw.length !== batches.length) throw new Error('Narration cleanup returned incomplete batches')
@@ -144,7 +178,7 @@ async function rewriteValidated<T>(batches: ReturnType<typeof narrationCleanupMe
       try { result[index] = parse(repaired[retry] ?? '', index) }
       catch (error) {
         if (!fallback) throw error
-        result[index] = fallback(index)
+        result[index] = fallback(index, error)
       }
     })
   }
@@ -170,7 +204,7 @@ export function narrationContentKey(request: ExportRequest, range: readonly [num
 export async function recognizeNarration(
   request: ExportRequest,
   range: readonly [number, number],
-  settings: { language: NarrationLanguage; strength: NarrationCleanupStrength; translateToEnglish?: boolean; recognition?: NarrationRecognitionSettings },
+  settings: { language: NarrationLanguage; strength: NarrationCleanupStrength; translateToEnglish?: boolean; improveTranscript?: boolean; recognition?: NarrationRecognitionSettings },
   models: string,
   workers: Omit<NarrationAnalysisWorkers, 'rewrite'>,
   signal: AbortSignal
@@ -184,21 +218,105 @@ export async function recognizeNarration(
   checkCancellation(signal)
   const stems = await workers.separate(originalPath, signal)
   checkCancellation(signal)
-  const words = await workers.transcribe(stems.speechPath, settings.language, signal)
+  const speaker = workers.detectMainSpeaker ? await workers.detectMainSpeaker(stems.speechPath, signal) : null
   checkCancellation(signal)
-  const phrases = narrationPhrases(words, range[1] - range[0])
-  return { contentKey, range: [range[0], range[1]], ...settings, originalPath, ...stems, phrases, approved: false, stage: 'recognized' }
+  const rawWords = await workers.transcribe(stems.speechPath, settings.language, signal)
+  checkCancellation(signal)
+  const mainResult = speaker?.detected ? filterMainSpeakerWords(rawWords, speaker.mainSpans) : { words: rawWords, filtered: false }
+  const phrases = narrationPhrases(mainResult.words, range[1] - range[0])
+  return {
+    contentKey, range: [range[0], range[1]], ...settings, originalPath, ...stems, phrases, approved: false, stage: 'recognized',
+    ...(mainResult.filtered && speaker ? { secondarySpeechPreserved: true, mainSpeakerSpans: speaker.mainSpans } : {})
+  }
+}
+
+const cleanupBatchMaxPhrases = 8
+const cleanupBatchMaxChars = 3000
+const cleanupContextSlice = 600
+
+interface CleanupBatch { phrases: NarrationPhrase[]; start: number; end: number }
+
+function batchCleanupPhrases(valid: readonly NarrationPhrase[]): CleanupBatch[] {
+  const batches: CleanupBatch[] = []
+  let start = 0
+  let chars = 0
+  for (let index = 0; index < valid.length; index++) {
+    const phrase = valid[index]
+    if (!phrase) continue
+    const length = phrase.text.length
+    if (index > start && (index - start >= cleanupBatchMaxPhrases || chars + length > cleanupBatchMaxChars)) {
+      batches.push({ phrases: valid.slice(start, index), start, end: index })
+      start = index
+      chars = 0
+    }
+    chars += length
+  }
+  if (start < valid.length) batches.push({ phrases: valid.slice(start), start, end: valid.length })
+  return batches
+}
+
+async function rewriteCleanupBatches(
+  batches: readonly CleanupBatch[],
+  valid: readonly NarrationPhrase[],
+  draft: NarrationDraft,
+  rewrite: NarrationAnalysisWorkers['rewrite'],
+  signal: AbortSignal
+): Promise<NarrationRevision[]> {
+  const messages = batches.map((batch) => narrationCleanupMessages(
+    batch.phrases,
+    draft.strength,
+    draft.language,
+    draft.translateToEnglish,
+    { before: (valid[batch.start - 1]?.text ?? '').slice(-cleanupContextSlice), after: (valid[batch.end]?.text ?? '').slice(0, cleanupContextSlice) }
+  ))
+  const results = await rewriteValidated<NarrationRevision[] | null>(messages, rewrite, (raw, index) => {
+    const batch = batches[index]
+    if (!batch) throw new Error('Missing narration cleanup batch')
+    return parseNarrationRevisions(raw, batch.phrases)
+  }, signal, (index, error) => {
+    const batch = batches[index]
+    if (!batch) throw new Error('Missing narration cleanup batch')
+    if (batch.phrases.length <= 1) throw error
+    return null
+  })
+  const revisions: NarrationRevision[] = []
+  for (let index = 0; index < results.length; index++) {
+    const batchResult = results[index]
+    if (batchResult) {
+      revisions.push(...batchResult)
+      continue
+    }
+    const batch = batches[index]
+    if (!batch) throw new Error('Missing narration cleanup batch')
+    const singleMessages = batch.phrases.map((phrase, offset) => {
+      const globalIndex = batch.start + offset
+      return narrationCleanupMessages(
+        [phrase],
+        draft.strength,
+        draft.language,
+        draft.translateToEnglish,
+        { before: (valid[globalIndex - 1]?.text ?? '').slice(-cleanupContextSlice), after: (valid[globalIndex + 1]?.text ?? '').slice(0, cleanupContextSlice) }
+      )
+    })
+    const repaired = await rewriteValidated(singleMessages, rewrite, (raw, singleIndex) => {
+      const phrase = batch.phrases[singleIndex]
+      if (!phrase) throw new Error('Missing narration cleanup phrase')
+      return parseNarrationRevisions(raw, [phrase])
+    }, signal)
+    revisions.push(...repaired.flat())
+  }
+  return revisions
 }
 
 export async function cleanNarrationDraft(draft: NarrationDraft, rewrite: NarrationAnalysisWorkers['rewrite'], signal: AbortSignal,
-  originalWords?: readonly NarrationWord[]): Promise<NarrationDraft> {
+  originalWords?: readonly NarrationWord[], options: { preservePhrases?: boolean } = {}): Promise<NarrationDraft> {
   checkCancellation(signal)
   if (!narrationCleanupStrengths.includes(draft.strength)) throw new Error('Unsupported narration settings')
-  let phrases = sentenceNarrationPhrases(normalizeNarrationTiming(draft.phrases))
+  let phrases = options.preservePhrases ? draft.phrases.map((phrase) => ({ ...phrase })) : sentenceNarrationPhrases(normalizeNarrationTiming(draft.phrases))
   // Whisper often omits punctuation. Detect boundaries before translation,
   // where original word anchors still exist; never split revised paragraphs
   // proportionally or let the language model invent timestamps.
-  const needsSentences = phrases.some((phrase) => !phrase.needsTimingReview &&
+  const needsSentences = !options.preservePhrases && phrases.some((phrase) => !phrase.needsTimingReview &&
     (phrase.end - phrase.start > 12 || phrase.text.length > 160 ||
       (phrase.text.trim().split(/\s+/u).length > 2 && !endsNarrationSentence(phrase.text))))
   if (originalWords?.length && needsSentences) {
@@ -228,31 +346,24 @@ export async function cleanNarrationDraft(draft: NarrationDraft, rewrite: Narrat
     })
     phrases = normalizeNarrationTiming(narrationPhrasesFromSentenceBoundaries(originalWords, boundaries))
   }
-  const valid = phrases.filter((phrase) => !phrase.needsTimingReview)
-  // One anchored thought per prompt prevents the model moving a sentence into
-  // another ID. All prompts still share one worker/model lifetime.
-  const batches = valid.map((phrase) => [phrase])
+  const valid = phrases.filter((phrase) => !phrase.needsTimingReview && !!phrase.text.trim())
+  const batches = batchCleanupPhrases(valid)
   const revisions: NarrationRevision[] = []
   if (batches.length) {
-    const cleaned = await rewriteValidated(batches.map((batch, index) => narrationCleanupMessages(batch, draft.strength, draft.language,
-      draft.translateToEnglish, { before: (valid[index - 1]?.text ?? '').slice(-1000), after: (valid[index + 1]?.text ?? '').slice(0, 1000) })), rewrite, (raw, index) => {
-      const batch = batches[index]
-      if (!batch) throw new Error('Missing narration cleanup batch')
-      return parseNarrationRevisions(raw, batch)
-    }, signal)
-    revisions.push(...cleaned.flat().map((revision) => narrationHasOnlyFillers(revision.text) && narrationHasOnlyFillers(revision.revisedText)
+    const cleaned = await rewriteCleanupBatches(batches, valid, draft, rewrite, signal)
+    revisions.push(...cleaned.map((revision) => narrationHasOnlyFillers(revision.text) && narrationHasOnlyFillers(revision.revisedText)
       ? { ...revision, revisedText: '' }
       : revision))
   }
   const byId = new Map(revisions.map((revision) => [revision.id, revision]))
   phrases = reviseNarrationPhrases(phrases, phrases.map((phrase) => byId.get(phrase.id) ?? phrase))
-  return { ...draft, phrases: skipUnalignedNarrationWords(phrases), approved: false, stage: 'cleaned' }
+  return { ...draft, phrases: options.preservePhrases ? phrases : skipUnalignedNarrationWords(phrases), approved: false, stage: 'cleaned' }
 }
 
 /** Recognition and wording cleanup share one sequential worker lifetime. */
 export async function analyzeNarration(request: ExportRequest, range: readonly [number, number],
-  settings: { language: NarrationLanguage; strength: NarrationCleanupStrength; translateToEnglish?: boolean; recognition?: NarrationRecognitionSettings }, models: string,
-  workers: NarrationAnalysisWorkers, signal: AbortSignal): Promise<NarrationDraft> {
+  settings: { language: NarrationLanguage; strength: NarrationCleanupStrength; translateToEnglish?: boolean; improveTranscript?: boolean; recognition?: NarrationRecognitionSettings }, models: string,
+  workers: NarrationAnalysisWorkers, signal: AbortSignal, options: { improveTranscript?: boolean } = {}): Promise<NarrationDraft> {
   let words: unknown
   const draft = await recognizeNarration(request, range, settings, models, {
     ...workers, transcribe: async (input, language, abort) => {
@@ -260,8 +371,13 @@ export async function analyzeNarration(request: ExportRequest, range: readonly [
       return words
     }
   }, signal)
+  if (options.improveTranscript === false) {
+    const phrases = skipUnalignedNarrationWords(sentenceNarrationPhrases(normalizeNarrationTiming(draft.phrases)))
+    return { ...draft, phrases, approved: false, stage: 'cleaned' }
+  }
+  const filteredWords = draft.secondarySpeechPreserved ? filterMainSpeakerWords(words, draft.mainSpeakerSpans).words : words
   // recognizeNarration validated every word before this typed handoff.
-  return cleanNarrationDraft(draft, workers.rewrite, signal, words as NarrationWord[])
+  return cleanNarrationDraft(draft, workers.rewrite, signal, filteredWords as NarrationWord[])
 }
 
 export function approveNarrationDraft(draft: NarrationDraft, reviewed: string): NarrationDraft {

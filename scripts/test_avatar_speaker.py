@@ -90,6 +90,24 @@ class SpeakerTests(unittest.TestCase):
         self.assertTrue(np.all(pcm[:16000] == 1))
         self.assertTrue(np.all(pcm[16000:] == 0))
 
+    def test_opener_priority_keeps_peer_level_opening_speaker_and_rejects_quiet_background(self):
+        # 12/30 = 40% opener at -18 dB vs 18/30 = 60% later speaker at -17 dB -> opener wins.
+        opener = np.zeros(30, dtype=bool)
+        for idx in (0, 1, 2, 5, 6, 9, 10, 13, 14, 17, 21, 25):
+            opener[idx] = True
+        vecs = np.eye(2)[opener.astype(int)]
+        levels = np.where(opener, -18.0, -17.0)
+        sims = speaker.split(vecs, self.spans, self.vad, levels, prefer_opener=True)
+        self.assertIsNotNone(sims)
+        self.assertTrue(np.all(sims[opener, 0] > sims[opener, 1]))
+        # Disabling opener priority falls back to the 1.2x dominance rule (-17 vs -18 fails 5 dB gap).
+        self.assertIsNone(speaker.split(vecs, self.spans, self.vad, levels, prefer_opener=False))
+        # Quiet distant opener (-30 dB vs -17 dB, 13 dB quieter) must not hijack the foreground speaker.
+        quiet_levels = np.where(opener, -30.0, -17.0)
+        sims_fg = speaker.split(vecs, self.spans, self.vad, quiet_levels, prefer_opener=True)
+        self.assertIsNotNone(sims_fg)
+        self.assertTrue(np.all(sims_fg[~opener, 0] > sims_fg[~opener, 1]))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -10,6 +10,7 @@ import { narrationSpeechTailRanges } from '../narration-subtitles'
 import { placeNarration, narrationDurationSamples, narrationSampleRate, narrationMaxSentenceSeconds, NarrationTimingError, type NarrationPlacement } from '../narration'
 import { parseNarrationPauses, type NarrationPauseText } from '../narration-pauses'
 import { fitNarrationOverruns } from './narration-fit'
+import type { NarrationVoiceAnchor } from './narration-voices'
 
 const referenceTailSeconds = 0.2
 const voiceCacheVersion = 'voice-fp16-10steps-shared-reference-v6-context6'
@@ -88,15 +89,117 @@ async function assemblePauseAudio(parts: readonly GeneratedPart[], trailingPause
   } finally { await unlink(temporary).catch(() => undefined) }
 }
 
+interface AlignmentBatchItem {
+  phrase: GeneratedPhrase
+  placement: NarrationPlacement
+  gap: number
+}
+
+async function alignPlacementBatch(
+  batch: readonly AlignmentBatchItem[],
+  batchStart: number,
+  batchEnd: number,
+  writeChunk: (buffer: Buffer) => Promise<void>,
+  signal: AbortSignal
+): Promise<void> {
+  const args = ['-hide_banner', '-loglevel', 'error', '-nostdin']
+  const filters: string[] = []
+  const labels: string[] = []
+  batch.forEach((item, offset) => {
+    if (item.gap > 0) {
+      filters.push(`anullsrc=r=${narrationSampleRate}:cl=stereo,atrim=end_sample=${item.gap}[g${offset}]`)
+      labels.push(`[g${offset}]`)
+    }
+    args.push('-i', item.phrase.output)
+    filters.push(`[${offset}:a:0]${narrationWindowFilter(item.placement)}[w${offset}]`)
+    labels.push(`[w${offset}]`)
+  })
+  const graph = labels.length === 1
+    ? `${filters[0] ?? ''};${labels[0] ?? ''}anull[batchout]`
+    : `${filters.join(';')};${labels.join('')}concat=n=${labels.length}:v=0:a=1[batchout]`
+  args.push('-filter_complex', graph, '-map', '[batchout]', '-ac', '2', '-ar', String(narrationSampleRate), '-f', 'f32le', 'pipe:1')
+  const child = spawn(ffmpegPath(), args, { signal, stdio: ['ignore', 'pipe', 'pipe'] })
+  let detail = ''
+  child.stderr.on('data', (chunk: Buffer) => { detail = (detail + chunk.toString()).slice(-4096) })
+  const completion = new Promise<void>((resolve, reject) => {
+    child.once('error', reject)
+    child.once('close', (code) => code === 0 ? resolve() : reject(new Error(detail || 'Could not fit narration audio')))
+  })
+  // Observe failures immediately, including an aborted/failed spawn before the stream ends.
+  void completion.catch(() => undefined)
+  let writtenBytes = 0
+  for await (const chunk of child.stdout) {
+    const buffer = chunk as Buffer
+    await writeChunk(buffer)
+    writtenBytes += buffer.length
+  }
+  await completion
+  if (writtenBytes !== (batchEnd - batchStart) * 8) throw new Error('Incomplete aligned narration batch')
+}
+
+async function alignNarrationPlacements(
+  phrases: readonly GeneratedPhrase[],
+  placements: readonly NarrationPlacement[],
+  totalSamples: number,
+  writeChunk: (buffer: Buffer) => Promise<void>,
+  silence: (samples: number) => Promise<void>,
+  progress: (stage: string, fraction: number) => void,
+  signal: AbortSignal
+): Promise<void> {
+  const batchSize = 20
+  const maxInlineGap = narrationSampleRate * 30
+  let cursor = 0
+  progress('Aligning narration', 0)
+  for (let start = 0; start < placements.length;) {
+    const batch: AlignmentBatchItem[] = []
+    let batchCursor = cursor
+    while (start + batch.length < placements.length && batch.length < batchSize) {
+      const placement = placements[start + batch.length]
+      const phrase = phrases[start + batch.length]
+      if (!placement || !phrase) throw new Error('Missing narration phrase')
+      const gap = placement.startSample - batchCursor
+      if (batch.length > 0 && gap > maxInlineGap) break
+      const inlineGap = batch.length === 0 ? 0 : gap
+      batch.push({ phrase, placement, gap: inlineGap })
+      batchCursor = placement.startSample + placement.windowSamples
+    }
+    const firstItem = batch[0]
+    if (!firstItem) throw new Error('Missing narration batch')
+    await silence(firstItem.placement.startSample - cursor)
+    await alignPlacementBatch(batch, firstItem.placement.startSample, batchCursor, writeChunk, signal)
+    cursor = batchCursor
+    start += batch.length
+    progress('Aligning narration', start / placements.length)
+  }
+  await silence(totalSamples - cursor)
+}
+
+function narrationMixRequest(
+  draft: NarrationDraft,
+  raw: string,
+  placements: readonly NarrationPlacement[]
+): { inputs: string[]; muteWindows?: [number, number][] } {
+  const inputs = ['-i', draft.backgroundPath, '-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', raw]
+  if (!draft.secondarySpeechPreserved || !draft.speechPath || !placements.length) return { inputs }
+  return {
+    inputs: [...inputs, '-i', draft.speechPath],
+    muteWindows: placements.map((placement) => [
+      placement.startSample / narrationSampleRate,
+      (placement.startSample + placement.windowSamples) / narrationSampleRate
+    ])
+  }
+}
+
 /** Stream short synthesized windows into one PCM file; never allocate clip-length PCM. */
 export async function generateNarrationAudio(draft: NarrationDraft, directory: string,
   worker: NarrationWorker, signal: AbortSignal,
   progress: (stage: string, fraction: number) => void = () => undefined,
   onSubtitleWords?: (words: unknown, placements: readonly NarrationPlacement[]) => void,
-  onTempo?: (id: string, tempo: number) => void): Promise<string> {
+  onTempo?: (id: string, tempo: number) => void,
+  voiceAnchor?: NarrationVoiceAnchor): Promise<string> {
   const version = randomUUID()
   const parsed = draft.phrases.map((phrase) => parseNarrationPauses(phrase.revisedText))
-  const voice = parsed.some((value) => value.text.trim()) ? narrationVoiceReference(draft) : undefined
+  const voice = !voiceAnchor && parsed.some((value) => value.text.trim()) ? narrationVoiceReference(draft) : undefined
   const phrases: GeneratedPhrase[] = []
   progress('Preparing phrase voice references', 0)
   for (const [index, phrase] of draft.phrases.entries()) {
@@ -109,21 +212,31 @@ export async function generateNarrationAudio(draft: NarrationDraft, directory: s
       continue
     }
     requirePhraseTiming(phrase)
-    if (!voice) throw new Error('Review phrase timing before recreating its voice')
-    // All phrases and sections use one immutable, bounded speaker prompt. Only
-    // the generated wording and placement change; the reference never follows cuts.
-    const { start, end, text: referenceText } = voice
-    const referenceKey = createHash('sha256').update(JSON.stringify([voice, referenceTailSeconds])).digest('hex')
-    const reference = join(dirname(voice.path), `reference-${referenceKey}.wav`)
-    if (!(await stat(reference).catch(() => undefined))?.isFile()) {
-      const temporary = join(directory, `${version}-${index}-reference.wav`)
-      try {
-        // End the continuation prompt quietly so synthesis does not finish/repeat
-        // its last syllable. This pads the reference, never the video or generated speech.
-        await narrationFfmpeg(['-ss', String(start), '-t', String(end - start), '-i', voice.path,
-          '-af', `apad=pad_dur=${referenceTailSeconds}`, '-ac', '1', '-ar', '48000', '-c:a', 'pcm_f32le', '-n', temporary], signal)
-        await rename(temporary, reference)
-      } finally { await unlink(temporary).catch(() => undefined) }
+    let reference: string
+    let referenceText: string
+    let referenceKey: string
+    if (voiceAnchor) {
+      reference = voiceAnchor.path
+      referenceText = voiceAnchor.text
+      referenceKey = voiceAnchor.key
+    } else {
+      if (!voice) throw new Error('Review phrase timing before recreating its voice')
+      // All phrases and sections use one immutable, bounded speaker prompt. Only
+      // the generated wording and placement change; the reference never follows cuts.
+      const { start, end, text } = voice
+      referenceText = text
+      referenceKey = createHash('sha256').update(JSON.stringify([voice, referenceTailSeconds])).digest('hex')
+      reference = join(dirname(voice.path), `reference-${referenceKey}.wav`)
+      if (!(await stat(reference).catch(() => undefined))?.isFile()) {
+        const temporary = join(directory, `${version}-${index}-reference.wav`)
+        try {
+          // End the continuation prompt quietly so synthesis does not finish/repeat
+          // its last syllable. This pads the reference, never the video or generated speech.
+          await narrationFfmpeg(['-ss', String(start), '-t', String(end - start), '-i', voice.path,
+            '-af', `apad=pad_dur=${referenceTailSeconds}`, '-ac', '1', '-ar', '48000', '-c:a', 'pcm_f32le', '-n', temporary], signal)
+          await rename(temporary, reference)
+        } finally { await unlink(temporary).catch(() => undefined) }
+      }
     }
     if (!pauseText.hasMarkers) {
       // Changing the shared prompt invalidates older phrase-local synthesis.
@@ -195,7 +308,6 @@ export async function generateNarrationAudio(draft: NarrationDraft, directory: s
       offset += bytesWritten
     }
   }
-  let cursor = 0
   const zeros = Buffer.alloc(48000 * 8)
   const silence = async (samples: number): Promise<void> => {
     for (let remaining = samples * 8; remaining > 0; remaining -= Math.min(remaining, zeros.length)) {
@@ -206,28 +318,7 @@ export async function generateNarrationAudio(draft: NarrationDraft, directory: s
   let mixed = false
   try {
     try {
-      progress('Aligning narration', 0)
-      for (const [index, placement] of placements.entries()) {
-        const phrase = phrases[index]
-        if (!phrase) throw new Error('Missing narration phrase')
-        await silence(placement.startSample - cursor)
-        const child = spawn(ffmpegPath(), ['-hide_banner', '-loglevel', 'error', '-nostdin', '-i', phrase.output,
-          '-af', narrationWindowFilter(placement), '-ac', '2', '-ar', '48000', '-f', 'f32le', 'pipe:1'],
-        { signal, stdio: ['ignore', 'pipe', 'pipe'] })
-        let detail = ''
-        child.stderr.on('data', (chunk: Buffer) => { detail = (detail + chunk.toString()).slice(-4096) })
-        const completion = new Promise<void>((resolve, reject) => {
-          child.once('error', reject)
-          child.once('close', (code) => code === 0 ? resolve() : reject(new Error(detail || 'Could not fit narration audio')))
-        })
-        // Observe failures immediately, including an aborted/failed spawn before the stream ends.
-        void completion.catch(() => undefined)
-        for await (const chunk of child.stdout) await writeChunk(chunk as Buffer)
-        await completion
-        cursor = placement.startSample + placement.windowSamples
-        progress('Aligning narration', (index + 1) / placements.length)
-      }
-      await silence(narrationDurationSamples(duration) - cursor)
+      await alignNarrationPlacements(phrases, placements, narrationDurationSamples(duration), writeChunk, silence, progress, signal)
     } finally { await file.close() }
     // VoxCPM can continue speaking after the requested sentence. Check even
     // without captions; reuse this same recognition pass for subtitle timing.
@@ -242,8 +333,9 @@ export async function generateNarrationAudio(draft: NarrationDraft, directory: s
       progress('Checking narration', 1)
     } else onSubtitleWords?.([], placements)
     progress('Mixing narration and environment', 0)
-    await narrationFfmpeg(['-i', draft.backgroundPath, '-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', raw,
-      '-filter_complex', narrationMixGraph(duration, { levelVoice: draft.levelVoice, backgroundVolume: draft.backgroundVolume }),
+    const mix = narrationMixRequest(draft, raw, placements)
+    await narrationFfmpeg([...mix.inputs,
+      '-filter_complex', narrationMixGraph(duration, { levelVoice: draft.levelVoice, backgroundVolume: draft.backgroundVolume }, mix.muteWindows),
       '-map', '[narrationout]', '-map_metadata', '-1', '-c:a', 'pcm_f32le', '-n', output], signal)
     // Once FFmpeg succeeds, preserve the completed mix even if final progress reporting fails.
     mixed = true

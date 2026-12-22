@@ -46,7 +46,9 @@ export interface AssetMetadata {
 
 export const transitionEffects = [
   'fade', 'dissolve', 'fadewhite', 'fadeblack',
-  'glitch', 'cyberglitch', 'cyberscan', 'holowipe', 'datamosh', 'matrix', 'pullout', 'vortex', 'ripple', 'shockwave', 'hexshatter',
+  'glitch', 'cyberglitch', 'cyberscan', 'holowipe', 'datamosh',
+  'straydigitize', 'straydefluxor', 'strayneon', 'straysentinel',
+  'matrix', 'pullout', 'vortex', 'ripple', 'shockwave', 'hexshatter',
   'nyancat', 'catlaser', 'catclaw', 'cateye', 'catpaw', 'cathead', 'catpounce',
   'wipeleft', 'wiperight', 'slideleft', 'slideright', 'slideup',
   'diagtl', 'radial', 'circleopen', 'vertopen', 'horzopen',
@@ -293,6 +295,9 @@ export interface AudioOverlay extends OverlayBase, AudioOverlaySettings {
     /** Source-relative window owning edited transcript arrays; survives later cuts. */
     transcriptRange?: [number, number]
     voiceStyle?: import('./narration-api').NarrationVoiceStyle
+    voiceId?: string
+    customVoicePrompt?: string
+    customVoiceSeed?: number
     levelVoice?: boolean
     backgroundVolume?: number
     slowdown?: number

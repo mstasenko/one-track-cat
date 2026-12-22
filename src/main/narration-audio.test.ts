@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { placeNarration } from '../narration'
 import { narrationMixGraph, narrationWindowFilter } from './narration-audio'
+import { filterMainSpeakerWords, parseMainSpeakerResult } from './narration-analysis'
 
 const ffmpeg = join(process.cwd(), 'node_modules', 'ffmpeg-static', 'ffmpeg')
 
@@ -162,5 +163,42 @@ describe('Narration audio', () => {
 
   it('rejects an invalid reconstruction duration', () => {
     expect(() => narrationMixGraph(NaN)).toThrow('Narration')
+  })
+
+  it('ducks only re-voiced phrase windows when preserving secondary speaker speech', () => {
+    const graph = narrationMixGraph(0.6, {}, [[0.2, 0.4]])
+    expect(graph).toContain('[2:a:0]')
+    expect(graph).toContain('amix=inputs=3:duration=first:normalize=0')
+    const audio = renderAudio([
+      'anullsrc=r=48000:cl=stereo:d=0.6',
+      'anullsrc=r=48000:cl=stereo:d=0.6',
+      'aevalsrc=0.25|0.25:s=48000:d=0.6'
+    ], graph, true)
+    expect(audio.length).toBe(28_800 * 2)
+    // Secondary speaker outside [0.16, 0.44] remains intact; re-voiced window [0.2, 0.4] is muted.
+    expect(audio[Math.round(0.05 * 48_000) * 2]).toBeCloseTo(0.25, 3)
+    expect(Math.abs(audio[Math.round(0.30 * 48_000) * 2] ?? 1)).toBeLessThan(0.001)
+    expect(audio[Math.round(0.55 * 48_000) * 2]).toBeCloseTo(0.25, 3)
+  })
+
+  it('filters recognized words to main speaker spans and refuses to drop everything', () => {
+    const words = [
+      { start: 0.2, end: 0.6, text: 'hello' },
+      { start: 2.0, end: 2.4, text: 'other' },
+      { start: 4.0, end: 4.5, text: 'world' }
+    ]
+    expect(filterMainSpeakerWords(words, [[0, 1], [3.5, 5]])).toEqual({
+      words: [words[0], words[2]],
+      filtered: true
+    })
+    expect(filterMainSpeakerWords(words, [[9, 10]])).toEqual({ words, filtered: false })
+    expect(filterMainSpeakerWords(words, [])).toEqual({ words, filtered: false })
+    expect(parseMainSpeakerResult({ detected: true, mainSpans: [[0, 1], [3, 2], 'bad', [2, 4]] })).toEqual({
+      detected: true,
+      mainSpans: [[0, 1], [2, 4]]
+    })
+    expect(parseMainSpeakerResult({ detected: false, mainSpans: [[0, 1]] })).toBeNull()
+    expect(parseMainSpeakerResult({ detected: true, mainSpans: [[2, 1]] })).toBeNull()
+    expect(parseMainSpeakerResult(null)).toBeNull()
   })
 })

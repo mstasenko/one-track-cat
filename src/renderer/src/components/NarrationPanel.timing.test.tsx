@@ -15,7 +15,7 @@ const draft: NarrationReview = { id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', sta
 const generated: AudioOverlay = { id: 'generated', name: 'AI Narration', type: 'audio', path: '/AI.wav', sourceIn: 0,
   start: 0, duration: 10, volume: 1, zIndex: 0, narration: { draftId: draft.id, enabled: false } }
 const warning = 'Speech timing could not be corrected. Select a shorter section, then click Recognize.'
-const api = { status: vi.fn(), analyze: vi.fn(), load: vi.fn(), generate: vi.fn(), cancel: vi.fn(), progress: vi.fn() }
+const api = { status: vi.fn(), voices: vi.fn().mockResolvedValue([]), previewVoice: vi.fn(), analyze: vi.fn(), load: vi.fn(), generate: vi.fn(), cancel: vi.fn(), progress: vi.fn() }
 let root: Root
 let container: HTMLDivElement
 

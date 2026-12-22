@@ -9,7 +9,7 @@ import publishedSources from '../../assets/voice/sources.json'
 
 const platform = vi.hoisted(() => ({ packaged: true }))
 vi.mock('electron', () => ({ app: { get isPackaged() { return platform.packaged }, getPath: () => '/unused' } }))
-import { ensureNarrationModels, parseVoiceSources } from './narration-models'
+import { ensureNarrationModels, parseVoiceSources, retireSupersededArtifacts } from './narration-models'
 
 const hash = (data: string) => createHash('sha256').update(data).digest('hex')
 const artifact = (path: string, data: string) => ({ path, url: `https://example.test/${path}`,
@@ -118,6 +118,58 @@ describe('Voice model downloads', () => {
     await expect(f.run()).rejects.toThrow('assembly checksum')
     await expect(readFile(join(f.root, 'voice/model.bin'))).rejects.toMatchObject({ code: 'ENOENT' })
     await expect(f.run()).rejects.toThrow('assembly checksum') // Safe stale-part retry.
+  })
+  it('downloads only requested model families while still validating the full catalog', async () => {
+    const f = await fixture()
+    await ensureNarrationModels(f.pack, f.controller.signal, f.progress, {
+      root: f.root, downloader: f.downloader, families: ['separator']
+    })
+    expect(f.downloader.mock.calls.flatMap(([items]) => items.map((item) => item.name))).toEqual(['separator/model.xml'])
+    await expect(readFile(join(f.root, 'voice/model.bin'))).rejects.toMatchObject({ code: 'ENOENT' })
+
+    const invalid = catalog()
+    if (invalid.assemblies[0]) invalid.assemblies[0].bytes = 999
+    await writeFile(join(f.pack, 'sources.json'), JSON.stringify(invalid))
+    await expect(ensureNarrationModels(f.pack, f.controller.signal, f.progress, {
+      root: f.root, downloader: f.downloader, families: ['separator']
+    })).rejects.toThrow('Invalid voice model assembly size')
+  })
+  it('retires exact verified superseded files during upgrades while leaving unknown files and symlinks untouched', async () => {
+    const f = await fixture()
+    const retiredBytes = 'old-v040-whisper'
+    const currentBytes = 'new-turbo-whisper'
+    const oldMap = { 'whisper/config.json': { bytes: Buffer.byteLength(retiredBytes), sha256: hash(retiredBytes) } }
+    await writeFile(join(f.pack, 'sources.json'), JSON.stringify({
+      format: 1, modelId: 'otc-voice-models',
+      artifacts: [artifact('whisper/config.json', currentBytes)], assemblies: []
+    }))
+    await mkdir(join(f.root, 'whisper'), { recursive: true, mode: 0o700 })
+    const destination = join(f.root, 'whisper/config.json')
+    await writeFile(destination, retiredBytes)
+    f.downloader.mockImplementation(async (items) => {
+      for (const item of items) await writeFile(item.destination, currentBytes, { flag: 'wx' })
+    })
+    await ensureNarrationModels(f.pack, f.controller.signal, f.progress, {
+      root: f.root, downloader: f.downloader, retiredMap: oldMap
+    })
+    expect(await readFile(destination, 'utf8')).toBe(currentBytes)
+
+    // Unknown occupied file with matching size but wrong SHA-256 is untouched and rejected.
+    const unknown = 'x'.repeat(Buffer.byteLength(retiredBytes))
+    await writeFile(destination, unknown)
+    await expect(ensureNarrationModels(f.pack, f.controller.signal, f.progress, {
+      root: f.root, downloader: f.downloader, retiredMap: oldMap
+    })).rejects.toMatchObject({ code: 'EEXIST' })
+    expect(await readFile(destination, 'utf8')).toBe(unknown)
+
+    // Symlink pointing at a retired file is never unlinked.
+    const realTarget = join(f.pack, 'target.json')
+    await writeFile(realTarget, retiredBytes)
+    await rm(destination)
+    await symlink(realTarget, destination)
+    await retireSupersededArtifacts([{ name: 'whisper/config.json', url: 'https://example.test/whisper/config.json',
+      bytes: Buffer.byteLength(currentBytes), sha256: hash(currentBytes), destination }], f.controller.signal, oldMap)
+    expect(await readFile(realTarget, 'utf8')).toBe(retiredBytes)
   })
   it('removes a cancelled assembly temporary while preserving resumable chunks', async () => {
     const f = await fixture()

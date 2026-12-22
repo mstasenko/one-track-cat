@@ -66,7 +66,18 @@ def unit(x):
     return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-8)
 
 
-def split(vectors, spans, vad, level):
+def _opening_cluster(spans, margin, reliable, weights):
+    """Identify the speaker holding the earliest confident turn in the opening 30 seconds."""
+    early = reliable & (np.abs(margin) > 0.25) & (spans[:, 0] < 3000)
+    if not early.any():
+        return None
+    indices = np.flatnonzero(early)
+    opener_side = 0 if margin[indices[0]] >= 0 else 1
+    side_mask = early & ((margin >= 0) if opener_side == 0 else (margin < 0))
+    return opener_side if weights[side_mask].sum() >= 100 else None
+
+
+def split(vectors, spans, vad, level, prefer_opener=True):
     """Propose two modes, accepting only recurring, well-separated foreground/background speech."""
     a, b, left, right = spans.T
     reliable = b - a >= 85
@@ -110,9 +121,17 @@ def split(vectors, spans, vad, level):
     labels = margin[reliable & (abs(margin) > 0.25)] > 0
     if np.count_nonzero(np.diff(labels)) < 4:
         return None
-    main = int(np.argmax(duration))
-    if duration[main] < 1.2 * duration[1 - main] or foreground[main] - foreground[1 - main] < 5:
-        return None
+    dominant = int(np.argmax(duration))
+    opener = _opening_cluster(spans, margin, reliable, weights) if prefer_opener else None
+    total_duration = duration[0] + duration[1]
+    if (opener is not None and opener != dominant and total_duration > 0 and
+            duration[opener] >= 0.35 * total_duration and
+            foreground[dominant] - foreground[opener] <= 9):
+        main = opener
+    else:
+        main = dominant
+        if duration[main] < 1.2 * duration[1 - main] or foreground[main] - foreground[1 - main] < 5:
+            return None
     return sims[:, [main, 1 - main]]
 
 

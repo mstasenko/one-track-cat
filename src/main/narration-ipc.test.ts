@@ -121,6 +121,13 @@ describe('Narration IPC', () => {
     expect(sensitiveRequest).toMatchObject({ input: sensitive.speechPath, speechDetection: true, vadThreshold: 0.35 })
     expect(sensitiveRequest).not.toHaveProperty('vadInput')
     expect(sensitive.recognition).toEqual({ speechDetection: 'sensitive', audio: 'speech' })
+
+    mock.request.mockClear()
+    const offOriginal = await invoke('analyze', project, [0, 10], 'auto', false,
+      { speechDetection: 'off', audio: 'original' }) as NarrationReview
+    const offRequest = mock.request.mock.calls.find(([value]) => value.action === 'transcribe')?.[0]
+    expect(offRequest).toMatchObject({ input: offOriginal.originalPath, speechDetection: false })
+    expect(offRequest).not.toHaveProperty('vadInput')
   })
   it('saves applied per-phrase speed in the generated review', async () => {
     const saved = await invoke('analyze', project, [0, 10], 'auto') as NarrationReview
@@ -247,12 +254,16 @@ describe('Narration IPC', () => {
     expect(mock.close).toHaveBeenCalledTimes(2)
   })
 
-  it('recognizes and cleans in one worker, then synthesizes reviewed text without rewriting it', async () => {
-    const draft = await invoke('analyze', project, [0, 10], 'en') as NarrationReview
-    expect(draft).toMatchObject({ stage: 'cleaned', strength: 'balanced', phrases: [{ revisedText: 'Please wait.' }] })
+  it('recognizes and improves transcript when opted in, and never rewrites during generate', async () => {
+    await expect(invoke('analyze', project, [0, 10], 'en', false, {}, 'yes')).rejects.toThrow('transcript improvement')
+    const draft = await invoke('analyze', project, [0, 10], 'en', false, {}, true) as NarrationReview
+    expect(draft).toMatchObject({ stage: 'cleaned', strength: 'balanced', improveTranscript: true, phrases: [{ revisedText: 'Please wait.' }] })
     expect(mock.request.mock.calls.map(([value]) => value.action)).toEqual(['separate', 'transcribe', 'rewrite'])
+    mock.request.mockClear()
+    const translated = await invoke('analyze', project, [0, 10], 'en', true) as NarrationReview
+    expect(translated).toMatchObject({ stage: 'cleaned', translateToEnglish: true, phrases: [{ revisedText: 'Please wait.' }] })
     const rewrite = mock.request.mock.calls.find(([value]) => value.action === 'rewrite')?.[0]
-    expect(JSON.stringify(rewrite)).toContain('correct grammar, and improve sentence flow')
+    expect(JSON.stringify(rewrite)).toContain('Translate speech transcripts into natural English')
     mock.request.mockClear()
     mock.start.mockClear()
     mock.close.mockClear()
@@ -270,13 +281,14 @@ describe('Narration IPC', () => {
     await expect(invoke('generate', project, draft.id, '{}', 'unknown')).rejects.toThrow('voice style')
   })
 
-  it('retains trusted drafts, authorizes audio, and saves immutable reviewed revisions', async () => {
+  it('retains trusted drafts, skips cleanup by default during recognize, and saves immutable reviewed revisions', async () => {
     expect(await invoke('status')).toMatchObject({ available: true })
     const draft = await invoke('analyze', project, [0, 10], 'en') as NarrationReview
     expect(trusted.mock.calls[0]?.[0]).toMatchObject({ outputPath: join(mock.directory, 'narration', 'unused.mp4') })
     expect(paths.canRead(draft.originalPath)).toBe(true)
     expect(await invoke('load', draft.id)).toEqual(draft)
-    expect(mock.request.mock.calls.some(([value]) => value.action === 'rewrite')).toBe(true)
+    expect(draft).toMatchObject({ stage: 'cleaned', phrases: [{ revisedText: 'Um, please wait.' }] })
+    expect(mock.request.mock.calls.some(([value]) => value.action === 'rewrite')).toBe(false)
     const revised = JSON.stringify({ segments: [{ id: 'phrase-0', text: 'Wait here.' }] })
     const overlay = await invoke('generate', project, draft.id, revised) as AudioOverlay
     expect(overlay.narration?.draftId).not.toBe(draft.id)
@@ -431,5 +443,37 @@ describe('Narration IPC', () => {
     reject?.(new Error('Narration cancelled'))
     await expect(pending).rejects.toThrow('cancelled')
     expect(mock.stopped).toHaveBeenCalled()
+  })
+
+  it('lists presets, previews custom voices on the fly, and passes custom anchor directly to generation', async () => {
+    const voices = await invoke('voices') as { id: string; pregenerated: boolean }[]
+    expect(voices).toHaveLength(101)
+    await expect(invoke('preview-voice', { voiceId: 'original' })).rejects.toThrow('Select a preset')
+
+    mock.request.mockImplementation(async (value: Record<string, unknown>) => {
+      if (value.action === 'design_voice') {
+        await writeFile(String(value.output), Buffer.alloc(128, 3))
+        return 1.25
+      }
+      if (value.action === 'separate') return { speechPath: value.speech, backgroundPath: value.background }
+      if (value.action === 'transcribe') return [{ start: 1, end: 3, text: 'Um, please wait.' }]
+      return [JSON.stringify({ segments: [{ id: 'phrase-0', text: 'Please wait.' }] })]
+    })
+
+    const preview = await invoke('preview-voice', { customVoicePrompt: 'Calm narrator', customVoiceSeed: 77 }) as { bytes: Uint8Array; mimeType: string }
+    expect(preview.mimeType).toBe('audio/wav')
+    expect(preview.bytes.byteLength).toBe(128)
+    // Second preview hits the disk cache without starting a worker.
+    const callsBefore = mock.request.mock.calls.length
+    const cached = await invoke('preview-voice', { customVoicePrompt: 'Calm narrator', customVoiceSeed: 77 }) as { bytes: Uint8Array; mimeType: string }
+    expect(cached.bytes.byteLength).toBe(128)
+    expect(mock.request.mock.calls.length).toBe(callsBefore)
+
+    const draft = await invoke('analyze', project, [0, 10], 'auto') as NarrationReview
+    const overlay = await invoke('generate', project, draft.id,
+      JSON.stringify({ segments: [{ id: 'phrase-0', text: 'Please wait.' }] }), 'original',
+      { customVoicePrompt: 'Calm narrator', customVoiceSeed: 77 }) as AudioOverlay
+    expect(overlay.narration).toMatchObject({ customVoicePrompt: 'Calm narrator', customVoiceSeed: 77 })
+    expect((mock.generate.mock.calls.at(-1)?.[7] as { path: string } | undefined)?.path).toContain('.voice-anchors')
   })
 })

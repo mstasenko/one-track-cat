@@ -5,7 +5,7 @@ import { narrationSpeechTailRanges } from '../narration-subtitles'
 import { narrationSampleRate, type NarrationPlacement } from '../narration'
 import { parseNarrationPauses } from '../narration-pauses'
 import type { NarrationLanguage } from '../narration-cleanup'
-import { narrationFfmpeg, silenceNarrationTails } from './narration-audio'
+import { narrationFfmpeg, silenceNarrationTails, writeRawPrefixWav } from './narration-audio'
 import type { NarrationWorker } from './narration-worker'
 
 interface FitPhrase { id: string; revisedText: string; output: string; generatedDuration?: number; language?: NarrationLanguage }
@@ -47,10 +47,12 @@ export async function fitNarrationTail(phrase: FitPhrase, directory: string, wor
   let published = false
   try {
     signal.throwIfAborted()
-    await narrationFfmpeg(['-i', phrase.output, '-ac', '2', '-ar', String(narrationSampleRate), '-f', 'f32le', raw], signal)
-    signal.throwIfAborted()
-    await narrationFfmpeg(['-f', 'f32le', '-ar', String(narrationSampleRate), '-ac', '2', '-i', raw,
-      '-ac', '1', '-ar', String(narrationSampleRate), '-c:a', 'pcm_f32le', mono], signal)
+    await narrationFfmpeg([
+      '-i', phrase.output,
+      '-filter_complex', `[0:a:0]aresample=${narrationSampleRate},aformat=channel_layouts=stereo,asplit=2[fitraw][fitmono]`,
+      '-map', '[fitraw]', '-ac', '2', '-ar', String(narrationSampleRate), '-f', 'f32le', raw,
+      '-map', '[fitmono]', '-ac', '1', '-ar', String(narrationSampleRate), '-c:a', 'pcm_f32le', mono
+    ], signal)
     signal.throwIfAborted()
     const bytes = (await stat(raw)).size
     if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes % 8 !== 0) return undefined
@@ -70,8 +72,7 @@ export async function fitNarrationTail(phrase: FitPhrase, directory: string, wor
     const generatedDuration = cut[0] / narrationSampleRate
     if (!Number.isFinite(generatedDuration) || generatedDuration <= 0 || generatedDuration >= duration) return undefined
     signal.throwIfAborted()
-    await narrationFfmpeg(['-f', 'f32le', '-ar', String(narrationSampleRate), '-ac', '2', '-i', raw,
-      '-t', generatedDuration.toFixed(9), '-ac', '2', '-ar', String(narrationSampleRate), '-c:a', 'pcm_f32le', temporary], signal)
+    await writeRawPrefixWav(raw, cut[0], temporary, signal)
     signal.throwIfAborted()
     await rename(temporary, output)
     signal.throwIfAborted()

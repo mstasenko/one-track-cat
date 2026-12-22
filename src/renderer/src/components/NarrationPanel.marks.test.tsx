@@ -33,7 +33,7 @@ const voice: AudioOverlay = {
 }
 
 const api = {
-  status: vi.fn(), analyze: vi.fn(), load: vi.fn(), generate: vi.fn(), cancel: vi.fn(), progress: vi.fn()
+  status: vi.fn(), voices: vi.fn().mockResolvedValue([]), previewVoice: vi.fn(), analyze: vi.fn(), load: vi.fn(), generate: vi.fn(), cancel: vi.fn(), progress: vi.fn()
 }
 let root: Root
 let container: HTMLDivElement
@@ -62,7 +62,7 @@ function audioGeometry(value = useEditorStore.getState().session): unknown[] {
 }
 
 function fields(): HTMLTextAreaElement[] {
-  return [...container.querySelectorAll<HTMLTextAreaElement>('textarea')]
+  return [...container.querySelectorAll<HTMLTextAreaElement>('dialog textarea')]
 }
 
 function phraseTimes(): string[] {

@@ -5,7 +5,7 @@ import { timelineDuration } from '../segment-time'
 import { narrationMaxVoiceReferenceSeconds } from '../narration'
 import { narrationHasOnlyFillers } from '../narration-cleanup'
 import { narrationPhrases } from '../narration-transcript'
-import type { NarrationDraft } from './narration-analysis'
+import { filterMainSpeakerWords, type NarrationDraft } from './narration-analysis'
 import { narrationFfmpeg } from './narration-audio'
 import { narrationInputArgs } from './narration-input'
 import type { NarrationWorker } from './narration-worker'
@@ -31,8 +31,9 @@ export async function prepareNarrationVoiceReference(request: ExportRequest, dra
     const separated = await worker.request({ action: 'separate', input: original, speech, background }) as { speechPath?: unknown } | null
     signal.throwIfAborted()
     if (separated?.speechPath !== speech) throw new Error('Narration separation did not return its speech output')
-    const words = await worker.request({ action: 'transcribe', input: original, vadInput: speech, language: 'auto' })
+    const rawWords = await worker.request({ action: 'transcribe', input: original, vadInput: speech, language: 'auto' })
     signal.throwIfAborted()
+    const words = draft.mainSpeakerSpans?.length ? filterMainSpeakerWords(rawWords, draft.mainSpeakerSpans).words : rawWords
     const phrases = narrationPhrases(words, end - start)
     const usable = phrases.filter((phrase) => !phrase.needsTimingReview && !narrationHasOnlyFillers(phrase.text))
     const first = usable[0]

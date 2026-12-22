@@ -1,19 +1,82 @@
-import { narrationVoiceStyles } from '../narration-api'
+import {
+  narrationCustomVoiceMaxLength,
+  narrationDefaultRecognitionSettings,
+  narrationRecognitionAudioSources,
+  narrationSpeechDetectionModes,
+  narrationVoiceIdPattern,
+  narrationVoiceStyles,
+  type NarrationMixSettings,
+  type NarrationRecognitionSettings,
+  type NarrationVoiceSelection
+} from '../narration-api'
 import { narrationDefaultSlowdown, narrationMaxSlowdown, narrationMaxTextLength } from '../narration'
-import { narrationDefaultRecognitionSettings, narrationRecognitionAudioSources, narrationSpeechDetectionModes,
-  type NarrationMixSettings, type NarrationRecognitionSettings } from '../narration-api'
 
-export function parseNarrationMixSettings(value: unknown = {}): Required<NarrationMixSettings> {
+const mixKeys = new Set(['levelVoice', 'backgroundVolume', 'slowdown', 'subtitles', 'voiceId', 'customVoicePrompt', 'customVoiceSeed'])
+const voiceKeys = new Set(['voiceId', 'customVoicePrompt', 'customVoiceSeed'])
+
+export function sanitizeCustomVoicePrompt(value: string): string {
+  // Strip control characters and parentheses so user text cannot break the ({prompt}){text} wrapper.
+  let cleaned = ''
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    const ch = value[i] ?? ''
+    if (code < 32 || code === 127 || ch === '(' || ch === ')') continue
+    cleaned += ch
+  }
+  return cleaned.replace(/\s+/g, ' ').trim()
+}
+
+export function parseNarrationVoiceSelection(value: unknown = {}): NarrationVoiceSelection {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid narration voice settings')
+  const voice = value as Record<string, unknown>
+  if (Object.keys(voice).some((key) => !voiceKeys.has(key))) throw new Error('Invalid narration voice settings')
+  const result: NarrationVoiceSelection = {}
+  if (voice.voiceId !== undefined) {
+    if (typeof voice.voiceId !== 'string' || (voice.voiceId !== 'original' && !narrationVoiceIdPattern.test(voice.voiceId))) {
+      throw new Error('Invalid narration voice ID')
+    }
+    result.voiceId = voice.voiceId
+  }
+  if (voice.customVoicePrompt !== undefined) {
+    if (typeof voice.customVoicePrompt !== 'string' || voice.customVoicePrompt.length > narrationCustomVoiceMaxLength) {
+      throw new Error('Invalid custom voice description')
+    }
+    result.customVoicePrompt = sanitizeCustomVoicePrompt(voice.customVoicePrompt)
+  }
+  if (voice.customVoiceSeed !== undefined) {
+    if (typeof voice.customVoiceSeed !== 'number' || !Number.isInteger(voice.customVoiceSeed) ||
+        voice.customVoiceSeed < 0 || voice.customVoiceSeed > 0xffffffff) {
+      throw new Error('Invalid custom voice seed')
+    }
+    result.customVoiceSeed = voice.customVoiceSeed
+  }
+  return result
+}
+
+export function parseNarrationMixSettings(value: unknown = {}): NarrationMixSettings & {
+  levelVoice: boolean; backgroundVolume: number; slowdown: number; subtitles: boolean
+} {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid narration mix settings')
   const mix = value as Record<string, unknown>
-  if (Object.keys(mix).some((key) => !['levelVoice', 'backgroundVolume', 'slowdown', 'subtitles'].includes(key)) ||
+  if (Object.keys(mix).some((key) => !mixKeys.has(key)) ||
       (mix.subtitles !== undefined && typeof mix.subtitles !== 'boolean') ||
       (mix.levelVoice !== undefined && typeof mix.levelVoice !== 'boolean') ||
       (mix.backgroundVolume !== undefined && (typeof mix.backgroundVolume !== 'number' ||
         !Number.isFinite(mix.backgroundVolume) || mix.backgroundVolume < 0 || mix.backgroundVolume > 1)) ||
       (mix.slowdown !== undefined && (typeof mix.slowdown !== 'number' ||
         !Number.isFinite(mix.slowdown) || mix.slowdown < 0 || mix.slowdown > narrationMaxSlowdown))) throw new Error('Invalid narration mix settings')
-  return { levelVoice: mix.levelVoice === true, backgroundVolume: mix.backgroundVolume ?? 1, slowdown: mix.slowdown ?? narrationDefaultSlowdown, subtitles: mix.subtitles === true }
+  const voice = parseNarrationVoiceSelection({
+    ...(mix.voiceId !== undefined ? { voiceId: mix.voiceId } : {}),
+    ...(mix.customVoicePrompt !== undefined ? { customVoicePrompt: mix.customVoicePrompt } : {}),
+    ...(mix.customVoiceSeed !== undefined ? { customVoiceSeed: mix.customVoiceSeed } : {})
+  })
+  return {
+    levelVoice: mix.levelVoice === true,
+    backgroundVolume: mix.backgroundVolume ?? 1,
+    slowdown: mix.slowdown ?? narrationDefaultSlowdown,
+    subtitles: mix.subtitles === true,
+    ...voice
+  }
 }
 
 export function parseNarrationRecognitionSettings(value: unknown = {}): NarrationRecognitionSettings {
@@ -41,7 +104,15 @@ export function validateNarrationOverlay(input: Record<string, unknown>): void {
   const value = input.narration
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid narration settings')
   const narration = value as Record<string, unknown>
-  parseNarrationMixSettings({ levelVoice: narration.levelVoice, backgroundVolume: narration.backgroundVolume, slowdown: narration.slowdown, subtitles: narration.subtitles })
+  parseNarrationMixSettings({
+    levelVoice: narration.levelVoice,
+    backgroundVolume: narration.backgroundVolume,
+    slowdown: narration.slowdown,
+    subtitles: narration.subtitles,
+    ...(narration.voiceId !== undefined ? { voiceId: narration.voiceId } : {}),
+    ...(narration.customVoicePrompt !== undefined ? { customVoicePrompt: narration.customVoicePrompt } : {}),
+    ...(narration.customVoiceSeed !== undefined ? { customVoiceSeed: narration.customVoiceSeed } : {})
+  })
   if (narration.recognition !== undefined) parseNarrationRecognitionSettings(narration.recognition)
   if (narration.voiceStyle !== undefined && !narrationVoiceStyles.some((style) => style === narration.voiceStyle)) throw new Error('Invalid narration voice style')
   if (typeof narration.draftId !== 'string' || !/^[a-f0-9-]{36}$/.test(narration.draftId) ||

@@ -15,7 +15,7 @@ const draft: NarrationReview = { id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', sta
     text: `Original ${index}.`, revisedText: `Revised ${index}.`, needsTimingReview: false })) }
 const voice: AudioOverlay = { id: 'voice', type: 'audio', path: '/voice.wav', name: 'Re-voice', start: 0,
   duration: 10, sourceIn: 0, zIndex: 0, volume: 1, narration: { draftId: draft.id, enabled: true } }
-const api = { status: vi.fn(), load: vi.fn(), analyze: vi.fn(), generate: vi.fn(), cancel: vi.fn(), progress: vi.fn() }
+const api = { status: vi.fn(), voices: vi.fn().mockResolvedValue([]), previewVoice: vi.fn(), load: vi.fn(), analyze: vi.fn(), generate: vi.fn(), cancel: vi.fn(), progress: vi.fn() }
 let root: Root
 let container: HTMLDivElement
 const originalShowModal = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
@@ -34,7 +34,7 @@ async function click(name: string): Promise<void> {
 }
 async function edit(text: string): Promise<void> {
   await click('Edit transcript')
-  const field = container.querySelector('textarea')
+  const field = container.querySelector<HTMLTextAreaElement>('dialog textarea')
   if (!field) throw new Error('Missing transcript')
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(field, text)
@@ -86,7 +86,7 @@ describe('Re-voice pieces', () => {
     await act(async () => { root.render(<Wrapper />); await Promise.resolve() })
     await click('Recognize')
     expect(api.analyze).toHaveBeenCalledWith(expect.anything(), [3, 5], 'auto', false,
-      { speechDetection: 'balanced', audio: 'original' })
+      { speechDetection: 'balanced', audio: 'original' }, false)
     expect(useEditorStore.getState().error).toBeNull()
     const overlays = useEditorStore.getState().session?.overlays ?? []
     const selected = overlays.find((o) => o.type === 'audio' && o.narration?.draftId === recognized.id)
@@ -125,7 +125,7 @@ describe('Re-voice pieces', () => {
     expect(api.generate).not.toHaveBeenCalled()
     expect(useEditorStore.getState().session?.overlays).toEqual(before)
     await click('Edit transcript')
-    expect([...container.querySelectorAll('textarea')].map((field) => field.value))
+    expect([...container.querySelectorAll<HTMLTextAreaElement>('dialog textarea')].map((field) => field.value))
       .toEqual([edited ? 'Keep my revised wording.' : 'Revised 0.', 'Revised 1.'])
     await click('Apply')
     api.generate.mockResolvedValueOnce(voice)
@@ -150,7 +150,7 @@ describe('Re-voice pieces', () => {
     const left = useEditorStore.getState().session?.overlays.find((item) => item.id === voice.id)
     await act(async () => { useEditorStore.getState().selectOverlay(right.id); await Promise.resolve() })
     await click('Edit transcript')
-    expect([...container.querySelectorAll('textarea')].map((field) => field.value)).toEqual(['Revised 2.'])
+    expect([...container.querySelectorAll<HTMLTextAreaElement>('dialog textarea')].map((field) => field.value)).toEqual(['Revised 2.'])
     expect(container.querySelector('.transcript-phrase span')?.textContent).toBe('00:04.00 – 00:06.00')
     await click('Apply')
     await edit('Edited right.')
@@ -172,7 +172,7 @@ describe('Re-voice pieces', () => {
     const edited = 'This longer replacement must remain complete.'
     await edit(edited)
     await click('Edit transcript')
-    expect(container.querySelector('textarea')?.value).toBe(edited)
+    expect(container.querySelector<HTMLTextAreaElement>('dialog textarea')?.value).toBe(edited)
     await click('Apply')
     const state = useEditorStore.getState()
     const session = state.session
@@ -180,11 +180,11 @@ describe('Re-voice pieces', () => {
     const trimmed = removeOutputRange(session.segments, session.overlays, 0, 0.25)
     await act(async () => { useEditorStore.setState({ session: { ...session, ...trimmed } }); await Promise.resolve() })
     await click('Edit transcript')
-    expect(container.querySelector('textarea')?.value).toBe(edited)
+    expect(container.querySelector<HTMLTextAreaElement>('dialog textarea')?.value).toBe(edited)
     await click('Apply')
     await edit('The remaining piece can still be edited.')
     await click('Edit transcript')
-    expect(container.querySelector('textarea')?.value).toBe('The remaining piece can still be edited.')
+    expect(container.querySelector<HTMLTextAreaElement>('dialog textarea')?.value).toBe('The remaining piece can still be edited.')
   })
 
 })

@@ -1,16 +1,89 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { open } from 'node:fs/promises'
+import { mkdtemp, open, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { ffmpegPath } from './binaries'
+import { prepareFfmpegArguments } from './ffmpeg-arguments'
 import { narrationDurationSamples, narrationSampleRate, narrationMaxSlowdown, type NarrationPlacement } from '../narration'
 import type { NarrationMixSettings } from '../narration-api'
 import { parseNarrationMixSettings } from './narration-validation'
 
 const exec = promisify(execFile)
 
-/** Shared media boundary for narration helpers; callers own validation and cleanup. */
+/** Shared media boundary for narration helpers; spills large filter graphs to a private temp file. */
 export async function narrationFfmpeg(args: string[], signal: AbortSignal): Promise<void> {
-  await exec(ffmpegPath(), ['-hide_banner', '-loglevel', 'error', '-nostdin', ...args], { signal, maxBuffer: 1024 * 1024 })
+  const needsScript = args.some((value, index) => value === '-filter_complex' && Buffer.byteLength(args[index + 1] ?? '', 'utf8') >= 32 * 1024)
+  if (!needsScript) {
+    await exec(ffmpegPath(), ['-hide_banner', '-loglevel', 'error', '-nostdin', ...args], { signal, maxBuffer: 1024 * 1024 })
+    return
+  }
+  const directory = await mkdtemp(join(tmpdir(), 'otc-narration-ff-'))
+  try {
+    const prepared = await prepareFfmpegArguments(['-hide_banner', '-loglevel', 'error', '-nostdin', ...args], directory)
+    await exec(ffmpegPath(), prepared, { signal, maxBuffer: 1024 * 1024 })
+  } finally {
+    await rm(directory, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
+/** Write an exact stereo float32 48 kHz WAV prefix directly from a raw f32le file without spawning FFmpeg. */
+export async function writeRawPrefixWav(
+  rawPath: string,
+  frameCount: number,
+  outputPath: string,
+  signal: AbortSignal
+): Promise<void> {
+  const bytesPerFrame = 8
+  if (!Number.isSafeInteger(frameCount) || frameCount <= 0) throw new Error('Invalid narration prefix length')
+  const dataBytes = frameCount * bytesPerFrame
+  if (!Number.isSafeInteger(dataBytes) || dataBytes > 0xffffffff - 36) {
+    throw new Error('Narration WAV prefix exceeds standard RIFF bounds')
+  }
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0, 'ascii')
+  header.writeUInt32LE(36 + dataBytes, 4)
+  header.write('WAVE', 8, 'ascii')
+  header.write('fmt ', 12, 'ascii')
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(3, 20) // IEEE float32
+  header.writeUInt16LE(2, 22)
+  header.writeUInt32LE(narrationSampleRate, 24)
+  header.writeUInt32LE(narrationSampleRate * bytesPerFrame, 28)
+  header.writeUInt16LE(bytesPerFrame, 32)
+  header.writeUInt16LE(32, 34)
+  header.write('data', 36, 'ascii')
+  header.writeUInt32LE(dataBytes, 40)
+
+  const input = await open(rawPath, 'r')
+  let output: Awaited<ReturnType<typeof open>> | undefined
+  try {
+    output = await open(outputPath, 'wx', 0o600)
+    const chunk = Buffer.allocUnsafe(Math.min(dataBytes, 256 * 1024))
+    const target = output
+    const writeAll = async (buffer: Buffer): Promise<void> => {
+      for (let offset = 0; offset < buffer.length;) {
+        signal.throwIfAborted()
+        const { bytesWritten } = await target.write(buffer, offset, buffer.length - offset)
+        if (!bytesWritten) throw new Error('Could not write narration WAV prefix')
+        offset += bytesWritten
+      }
+    }
+    await writeAll(header)
+    let remaining = dataBytes
+    let position = 0
+    while (remaining > 0) {
+      signal.throwIfAborted()
+      const request = Math.min(remaining, chunk.length)
+      const { bytesRead } = await input.read(chunk, 0, request, position)
+      if (bytesRead <= 0) throw new Error('Incomplete narration raw prefix')
+      await writeAll(chunk.subarray(0, bytesRead))
+      position += bytesRead
+      remaining -= bytesRead
+    }
+  } finally {
+    await Promise.all([input.close(), output?.close()])
+  }
 }
 
 /** Remove verified extra speech only at an acoustic pause. ASR word endpoints
@@ -125,8 +198,29 @@ export function narrationWindowFilter(placement: NarrationPlacement): string {
   return filters.join(',')
 }
 
-/** Inputs are the separated environment and newly assembled speech, never the original mix. */
-export function narrationMixGraph(duration: number, settings: NarrationMixSettings = {}): string {
+function preservedSpeechVolumeFilter(muteWindows: readonly (readonly [number, number])[]): string {
+  const fade = 0.04
+  const sorted = muteWindows
+    .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && b > a)
+    .sort((left, right) => left[0] - right[0])
+  const merged: [number, number][] = []
+  for (const [start, end] of sorted) {
+    const previous = merged.at(-1)
+    if (previous && start <= previous[1] + fade * 2) previous[1] = Math.max(previous[1], end)
+    else merged.push([start, end])
+  }
+  if (!merged.length) return ''
+  const factors = merged.map(([start, end]) =>
+    `max(clip((${start.toFixed(6)}-t)/${fade}\\,0\\,1)\\,clip((t-${end.toFixed(6)})/${fade}\\,0\\,1))`)
+  return `,volume='${factors.join('*')}':eval=frame`
+}
+
+/** Inputs are the separated environment and newly assembled speech, plus optional ducked original speech for multi-speaker clips. */
+export function narrationMixGraph(
+  duration: number,
+  settings: NarrationMixSettings = {},
+  muteWindows?: readonly (readonly [number, number])[]
+): string {
   const { levelVoice, backgroundVolume } = parseNarrationMixSettings(settings)
   const samples = narrationDurationSamples(duration)
   const format = `aresample=${narrationSampleRate},aformat=sample_fmts=fltp:channel_layouts=stereo,` +
@@ -139,6 +233,13 @@ export function narrationMixGraph(duration: number, settings: NarrationMixSettin
   const background = backgroundCompressor + (backgroundVolume === 1 ? '' : `,volume=${backgroundVolume}`)
   // Level only synthesized speech with bounded gain, never its environment.
   const voice = levelVoice ? ',dynaudnorm=f=250:g=15:p=0.8:m=4:r=0.12' : ''
+  const speechDuck = muteWindows?.length ? preservedSpeechVolumeFilter(muteWindows) : ''
+  if (speechDuck) {
+    return `[0:a:0]${format}${background}[environment];[1:a:0]${format}${voice}[narration];` +
+      `[2:a:0]${format}${speechDuck}[preserved];` +
+      '[environment][preserved][narration]amix=inputs=3:duration=first:normalize=0,' +
+      `alimiter=limit=0.95:level=0:latency=1,atrim=end_sample=${samples}[narrationout]`
+  }
   return `[0:a:0]${format}${background}[environment];[1:a:0]${format}${voice}[narration];` +
     '[environment][narration]amix=inputs=2:duration=first:normalize=0,' +
     `alimiter=limit=0.95:level=0:latency=1,atrim=end_sample=${samples}[narrationout]`

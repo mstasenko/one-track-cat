@@ -38,7 +38,12 @@ function decodedStart(part: AudioPart, count: number): number {
   return part.index < count - 1 ? Math.min(part.start, part.duration - edge) : part.start
 }
 
-function audioPart(request: ExportRequest, part: AudioPart, order: number, args: string[]): string {
+interface InputBuilder {
+  args: string[]
+  inputCount: number
+}
+
+function audioPart(request: ExportRequest, part: AudioPart, order: number, builder: InputBuilder): string {
   const samples = narrationDurationSamples(part.end - part.start)
   const output = `narration${order}`
   const source = request.sources.find((item) => item.id === part.segment.sourceId)
@@ -48,8 +53,9 @@ function audioPart(request: ExportRequest, part: AudioPart, order: number, args:
   }
   const start = decodedStart(part, request.segments.length)
   const rate = segmentPlaybackRate(part.segment)
-  const input = args.filter((value) => value === '-i').length
-  args.push('-ss', (part.segment.sourceStart + start * rate).toFixed(9),
+  const input = builder.inputCount
+  builder.inputCount += 1
+  builder.args.push('-ss', (part.segment.sourceStart + start * rate).toFixed(9),
     '-t', ((part.end - start) * rate).toFixed(9), '-vn', '-sn', '-dn', '-threads', '2', '-i', source.metadata.path)
   const fadeOut = part.index < request.segments.length - 1 && part.end > part.duration - segmentDeClick(part.duration)
   const envelope = segmentAudioEnvelope(part.duration, part.index > 0, fadeOut, start)
@@ -68,11 +74,11 @@ export function narrationInputArgs(request: ExportRequest, range: readonly [numb
   }
   const samples = narrationDurationSamples(end - start)
   const parts = selectedParts(request, start, end)
-  const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-n']
-  const filters = parts.map((part, order) => audioPart(request, part, order, args))
+  const builder: InputBuilder = { args: ['-hide_banner', '-loglevel', 'error', '-nostdin', '-n'], inputCount: 0 }
+  const filters = parts.map((part, order) => audioPart(request, part, order, builder))
   const labels = parts.map((_, order) => `[narration${order}]`).join('')
   filters.push(`${labels}concat=n=${parts.length}:v=0:a=1,apad=whole_len=${samples},` +
     `atrim=end_sample=${samples},asetpts=PTS-STARTPTS[narrationinput]`)
-  return [...args, '-filter_complex_threads', '2', '-filter_complex', filters.join(';'), '-map', '[narrationinput]',
+  return [...builder.args, '-filter_complex_threads', '2', '-filter_complex', filters.join(';'), '-map', '[narrationinput]',
     '-vn', '-map_metadata', '-1', '-c:a', 'pcm_f32le', '-ar', String(narrationSampleRate), output]
 }

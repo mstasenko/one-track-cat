@@ -1,6 +1,6 @@
 import { app, ipcMain } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { ExportRequest } from '../types'
 import type { NarrationReview, NarrationProgress, NarrationGeneratedAudio } from '../narration-api'
@@ -8,26 +8,61 @@ import { narrationSubtitleLines, type NarrationSubtitleLine } from '../narration
 import { narrationVoiceStyles, type NarrationVoiceStyle } from '../narration-api'
 import type { SessionPathRegistry } from './path-registry'
 import type { NarrationLanguage } from '../narration-cleanup'
-import { analyzeNarration, approveNarrationDraft, storedNarrationVoiceReference, requireCurrentNarration } from './narration-analysis'
+import { analyzeNarration, approveNarrationDraft, parseMainSpeakerResult, storedNarrationVoiceReference, requireCurrentNarration } from './narration-analysis'
 import { narrationInputArgs } from './narration-input'
 import { narrationFfmpeg } from './narration-audio'
 import { generateNarrationAudio } from './narration-generate'
 import { NarrationWorker, requireVoicePack } from './narration-worker'
 import { hasActiveJobs } from './jobs'
 import { NarrationTimingError } from '../narration'
-import { ensureNarrationModels } from './narration-models'
-import { parseNarrationMixSettings, parseNarrationRecognitionSettings } from './narration-validation'
+import { ensureNarrationModels, type VoiceModelFamily } from './narration-models'
+import { parseNarrationMixSettings, parseNarrationRecognitionSettings, parseNarrationVoiceSelection } from './narration-validation'
+import { decodeBundledPresetWav, ensureVoiceAnchor, listVoicePresets, readBundledPresetPreview, readCachedVoiceAnchor, resolveVoiceSpec } from './narration-voices'
 import { normalizeNarrationTiming, skipUnalignedNarrationWords } from '../narration-transcript'
 import { prepareNarrationSlice, upgradeLegacyDraft } from './narration-slice'
 import { prepareNarrationVoiceReference } from './narration-reference'
 
-const models = 'whisper-large-v3-fp16;qwen3.5-4b-int8;voxcpm2-fp16;mossformer2-fp32;v1'
+const models = 'whisper-large-v3-turbo-int8;qwen3.5-4b-int8;voxcpm2-fp16;mossformer2-fp32;v1'
 const root = (): string => join(app.getPath('userData'), 'narration')
-let active: { controller: AbortController; worker: NarrationWorker } | undefined
+const avatarSpeakerModel = (): string => join(app.getPath('userData'), 'otc-avatar-models', 'speaker', 'model_fp16.onnx')
+interface ActiveOperation {
+  kind: 'preview' | 'job'
+  controller: AbortController
+  worker: NarrationWorker
+  finished: Promise<void>
+}
+let active: ActiveOperation | undefined
+let previewRequestSeq = 0
+
+function abortError(): DOMException {
+  return new DOMException('Narration preview cancelled', 'AbortError')
+}
+
+async function releaseSupersededActive(forKind: 'preview' | 'job'): Promise<void> {
+  while (active) {
+    const current = active
+    if (current.kind === 'preview') {
+      current.controller.abort()
+      current.worker.close(true)
+      await current.finished
+      continue
+    }
+    if (current.controller.signal.aborted) {
+      await current.finished
+      continue
+    }
+    throw new Error(
+      forKind === 'preview'
+        ? 'Wait for the current Re-voice task to finish before previewing a custom voice'
+        : 'Another narration operation is still running'
+    )
+  }
+}
+
 export async function shutdownNarration(): Promise<void> {
   active?.controller.abort()
   active?.worker.close(true)
-  await active?.worker.stopped()
+  await active?.finished
 }
 
 export async function clearNarrationCache(): Promise<void> {
@@ -39,6 +74,25 @@ export async function clearNarrationCache(): Promise<void> {
 function checkedId(value: unknown): string {
   if (typeof value !== 'string' || !/^[a-f0-9-]{36}$/.test(value)) throw new Error('Invalid narration draft ID')
   return value
+}
+
+async function prepareGenerateVoiceAnchor(
+  settings: { voiceId?: string; customVoicePrompt?: string; customVoiceSeed?: number },
+  draftDirectory: string,
+  narrationRoot: string,
+  worker: NarrationWorker,
+  signal: AbortSignal,
+  startWorker: () => Promise<void>
+): Promise<Awaited<ReturnType<typeof ensureVoiceAnchor>> | undefined> {
+  const voiceSpec = await resolveVoiceSpec({
+    voiceId: settings.voiceId,
+    customVoicePrompt: settings.customVoicePrompt,
+    customVoiceSeed: settings.customVoiceSeed
+  })
+  const presetAnchor = voiceSpec ? await decodeBundledPresetWav(voiceSpec, draftDirectory, signal) : null
+  await startWorker()
+  if (presetAnchor) return presetAnchor
+  return voiceSpec ? ensureVoiceAnchor(worker, narrationRoot, voiceSpec, signal) : undefined
 }
 
 export function registerNarrationIpc(paths: SessionPathRegistry,
@@ -68,10 +122,14 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
     // Renderer chooses neither a privileged worker path nor its output directory.
     return trusted({ ...(value as object), outputPath }, paths)
   }
-  const run = async <T>(send: (value: NarrationProgress) => void, pack: string,
-    action: (worker: NarrationWorker, signal: AbortSignal, modelDirectory: string) => Promise<T>): Promise<T> => {
-    if (active) throw new Error('Another narration operation is still releasing its models')
+  const run = async <T>(kind: 'preview' | 'job', send: (value: NarrationProgress) => void, pack: string,
+    action: (worker: NarrationWorker, signal: AbortSignal, modelDirectory: string) => Promise<T>,
+    options: { supersedeCheck?: () => void; families?: readonly VoiceModelFamily[] } = {}): Promise<T> => {
+    await releaseSupersededActive(kind)
+    options.supersedeCheck?.()
     const controller = new AbortController()
+    let resolveFinished: () => void = () => undefined
+    const finished = new Promise<void>((resolve) => { resolveFinished = resolve })
     let stage = ''
     let started = Date.now()
     const worker = new NarrationWorker((value) => {
@@ -79,52 +137,102 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
       const etaSeconds = value.fraction > 0 ? (Date.now() - started) / 1000 * (1 - value.fraction) / value.fraction : undefined
       send({ ...value, etaSeconds })
     })
-    active = { controller, worker }
+    active = { kind, controller, worker, finished }
     try {
-      const modelDirectory = await ensureNarrationModels(pack, controller.signal, send)
+      const modelDirectory = await ensureNarrationModels(pack, controller.signal, send,
+        options.families ? { families: options.families } : undefined)
+      options.supersedeCheck?.()
       return await action(worker, controller.signal, modelDirectory)
     }
-    finally { worker.close(); await worker.stopped(); active = undefined }
+    finally {
+      worker.close()
+      await worker.stopped().catch(() => undefined)
+      active = undefined
+      resolveFinished()
+    }
   }
   ipcMain.handle('narration:status', async () => {
     try { await requireVoicePack(); return { available: true, message: 'Voice pack ready. Processing stays on this computer.' } }
     catch (error) { return { available: false, message: String(error) } }
   })
+  ipcMain.handle('narration:voices', () => listVoicePresets())
+  ipcMain.handle('narration:preview-voice', async (event, options: unknown) => {
+    const selection = parseNarrationVoiceSelection(options)
+    const spec = await resolveVoiceSpec(selection)
+    if (!spec) throw new Error('Select a preset or describe a custom voice to preview')
+    const bundled = await readBundledPresetPreview(spec)
+    if (bundled) return bundled
+    const cached = await readCachedVoiceAnchor(root(), spec)
+    if (cached) return cached
+    const seq = ++previewRequestSeq
+    const checkCurrent = (): void => { if (seq !== previewRequestSeq) throw abortError() }
+    const pack = await requireVoicePack()
+    checkCurrent()
+    return run('preview', (progress) => event.sender.send('narration:progress', progress), pack, async (worker, signal, modelDirectory) => {
+      await worker.start(pack, false, modelDirectory)
+      checkCurrent()
+      const anchor = await ensureVoiceAnchor(worker, root(), spec, signal)
+      checkCurrent()
+      const bytes = await readFile(anchor.path)
+      return { bytes: new Uint8Array(bytes), mimeType: 'audio/wav' }
+    }, { supersedeCheck: checkCurrent, families: ['voice'] })
+  })
   ipcMain.handle('narration:load', (_event, id: unknown) => load(id))
   ipcMain.handle('narration:cancel', () => { active?.controller.abort(); active?.worker.close(true) })
   ipcMain.handle('narration:analyze', async (event, value: unknown, range: [number, number],
-    language: NarrationLanguage, translateToEnglish: unknown = false, recognition: unknown = {}) => {
+    language: NarrationLanguage, translateToEnglish: unknown = false, recognition: unknown = {}, improveTranscript: unknown = false) => {
     if (typeof translateToEnglish !== 'boolean') throw new Error('Invalid narration translation setting')
+    if (typeof improveTranscript !== 'boolean') throw new Error('Invalid narration transcript improvement setting')
     const recognitionSettings = parseNarrationRecognitionSettings(recognition)
     const current = await request(value)
     const pack = await requireVoicePack()
-    return run((progress) => event.sender.send('narration:progress', progress), pack, async (worker, signal, modelDirectory) => {
-      const id = randomUUID()
-      const directory = join(root(), id)
-      await mkdir(directory, { mode: 0o700 })
-      const draft = await analyzeNarration(current, range, { language, strength: 'balanced', translateToEnglish, recognition: recognitionSettings }, models, {
-        renderAudio: async (input, selection) => {
-          event.sender.send('narration:progress', { stage: 'Preparing selected audio', fraction: 0 })
-          const output = join(directory, 'original.wav')
-          await narrationFfmpeg(narrationInputArgs(input, selection, output), signal)
-          await worker.start(pack, false, modelDirectory)
-          return output
-        },
-        separate: async (input) => await worker.request({ action: 'separate', input,
-          speech: join(directory, 'speech.wav'), background: join(directory, 'background.wav') }) as { speechPath: string; backgroundPath: string },
-        transcribe: (input, selectedLanguage) => worker.request({ action: 'transcribe',
-          ...(recognitionSettings.audio === 'original' ? { input: join(directory, 'original.wav'), vadInput: input } : { input }),
-          language: selectedLanguage,
-          speechDetection: recognitionSettings.speechDetection !== 'off',
-          vadThreshold: recognitionSettings.speechDetection === 'sensitive' ? 0.35
-            : recognitionSettings.speechDetection === 'strict' ? 0.7 : 0.5 }),
-        rewrite: async (batches) => await worker.request({ action: 'rewrite', batches }) as string[]
-      }, signal)
-      const review: NarrationReview = { ...draft, id }
-      await writeFile(join(directory, 'draft.json'), JSON.stringify(review), { flag: 'wx', mode: 0o600 })
-      await paths.allowRead(review.originalPath)
-      return review
-    })
+    let createdDirectory: string | undefined
+    try {
+      return await run('job', (progress) => event.sender.send('narration:progress', progress), pack, async (worker, signal, modelDirectory) => {
+        const id = randomUUID()
+        const directory = join(root(), id)
+        await mkdir(directory, { mode: 0o700 })
+        createdDirectory = directory
+        const draft = await analyzeNarration(current, range, { language, strength: 'balanced', translateToEnglish, improveTranscript, recognition: recognitionSettings }, models, {
+          renderAudio: async (input, selection) => {
+            event.sender.send('narration:progress', { stage: 'Preparing selected audio', fraction: 0 })
+            const output = join(directory, 'original.wav')
+            await narrationFfmpeg(narrationInputArgs(input, selection, output), signal)
+            await worker.start(pack, false, modelDirectory)
+            return output
+          },
+          separate: async (input) => await worker.request({ action: 'separate', input,
+            speech: join(directory, 'speech.wav'), background: join(directory, 'background.wav') }) as { speechPath: string; backgroundPath: string },
+          detectMainSpeaker: async (input) => {
+            const speakerModel = avatarSpeakerModel()
+            if (!(await access(speakerModel).then(() => true, () => false))) return null
+            return parseMainSpeakerResult(await worker.request({ action: 'detect_main_speaker', input, speakerModel }))
+          },
+          transcribe: (input, selectedLanguage) => {
+            const useOriginal = recognitionSettings.audio === 'original'
+            const speechDetection = recognitionSettings.speechDetection !== 'off'
+            return worker.request({
+              action: 'transcribe',
+              input: useOriginal ? join(directory, 'original.wav') : input,
+              ...(useOriginal && speechDetection ? { vadInput: input } : {}),
+              language: selectedLanguage,
+              speechDetection,
+              vadThreshold: recognitionSettings.speechDetection === 'sensitive' ? 0.35
+                : recognitionSettings.speechDetection === 'strict' ? 0.7 : 0.5
+            })
+          },
+          rewrite: async (batches) => await worker.request({ action: 'rewrite', batches }) as string[]
+        }, signal, { improveTranscript: translateToEnglish || improveTranscript })
+        const review: NarrationReview = { ...draft, id }
+        await writeFile(join(directory, 'draft.json'), JSON.stringify(review), { flag: 'wx', mode: 0o600 })
+        await paths.allowRead(review.originalPath)
+        return review
+      }, { families: translateToEnglish || improveTranscript ? ['separator', 'whisper', 'vad', 'cleanup'] : ['separator', 'whisper', 'vad'] })
+    } catch (error) {
+      // run() has already closed and awaited the worker before rejecting.
+      if (createdDirectory) await rm(createdDirectory, { recursive: true, force: true }).catch(() => undefined)
+      throw error
+    }
   })
   ipcMain.handle('narration:generate', async (event, value: unknown, id: unknown, reviewed: string,
     voiceStyle: NarrationVoiceStyle = 'original', mix: unknown = {}, overlayId?: unknown) => {
@@ -137,28 +245,36 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
       item.id === overlayId && item.type === 'audio' && item.narration?.draftId === saved.id)
     if (overlayId !== undefined && selectedOverlay?.type !== 'audio') throw new Error('This Re-voice section changed; reopen it')
     const pack = await requireVoicePack()
-    return run((progress) => event.sender.send('narration:progress', progress), pack, async (worker, signal, modelDirectory) => {
+    return run('job', (progress) => event.sender.send('narration:progress', progress), pack, async (worker, signal, modelDirectory) => {
       const selected = selectedOverlay?.type === 'audio'
         ? await prepareNarrationSlice(saved, current, selectedOverlay, models, root(), signal) : saved
       const draft = { ...approveNarrationDraft(selected, reviewed), voiceStyle, ...settings }
       await upgradeLegacyDraft(draft, current, models, root(), signal)
       requireCurrentNarration(draft, current, models)
-      await worker.start(pack, false, modelDirectory)
-      draft.voiceReference = await projectReference(current, saved)
-      if (draft.phrases.some((phrase) => phrase.revisedText.trim()) && !draft.voiceReference) {
-        event.sender.send('narration:progress', { stage: 'Preparing shared voice sample', fraction: 0 })
-        draft.voiceReference = await prepareNarrationVoiceReference(current, draft, worker, signal)
+      const voiceAnchor = await prepareGenerateVoiceAnchor(
+        settings, dirname(draft.originalPath), root(), worker, signal,
+        () => worker.start(pack, false, modelDirectory)
+      )
+      if (!voiceAnchor) {
+        draft.voiceReference = await projectReference(current, saved)
+        if (draft.phrases.some((phrase) => phrase.revisedText.trim()) && !draft.voiceReference) {
+          event.sender.send('narration:progress', { stage: 'Preparing shared voice sample', fraction: 0 })
+          draft.voiceReference = await prepareNarrationVoiceReference(current, draft, worker, signal)
+        }
       }
       let output: string
       let subtitleLines: NarrationSubtitleLine[] | undefined
       const tempos = new Map<string, number>()
       try {
-        output = await generateNarrationAudio(draft, dirname(draft.originalPath), worker, signal,
-          (stage, fraction) => event.sender.send('narration:progress', { stage, fraction }),
-          settings.subtitles ? (words, placements) => {
-            subtitleLines = narrationSubtitleLines(draft.phrases, words, draft.range[1] - draft.range[0],
-              current.canvas.width < current.canvas.height ? 24 : 44, placements)
-          } : undefined, (id, tempo) => tempos.set(id, tempo))
+        const onProgress = (stage: string, fraction: number): void => event.sender.send('narration:progress', { stage, fraction })
+        const onWords = settings.subtitles ? (words: unknown, placements: Parameters<typeof narrationSubtitleLines>[4]) => {
+          subtitleLines = narrationSubtitleLines(draft.phrases, words, draft.range[1] - draft.range[0],
+            current.canvas.width < current.canvas.height ? 24 : 44, placements)
+        } : undefined
+        const onTempo = (phraseId: string, tempo: number): void => { tempos.set(phraseId, tempo) }
+        output = voiceAnchor
+          ? await generateNarrationAudio(draft, dirname(draft.originalPath), worker, signal, onProgress, onWords, onTempo, voiceAnchor)
+          : await generateNarrationAudio(draft, dirname(draft.originalPath), worker, signal, onProgress, onWords, onTempo)
         draft.phrases = draft.phrases.map((phrase) => ({ ...phrase, generatedTempo: tempos.get(phrase.id) }))
       } catch (error) {
         if (!(error instanceof NarrationTimingError)) throw error
@@ -184,6 +300,6 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
         narration: { draftId: revisionId, enabled: true, voiceStyle, ...settings },
         ...(subtitleLines ? { subtitleLines } : {}) }
       return overlay
-    })
+    }, { families: ['voice', 'whisper', 'vad', 'separator'] })
   })
 }

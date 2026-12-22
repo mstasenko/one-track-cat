@@ -1,6 +1,14 @@
 import { useEffect, useState } from 'react'
 import type { AudioOverlay, EditSession } from '@shared/types'
-import type { NarrationReview, NarrationProgress, NarrationMixSettings, NarrationGeneratedAudio, NarrationRecognitionSettings } from '@shared/narration-api'
+import type {
+  NarrationGeneratedAudio,
+  NarrationMixSettings,
+  NarrationProgress,
+  NarrationRecognitionSettings,
+  NarrationReview,
+  NarrationVoicePreset,
+  NarrationVoiceSelection
+} from '@shared/narration-api'
 import { narrationDefaultRecognitionSettings, narrationRecognitionAudioSources, narrationSpeechDetectionModes, narrationVoiceStyles,
   type NarrationRecognitionAudio, type NarrationSpeechDetectionMode, type NarrationVoiceStyle } from '@shared/narration-api'
 import { sliceNarrationReview } from '@shared/narration-slice'
@@ -11,6 +19,7 @@ import { useEditorStore } from '../model/store'
 import { installNarrationResult } from '../model/narration-history'
 import { ExportProgress } from './ExportProgress'
 import { NarrationTranscript } from './NarrationTranscript'
+import { NarrationVoicePicker } from './NarrationVoicePicker'
 import { NumberControl } from './NumberControl'
 
 function readyToGenerate(draft: NarrationReview | null, busy: boolean): boolean {
@@ -92,6 +101,43 @@ function reviewWithEdits(saved: NarrationReview | null, narration: AudioOverlay[
   } catch { return null }
 }
 
+function voiceMixFields(
+  voiceId: string,
+  customVoicePrompt: string,
+  customVoiceSeed: number | undefined
+): NarrationVoiceSelection {
+  const trimmed = customVoicePrompt.trim()
+  return {
+    ...(voiceId !== 'original' ? { voiceId } : {}),
+    ...(trimmed ? { customVoicePrompt: trimmed } : {}),
+    ...(customVoiceSeed !== undefined ? { customVoiceSeed } : {})
+  }
+}
+
+function restoredVoiceSelection(
+  narration: AudioOverlay['narration'],
+  fallback: NarrationVoiceSelection
+): { voiceId: string; customVoicePrompt: string; customVoiceSeed: number | undefined } {
+  return {
+    voiceId: narration?.voiceId ?? fallback.voiceId ?? 'original',
+    customVoicePrompt: narration?.customVoicePrompt ?? fallback.customVoicePrompt ?? '',
+    customVoiceSeed: narration?.customVoiceSeed ?? fallback.customVoiceSeed
+  }
+}
+
+function restoredMixOptions(
+  narration: AudioOverlay['narration'],
+  fallback: { levelVoice: boolean; backgroundVolume: number; slowdown: number; subtitles: boolean }
+): { levelVoice: boolean; backgroundVolume: number; slowdown: number; subtitles: boolean } {
+  // Older effects without levelVoice were generated without leveling.
+  return {
+    levelVoice: narration ? narration.levelVoice ?? false : fallback.levelVoice,
+    backgroundVolume: narration?.backgroundVolume ?? fallback.backgroundVolume,
+    slowdown: narration?.slowdown ?? fallback.slowdown,
+    subtitles: narration?.subtitles ?? fallback.subtitles
+  }
+}
+
 function NarrationGenerateAction({ canGenerate, range, transcriptRange, fps, onGenerate }: {
   canGenerate: boolean
   range: readonly [number, number]
@@ -116,15 +162,15 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
   const { overlay, range, transcriptRange } = narrationSelection(session, selectedOverlay)
   const narration = overlay?.narration
   const [status, setStatus] = useState({ available: false, message: 'Checking voice pack…' })
+  const [presets, setPresets] = useState<NarrationVoicePreset[]>([])
   const [fallbackVoiceStyle, setVoiceStyle] = useState<NarrationVoiceStyle>('original')
   const voiceStyle = narration?.voiceStyle ?? fallbackVoiceStyle
+  const [fallbackVoice, setVoice] = useState<NarrationVoiceSelection>({ voiceId: 'original', customVoicePrompt: '' })
+  const { voiceId, customVoicePrompt, customVoiceSeed } = restoredVoiceSelection(narration, fallbackVoice)
   const [fallbackOptions, setOptions] = useState({ levelVoice: true, backgroundVolume: 1, slowdown: narrationDefaultSlowdown, subtitles: false })
-  // Older effects without this field were generated without leveling.
-  const levelVoice = narration ? narration.levelVoice ?? false : fallbackOptions.levelVoice
-  const backgroundVolume = narration?.backgroundVolume ?? fallbackOptions.backgroundVolume
-  const slowdown = narration?.slowdown ?? fallbackOptions.slowdown
-  const subtitles = narration?.subtitles ?? fallbackOptions.subtitles
+  const { levelVoice, backgroundVolume, slowdown, subtitles } = restoredMixOptions(narration, fallbackOptions)
   const [translateToEnglish, setTranslateToEnglish] = useState(false)
+  const [improveTranscript, setImproveTranscript] = useState(false)
   const [recognition, setRecognition] = useState({ ...narrationDefaultRecognitionSettings })
   const [storedDraft, setDraft] = useState<NarrationReview | null>(null)
   const [busy, setBusy] = useState(false)
@@ -145,6 +191,7 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
         narrationFailure('check narration availability', reason)
       }
     })
+    void api?.voices().then((items) => { if (current && Array.isArray(items)) setPresets(items) }).catch(() => undefined)
     return () => { current = false }
   }, [api])
   useEffect(() => {
@@ -155,7 +202,13 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
         // Add → Inspector remounts this panel; restore its pending timing review.
         if (value.overruns?.length) setEditorOpen(true)
         setVoiceStyle((previous) => value.voiceStyle ?? previous)
+        setVoice((previous) => ({
+          voiceId: value.voiceId ?? previous.voiceId,
+          customVoicePrompt: value.customVoicePrompt ?? previous.customVoicePrompt,
+          customVoiceSeed: value.customVoiceSeed ?? previous.customVoiceSeed
+        }))
         setTranslateToEnglish(value.translateToEnglish === true)
+        setImproveTranscript(value.improveTranscript === true)
         setRecognition(restoredRecognition(value))
       }
     }).catch((reason: unknown) => { if (current) narrationFailure('load this narration review', reason) })
@@ -168,6 +221,12 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
     }
   }, [draftId, hasTimingReview])
 
+  const updateVoice = (changes: NarrationVoiceSelection): void => {
+    setVoice((previous) => ({ ...previous, ...changes }))
+    if (overlay?.narration) {
+      useEditorStore.getState().updateOverlay(overlay.id, { narration: { ...overlay.narration, ...changes } })
+    }
+  }
   const updateOptions = (changes: NarrationMixSettings): void => {
     setOptions((previous) => ({ ...previous, ...changes }))
     if (overlay?.narration) {
@@ -191,29 +250,30 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
   }
   const analyze = (): void => { void run('analyze narration', async () => {
     if (!api) throw new Error('Narration is unavailable')
-    const request = await prepareExportRequest(session, '')
+    const request = await prepareExportRequest(session, '', { rasterizeVisuals: false })
     // Always target the exact displayed transcript range so Recognize matches the panel header (H8).
-    const review = await api.analyze(request, [transcriptRange[0], transcriptRange[1]], 'auto', translateToEnglish, recognition)
+    const review = await api.analyze(request, [transcriptRange[0], transcriptRange[1]], 'auto', translateToEnglish, recognition, improveTranscript)
     installReview(review)
   }) }
   const installReview = (review: NarrationReview): void => {
     install({ id: crypto.randomUUID(), type: 'audio', name: 'Re-voice', path: review.originalPath, start: review.range[0],
       duration: review.range[1] - review.range[0], sourceIn: 0, zIndex: 0, volume: 1,
-      narration: { draftId: review.id, enabled: false, voiceStyle, levelVoice, backgroundVolume, slowdown, subtitles } }, undefined, true)
+      narration: { draftId: review.id, enabled: false, voiceStyle, ...voiceMixFields(voiceId, customVoicePrompt, customVoiceSeed), levelVoice, backgroundVolume, slowdown, subtitles } }, undefined, true)
     setDraft(review)
   }
   const generate = (): void => { void run('generate narration', async () => {
     if (!api || !draft) return
-    const request = await prepareExportRequest(session, '')
+    const request = await prepareExportRequest(session, '', { rasterizeVisuals: false })
     const reviewed = JSON.stringify({ segments: draft.phrases.map((phrase) => ({ id: phrase.id, text: phrase.revisedText, originalText: phrase.text })) })
-    const result = await api.generate(request, draft.id, reviewed, voiceStyle, { levelVoice, backgroundVolume, slowdown, subtitles }, overlay?.id)
+    const mix: NarrationMixSettings = { levelVoice, backgroundVolume, slowdown, subtitles, ...voiceMixFields(voiceId, customVoicePrompt, customVoiceSeed) }
+    const result = await api.generate(request, draft.id, reviewed, voiceStyle, mix, overlay?.id)
     if ('review' in result) {
       installReview(result.review)
       setEditorOpen(true)
       return
     }
     install({ ...result, narration: { ...result.narration, draftId: result.narration?.draftId ?? draft.id,
-      enabled: true, levelVoice, backgroundVolume, slowdown, subtitles } }, draft.originalPath)
+      enabled: true, ...voiceMixFields(voiceId, customVoicePrompt, customVoiceSeed), levelVoice, backgroundVolume, slowdown, subtitles } }, draft.originalPath)
     setEditorOpen(false)
   }) }
   const install = (result: NarrationGeneratedAudio, originalPath?: string, replaceOverlaps = false): void => {
@@ -241,6 +301,8 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
     {!status.available && <p className="empty-note">{status.message}</p>}
     <label className="control-row"><span>Translate to English</span><input type="checkbox" aria-label="Translate to English"
       checked={translateToEnglish} disabled={!status.available || busy} onChange={(event) => { setTranslateToEnglish(event.target.checked) }} /></label>
+    <label className="control-row"><span>Improve transcript</span><input type="checkbox" aria-label="Improve transcript"
+      checked={improveTranscript} disabled={!status.available || busy} onChange={(event) => { setImproveTranscript(event.target.checked) }} /></label>
     <label className="control-row"><span>Speech detection</span><select aria-label="Speech detection" disabled={!status.available || busy}
       value={recognition.speechDetection} onChange={(event) => { setRecognition((previous) => ({ ...previous, speechDetection: event.target.value as NarrationSpeechDetectionMode })) }}>
       {narrationSpeechDetectionModes.map((mode) => <option key={mode} value={mode}>{mode.charAt(0).toUpperCase() + mode.slice(1)}</option>)}
@@ -259,6 +321,17 @@ export function NarrationPanel({ session, overlay: selectedOverlay, onBack, onPa
         onRetry={storedDraft?.overruns?.some((issue) => transcript.phrases.some((phrase) => phrase.id === issue.id)) ? generate : undefined} retryDisabled={!canGenerate}
         retryFrom={transcript.phrases.findIndex((phrase) => storedDraft?.overruns?.some((issue) => issue.id === phrase.id))}
         onEdit={editPhrase} onClose={closeTranscript} />}
+    <NarrationVoicePicker
+      presets={presets}
+      voiceId={voiceId}
+      customVoicePrompt={customVoicePrompt}
+      customVoiceSeed={customVoiceSeed}
+      disabled={!status.available || busy}
+      canPreview={status.available && !busy}
+      previewVoice={api ? (selection) => api.previewVoice(selection) : undefined}
+      onChange={updateVoice}
+      onError={(reason) => narrationFailure('preview voice', reason)}
+    />
     <label className="control-row"><span>Voice style</span><select aria-label="Voice style" disabled={!canGenerate} value={voiceStyle} onChange={(event) => {
       const style = event.target.value as NarrationVoiceStyle
       setVoiceStyle(style)
