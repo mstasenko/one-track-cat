@@ -88,7 +88,7 @@ function addStaticTextFilters(
   const y = overlay.renderedTextBitmap?.y ?? 0
   const alpha = frameAlphaFilter(`textalpha${order}`, overlay.opacity, '1')
   filters.push(
-    `[${inputIndex}:v:0]${stillFrameFilter(overlay.duration)},trim=duration=${decimal(overlay.duration)},setpts=PTS-STARTPTS+${decimal(overlay.start)}/TB,format=rgba,${alpha}[ov${order}]`,
+    `[${inputIndex}:v:0]format=rgba,${alpha},${stillFrameFilter(overlay.duration)},trim=duration=${decimal(overlay.duration)},setpts=PTS-STARTPTS+${decimal(overlay.start)}/TB[ov${order}]`,
     `[${inputLabel}][ov${order}]overlay=x=${x}:y=${y}:eof_action=pass:repeatlast=1:enable='between(t,${decimal(overlay.start)},${decimal(overlay.start + overlay.duration)})'[${outputLabel}]`
   )
   return outputLabel

@@ -3,9 +3,11 @@
 #include "flash_stage.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace otc::upscale {
 
@@ -22,6 +24,7 @@ class FlashDecoderSession final {
   // before returning. Throwing from either callback permanently retires this
   // stream, just like a failed GPU request (including cancellation).
   using FrameConsumer = std::function<void(std::size_t index, const float*, std::size_t elements)>;
+  using Rgb8FrameConsumer = std::function<void(std::size_t index, std::vector<std::uint8_t>&&, std::size_t elements)>;
   using Progress = std::function<void(std::size_t completedTiles, std::size_t totalTiles)>;
 
   FlashDecoderSession(ov::Core& core, ov::RemoteContext context,
@@ -42,6 +45,10 @@ class FlashDecoderSession final {
   // Progress runs between synchronous requests, never during a GPU wait.
   void run(const ov::Tensor& packed, const FrameConsumer& consume,
            const Progress& progress = {});
+  // Fused path: validates raw BF16 tiles including halo rows and scatters
+  // visible cores directly into interleaved RGB8, avoiding planar F32 staging.
+  void runRgb8(const ov::Tensor& packed, const Rgb8FrameConsumer& consume,
+               const Progress& progress = {});
   // The phase controller calls this only between completed requests. It drops
   // compiled requests/checkers while retaining decoder roots and causal state.
   void suspend() noexcept;

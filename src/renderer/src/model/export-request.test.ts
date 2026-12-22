@@ -152,4 +152,37 @@ describe('prepareExportRequest', () => {
       renderSpy.mockRestore()
     }
   })
+
+  it('skips disjoint visual overlays for previewRange while keeping overlapping visuals and all audio', async () => {
+    const avatarModule = await import('./avatar-overlay')
+    const renderSpy = vi.spyOn(avatarModule, 'renderAvatarToWebm').mockResolvedValue('/tmp/rendered-in.webm')
+    const baseAvatar = {
+      type: 'avatar' as const, name: 'Cat', path: 'builtin:tilly', zIndex: 1,
+      x: 0.6, y: 0.6, width: 0.3, height: 0.3, opacity: 1,
+      avatar: {
+        hat: 'none' as const, glasses: 'none' as const, neckwear: 'none' as const,
+        desk: 'gaming' as const, lighting: 'studio' as const,
+        expressionStrength: 1, headMotion: 1, pawReactivity: 1, fluffiness: 1
+      }
+    }
+    const overlays: Overlay[] = [
+      { id: 'audio-off', type: 'audio', name: 'Music', path: '/a.mp3', sourceIn: 0, start: 0, duration: 2, zIndex: 0, volume: 1 },
+      { ...baseAvatar, id: 'avatar-before', start: 0, duration: 3 }, // touching at 3.0 -> skipped
+      { ...baseAvatar, id: 'avatar-in', start: 4, duration: 2 },
+      { id: 'svg-after', type: 'image', name: 'Sticker', path: '/after.svg', start: 6, duration: 2, zIndex: 2, x: 0, y: 0, width: 0.2, height: 0.2, opacity: 1 }
+    ]
+    try {
+      const result = await prepareExportRequest(
+        { ...baseSession, overlays },
+        '/out/preview.mp4',
+        { materializeAvatars: true, previewRange: [3, 6] }
+      )
+      expect(result.overlays.map((item) => item.id)).toEqual(['audio-off', 'avatar-in'])
+      expect(renderSpy).toHaveBeenCalledTimes(1)
+      expect(renderSpy.mock.calls[0]?.[0].id).toBe('avatar-in')
+      expect(window.otc.getSvgDataUrl).not.toHaveBeenCalled()
+    } finally {
+      renderSpy.mockRestore()
+    }
+  })
 })

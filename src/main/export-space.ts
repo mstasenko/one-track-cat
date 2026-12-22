@@ -32,13 +32,22 @@ export function estimatedFlashScratchBytes(request: ExportRequest): number {
   if (!plan.spatial) return 0
   const duration = timelineDuration(request.segments)
   const ranges = plan.spatialRanges ?? [[0, duration]]
-  const needsHistory = ranges.some(([start, end]) =>
-    upscaleSourceFrame(Math.min(end, duration), request.canvas.fps) -
-    upscaleSourceFrame(Math.min(start, duration), request.canvas.fps) > 13)
-  if (!needsHistory) return 0
-  // 30 layers: Turbo retains 3 groups in 5 layers and 1 in the other 25;
-  // Base retains 3 in all layers. Each group has 510 windows of BF16 K/V.
-  const groups = plan.mode === 'base' ? 90 : 40
+  let maxPriorCalls = 0
+  for (const [start, end] of ranges) {
+    const frames = upscaleSourceFrame(Math.min(end, duration), request.canvas.fps) -
+      upscaleSourceFrame(Math.min(start, duration), request.canvas.fps)
+    if (frames <= 13) continue
+    const effective = Math.floor((frames - 1 + 3) / 4) * 4 + 1
+    const requestedLatents = (effective - 1) / 4 + 1
+    const calls = Math.ceil(requestedLatents / 4)
+    maxPriorCalls = Math.max(maxPriorCalls, calls - 1)
+  }
+  if (maxPriorCalls === 0) return 0
+  const maxGroups = 2 * maxPriorCalls
+  // 30 layers: Turbo retains min(3, maxGroups) in 5 layers and 1 in the other 25;
+  // Base retains min(3, maxGroups) in all layers. Each group has 510 windows of BF16 K/V.
+  const globalGroups = Math.min(3, maxGroups)
+  const groups = plan.mode === 'base' ? 30 * globalGroups : 5 * globalGroups + 25
   return groups * 510 * 128 * 1536 * 2 * 2 + 16 * 1024 ** 3
 }
 

@@ -21,6 +21,7 @@
 
 namespace {
 
+using otc::upscale::FlashHistoryBacking;
 using otc::upscale::FlashHistoryOwner;
 using otc::upscale::FlashHistoryPolicy;
 using otc::upscale::FlashHistoryUpdate;
@@ -154,7 +155,7 @@ void test_root_worker_leaf_owner_cleanup(const std::filesystem::path& root) {
   assert(worker >= 0);
   if (worker == 0) {
     try {
-      FlashHistoryOwner owner(parent, policy, 1U, 0U);
+      FlashHistoryOwner owner(parent, policy, 1U, 0U, 0U, FlashHistoryBacking::named);
       if (!std::filesystem::is_directory(owner.directory())) ::_exit(3);
       ::_exit(0);
     } catch (...) {
@@ -382,7 +383,7 @@ void test_finite_stale_and_alias_guards(const std::filesystem::path& root) {
   const auto parent = scratch(root);
   {
     FlashHistoryOwner owner(parent, otc::upscale::flashHistoryPolicy(FlashMode::base, 1U),
-                            1U, 0U);
+                            1U, 0U, 0U, FlashHistoryBacking::named);
     auto k = current(2U, 0x3F80U);
     auto v = current(2U, 0x4000U);
     auto p = pooled(2U, 0.5F);
@@ -435,7 +436,8 @@ void test_one_active_owner_rss_and_reserve_overflow(const std::filesystem::path&
   const auto parent = scratch(root);
   {
     FlashHistoryOwner owner(parent, otc::upscale::flashHistoryPolicy(FlashMode::turbo, 1U),
-                            otc::upscale::kFlashHistoryMaxSpatialWindows, 0U);
+                            otc::upscale::kFlashHistoryMaxSpatialWindows, 0U, 0U,
+                            FlashHistoryBacking::named);
     assert(owner.metadata().capacityWindows == otc::upscale::kFlashHistoryMaxSpatialWindows);
     assert_allocated(owner.k_path());
     assert_allocated(owner.v_path());
@@ -556,7 +558,7 @@ void test_file_replacement_does_not_remove_target_or_sentinel(
   {
     FlashHistoryOwner owner(parent,
                             otc::upscale::flashHistoryPolicy(FlashMode::turbo, 1U),
-                            1U, 0U);
+                            1U, 0U, 0U, FlashHistoryBacking::named);
     const auto saved = owner.k_path().string() + ".saved";
     std::filesystem::rename(owner.k_path(), saved);
     std::filesystem::create_symlink(outside, owner.k_path());
@@ -605,6 +607,58 @@ void test_view_keeps_mapping_alive_after_owner_destruction(
   remove_fixture(parent);
 }
 
+void test_anonymous_backing_and_two_call_slot_bound(
+    const std::filesystem::path& root) {
+  const auto parent = scratch(root);
+  {
+    FlashHistoryOwner owner(parent,
+                            otc::upscale::flashHistoryPolicy(FlashMode::base, 0U),
+                            2U, 0U, 2U);
+    assert(owner.is_anonymous());
+    assert(owner.metadata().capacityWindows == 4U);
+    assert(!std::filesystem::exists(owner.k_path()));
+    assert(!std::filesystem::exists(owner.v_path()));
+    assert(directory_empty(owner.directory()));
+    auto k = current(4U, 0x3F80U);
+    auto v = current(4U, 0x4000U);
+    auto p = pooled(4U, 0.25F);
+    owner.update(k.data(), v.data(), 4U, p.data());
+    auto terminal = pooled(4U, 0.75F);
+    const auto merged = owner.update(
+        FlashHistoryUpdate{nullptr, nullptr, 4U, terminal.data(), {}, true});
+    assert(merged.size() == 12U * 8U * 128U);
+    assert(owner.metadata().released);
+  }
+  assert(directory_empty(parent));
+  rejects([&] {
+    FlashHistoryOwner bad(parent,
+                          otc::upscale::flashHistoryPolicy(FlashMode::turbo, 1U),
+                          1U, 0U, 2U);
+  });
+  // Hard-crash simulation: anonymous K/V files never exist in the directory.
+  const pid_t child = ::fork();
+  assert(child >= 0);
+  if (child == 0) {
+    try {
+      FlashHistoryOwner owner(parent,
+                              otc::upscale::flashHistoryPolicy(FlashMode::turbo, 0U),
+                              1U, 0U, 2U);
+      if (!owner.is_anonymous() || !directory_empty(owner.directory()))
+        ::_exit(3);
+      ::_exit(0);
+    } catch (...) {
+      ::_exit(4);
+    }
+  }
+  int status = 0;
+  assert(::waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  for (const auto& entry : std::filesystem::directory_iterator(parent)) {
+    assert(entry.is_directory() && directory_empty(entry.path()));
+  }
+  remove_fixture(parent);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -625,5 +679,6 @@ int main(int argc, char** argv) {
   test_leaf_rename_does_not_remove_replacement(root);
   test_file_replacement_does_not_remove_target_or_sentinel(root);
   test_view_keeps_mapping_alive_after_owner_destruction(root);
+  test_anonymous_backing_and_two_call_slot_bound(root);
   std::cout << "flash_history CPU contract passed\n";
 }

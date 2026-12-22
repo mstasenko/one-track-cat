@@ -35,8 +35,12 @@ class FlashPostSession final {
   FlashPostSession(const FlashPostSession&) = delete;
   FlashPostSession& operator=(const FlashPostSession&) = delete;
 
-  // Authenticates an already prepared BIN and synchronously uploads its 13
-  // weights. A failed bind invalidates the bank; stale weights cannot run.
+  // Starts at most one bounded background read+SHA-256 verification of layer.
+  // Never touches OpenVINO/GPU; bindLayer() joins and binds synchronously.
+  void prefetchLayer(std::size_t layer);
+  // Authenticates an already prepared BIN (or consumes its matching prefetch)
+  // and synchronously uploads its 13 weights. A failed bind invalidates the
+  // bank; stale weights cannot run.
   void bindLayer(std::size_t layer);
   // Single-threaded synchronous GPU-only stage. Output must be a distinct complete BF16 root
   // [1,4096,1536]. No activation readback or numeric F16 conversion is added.

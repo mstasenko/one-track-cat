@@ -165,7 +165,7 @@ function stripStillTpad(graph: string): string {
 }
 
 function restoreLegacyIdentityMixers(graph: string): string {
-  return graph.replace(/,null(\[ov\d+\])/g, ',colorchannelmixer=aa=1$1')
+  return graph.replace(/,null(\[ov\d+\]|,)/g, ',colorchannelmixer=aa=1$1')
 }
 
 function renderGraph(inputArgs: string[], graph: string, videoLabel: string, frameRate = fps): RenderedGraph {
@@ -216,8 +216,8 @@ async function renderPair(overlay: TextOverlay | ImageOverlay, canvasFps = fps):
   expect(filter.graph).toContain(`tpad=stop_mode=clone:stop_duration=${overlayDuration.toFixed(6)},trim=`)
   const baselineGraph = restoreLegacyIdentityMixers(stripStillTpad(filter.graph))
   if (overlay.opacity === 1) {
-    expect(filter.graph).toContain(',null[ov')
-    expect(baselineGraph).toContain(',colorchannelmixer=aa=1[ov')
+    expect(filter.graph).toMatch(/,null(\[ov\d+\]|,tpad=)/)
+    expect(baselineGraph).toMatch(/,colorchannelmixer=aa=1(\[ov\d+\]|,trim=)/)
   }
   return {
     current: renderGraph(currentArgs, filter.graph, filter.videoLabel, canvasFps),

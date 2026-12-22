@@ -81,7 +81,8 @@ describe('export encoder', () => {
 
   it('uses VAAPI VBR options scaled to codec efficiency and target bitrate', () => {
     expect(vaapiCodecOutput('av1_vaapi')).toEqual([
-      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '3250k', '-maxrate', '4063k', '-bufsize', '6500k'
+      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '3250k', '-maxrate', '4063k', '-bufsize', '6500k',
+      '-async_depth', '8', '-compression_level', '6'
     ])
     expect(vaapiCodecOutput('hevc_vaapi')).toEqual([
       '-c:v', 'hevc_vaapi', '-rc_mode', 'VBR', '-b:v', '3750k', '-maxrate', '4688k', '-bufsize', '7500k'
@@ -90,7 +91,8 @@ describe('export encoder', () => {
       '-c:v', 'h264_vaapi', '-rc_mode', 'VBR', '-b:v', '5000k', '-maxrate', '6250k', '-bufsize', '10000k'
     ])
     expect(vaapiCodecOutput('av1_vaapi', 24_000_000)).toEqual([
-      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '15600k', '-maxrate', '19500k', '-bufsize', '31200k'
+      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '15600k', '-maxrate', '19500k', '-bufsize', '31200k',
+      '-async_depth', '8', '-compression_level', '6'
     ])
     expect(vaapiProbeArgs('/dev/dri/renderD128', 'av1_vaapi')).toEqual(expect.arrayContaining([
       '-rc_mode', 'VBR', '-b:v', '3250k', '-maxrate', '4063k', '-bufsize', '6500k'
@@ -190,6 +192,39 @@ describe('export encoder', () => {
     expect(fsMocks.access).not.toHaveBeenCalled()
   })
 
+  it('does not select a discrete GPU for CPU-filter decode when no iGPU exists', async () => {
+    vi.stubEnv('otc_CPU_ONLY', '0')
+    fsMocks.readdir.mockResolvedValue([{ name: 'renderD129', isCharacterDevice: () => true }])
+    fsMocks.readFile.mockImplementation((path: string) => Promise.resolve(
+      path.endsWith('/vendor') ? '0x8086\n' : 'PCI_SLOT_NAME=0000:03:00.0\n'
+    ))
+    fsMocks.access.mockResolvedValue(undefined)
+    await expect(integratedDecodeDevice()).resolves.toBeUndefined()
+  })
+
+  it('memoizes surface decode probes across probeVaapiSurfaceDecode and integratedDecodeDevice', async () => {
+    vi.stubEnv('otc_CPU_ONLY', '0')
+    fsMocks.readdir.mockResolvedValue([{ name: 'renderD128', isCharacterDevice: () => true }])
+    fsMocks.readFile.mockImplementation((path: string) => Promise.resolve(
+      path.endsWith('/vendor') ? '0x8086\n' : 'PCI_SLOT_NAME=0000:00:02.0\n'
+    ))
+    fsMocks.access.mockResolvedValue(undefined)
+    childMocks.execFile.mockImplementation((_file: string, _args: string[], _options: object,
+      callback: (error: Error | null) => void) => callback(null))
+
+    const { probeVaapiSurfaceDecode } = await import('./export-encoder')
+    const source = { path: '/memo-test.mp4', modifiedAt: 1700000001, size: 4096 }
+    await expect(integratedDecodeDevice([source])).resolves.toBe('/dev/dri/renderD128')
+    await expect(probeVaapiSurfaceDecode('/bundled/ffmpeg', '/dev/dri/renderD128', [source])).resolves.toBe(true)
+    expect(childMocks.execFile).toHaveBeenCalledTimes(1)
+
+    await expect(integratedDecodeDevice([{ ...source, modifiedAt: 1700000002 }])).resolves.toBe('/dev/dri/renderD128')
+    expect(childMocks.execFile).toHaveBeenCalledTimes(2)
+
+    await expect(integratedDecodeDevice([{ ...source, size: 8192 }])).resolves.toBe('/dev/dri/renderD128')
+    expect(childMocks.execFile).toHaveBeenCalledTimes(3)
+  })
+
   it('falls back to CPU decoding when no render devices are available', async () => {
     vi.stubEnv('otc_CPU_ONLY', '0')
     fsMocks.readdir.mockResolvedValue([])
@@ -222,9 +257,10 @@ describe('export encoder', () => {
     expect(encoders).toHaveLength(2)
     expect(encoders[0]).toMatchObject({
       executable: '/usr/local/bin/ffmpeg',
+      devicePath: '/dev/dri/renderD129',
       codec: 'av1_vaapi',
       hardwareLabel: 'dGPU',
-      input: ['-vaapi_device', '/dev/dri/renderD129']
+      input: ['-init_hw_device', 'vaapi=enc:/dev/dri/renderD129', '-filter_hw_device', 'enc']
     })
     expect(encoders[0]?.videoLabel('ignored')).toBe('hardwarev')
     expect(encoders[1]).toMatchObject({ codec: 'libx264', hardwareLabel: 'CPU' })

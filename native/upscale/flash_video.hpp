@@ -32,7 +32,9 @@ class FlashVideoController final {
                        std::filesystem::path scratch, FlashMode mode,
                        std::size_t sourceFrames, Reader reader,
                        BeforeGpu beforeGpu = {}, Progress progress = {},
-                       bool useHostTileHistory = false);
+                       bool useHostTileHistory = false,
+                       bool keepDecoderAliveWithinCall = false,
+                       std::size_t maxParentBatch = 1U);
   ~FlashVideoController();
   FlashVideoController(FlashVideoController&&) noexcept;
   FlashVideoController& operator=(FlashVideoController&&) noexcept;

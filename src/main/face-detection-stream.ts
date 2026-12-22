@@ -5,6 +5,7 @@ import type { Readable } from 'node:stream'
 export const detectionCacheMaximumBytes = 64 * 1024 * 1024
 
 const maximumLineBytes = 64 * 1024
+const writeBatchBytes = 64 * 1024
 
 function recordFrameRange(line: string, ranges: [number, number][]): boolean {
   const fields = line.trim().split(/\s+/)
@@ -57,12 +58,30 @@ export async function captureCacheStream(
   onComplete: (usable: boolean, ranges: [number, number][]) => void
 ): Promise<void> {
   let handle: FileHandle | undefined
-  let usable = true
-  let bytes = 0
+  const state = { usable: true, bytes: 0, coverageUsable: true, pendingBytes: 0 }
   let carry = ''
   let discardLongLine = false
   const frameRanges: [number, number][] = []
-  let coverageUsable = true
+  const pendingChunks: Buffer[] = []
+  const flush = async (): Promise<void> => {
+    if (!state.usable || !handle || state.pendingBytes === 0) return
+    const batch = pendingChunks.length === 1 ? (pendingChunks[0] ?? Buffer.alloc(0)) : Buffer.concat(pendingChunks, state.pendingBytes)
+    pendingChunks.length = 0
+    state.pendingBytes = 0
+    await writeBuffer(handle, batch)
+  }
+  const enqueueLine = async (line: string): Promise<void> => {
+    const row = Buffer.from(`${line}\n`)
+    if (row.length > maximumLineBytes || state.bytes + row.length > detectionCacheMaximumBytes) {
+      state.usable = false
+      return
+    }
+    state.bytes += row.length
+    pendingChunks.push(row)
+    state.pendingBytes += row.length
+    state.coverageUsable = state.coverageUsable && recordFrameRange(line, frameRanges)
+    if (state.pendingBytes >= writeBatchBytes) await flush()
+  }
   try {
     // Stop a flowing stderr source while opening the per-attempt output file. The iterator
     // below is deliberately non-destroying so an optional cache write cannot SIGPIPE the worker.
@@ -77,15 +96,7 @@ export async function captureCacheStream(
         if (!discardLongLine) {
           let line = text.slice(start, end)
           if (line.endsWith('\r')) line = line.slice(0, -1)
-          if (line.startsWith('RCFACE1 ')) {
-            const row = Buffer.from(`${line}\n`)
-            if (row.length > maximumLineBytes || bytes + row.length > detectionCacheMaximumBytes) usable = false
-            else {
-              await writeBuffer(handle, row)
-              bytes += row.length
-              coverageUsable = coverageUsable && recordFrameRange(line, frameRanges)
-            }
-          }
+          if (line.startsWith('RCFACE1 ')) await enqueueLine(line)
         }
         start = end + 1
         discardLongLine = false
@@ -95,24 +106,17 @@ export async function captureCacheStream(
       if (carry.length > maximumLineBytes) {
         carry = ''
         discardLongLine = true
-        usable = false
+        state.usable = false
       }
     }
-    if (carry && !discardLongLine && carry.startsWith('RCFACE1 ')) {
-      const row = Buffer.from(`${carry}\n`)
-      if (row.length > maximumLineBytes || bytes + row.length > detectionCacheMaximumBytes) usable = false
-      else {
-        await writeBuffer(handle, row)
-        bytes += row.length
-        coverageUsable = coverageUsable && recordFrameRange(carry, frameRanges)
-      }
-    }
+    if (carry && !discardLongLine && carry.startsWith('RCFACE1 ')) await enqueueLine(carry)
+    await flush()
   } catch {
-    usable = false
+    state.usable = false
     await drain(stream)
   } finally {
     await handle?.close().catch(() => undefined)
-    if (!usable) await rm(outputPath, { force: true }).catch(() => undefined)
-    onComplete(usable, coverageUsable ? frameRanges : [])
+    if (!state.usable) await rm(outputPath, { force: true }).catch(() => undefined)
+    onComplete(state.usable, state.coverageUsable ? frameRanges : [])
   }
 }

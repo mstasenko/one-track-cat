@@ -20,6 +20,20 @@ describe('Narration video preservation', () => {
     expect(args).toContain('/mix.wav')
     expect(args).not.toContain('-r')
   })
+  it('enforces AV1-only stream copy when requireAv1 is set', () => {
+    const h264 = project()
+    expect(narrationCopyArgs(h264, '/temp.mp4', { requireAv1: true })).toBeNull()
+    const hevc: ExportRequest = {
+      ...h264,
+      sources: h264.sources.map((s) => ({ ...s, metadata: { ...s.metadata, videoCodec: 'hevc' } }))
+    }
+    expect(narrationCopyArgs(hevc, '/temp.mp4', { requireAv1: true })).toBeNull()
+    const av1: ExportRequest = {
+      ...h264,
+      sources: h264.sources.map((s) => ({ ...s, metadata: { ...s.metadata, videoCodec: 'av1' } }))
+    }
+    expect(narrationCopyArgs(av1, '/temp.mp4', { requireAv1: true })).toContain('copy')
+  })
   it('keeps the normal video renderer for crops, zooms, rate changes, and visual edits', () => {
     const request = project()
     expect(narrationCopyArgs({ ...request, canvas: { ...request.canvas, width: 720 } }, '/temp.mp4')).toBeNull()

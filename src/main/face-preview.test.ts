@@ -236,4 +236,17 @@ describe('rendered face preview', () => {
     expect(allowRead).toHaveBeenNthCalledWith(2, '/app-data/face-preview/preview-180-210.mp4')
   })
 
+  it('reuses a trusted exact range cache hit before invalidating latest or re-rendering', async () => {
+    const destination = '/app-data/face-preview/preview-30-60.mp4'
+    mocks.loadFacePreviewRange.mockResolvedValueOnce({
+      key: 'range-preview-key', range: [1, 2],
+      outputStamp: { size: 10, mtimeMs: 1, ctimeMs: 1, ino: 1, dev: 1 }
+    })
+    const url = await previewFaces({ ...timelineRequest(), previewRange: [1, 2] }, paths, trusted)
+    expect(decodeMediaUrl(url)).toBe(destination)
+    expect(mocks.invalidateFacePreview).not.toHaveBeenCalled()
+    expect(mocks.exportVideo).not.toHaveBeenCalled()
+    expect(mocks.rememberFacePreview).toHaveBeenCalledWith('preview-key', '/app-data/face-preview/preview.mp4', [1, 2])
+  })
+
 })

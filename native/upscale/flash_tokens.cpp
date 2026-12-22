@@ -1,5 +1,6 @@
 #include "flash_tokens.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -330,6 +331,59 @@ void flashCombineTokenSlab(const FlashTokenGeometry& geometry,
                            decodeBf16(condition.data[sourceWord + channel]));
                      }
                    });
+}
+
+void flashCombineTokenSlabIntoStaging(const FlashTokenGeometry& geometry,
+                                      FlashBf16ConstBuffer canonical,
+                                      FlashBf16ConstBuffer condition,
+                                      std::size_t windowStart,
+                                      std::size_t windowCount,
+                                      FlashBf16Buffer slab) {
+  const auto tokens = geometryElements(geometry);
+  const auto required = validateRange(geometry, windowStart, windowCount);
+  const auto canonicalWords = checkedWords(tokens, "canonical token storage");
+  validateCanonical(canonical, canonicalWords,
+                    "canonical token storage has the wrong extent");
+  validateCanonical(condition, canonicalWords,
+                    "condition token storage has the wrong extent");
+  validateSlab({slab.data, slab.words}, required,
+               "token slab storage is too small");
+  const auto canonicalRange = addressRange(canonical.data, canonical.words,
+                                           "canonical token storage");
+  const auto conditionRange = addressRange(condition.data, condition.words,
+                                           "condition token storage");
+  const auto slabRange = addressRange(slab.data, slab.words, "token slab storage");
+  requireDistinct(canonicalRange, conditionRange,
+                  "canonical and condition storage must not alias");
+  requireDistinct(canonicalRange, slabRange,
+                  "canonical and slab storage must not alias");
+  requireDistinct(conditionRange, slabRange,
+                  "condition and slab storage must not alias");
+
+  unsigned invalid = 0U;
+  visitWindowWords(geometry, windowStart, windowCount,
+                   [&](std::size_t slabWord, std::size_t sourceWord) {
+                     unsigned bad = 0U;
+                     for (std::size_t channel = 0U;
+                          channel < kFlashTokenChannels; ++channel) {
+                       const auto left = canonical.data[sourceWord + channel];
+                       const auto right = condition.data[sourceWord + channel];
+                       const float sum = decodeBf16(left) + decodeBf16(right);
+                       std::uint32_t bits = 0U;
+                       std::memcpy(&bits, &sum, sizeof(bits));
+                       const auto rounded = static_cast<std::uint16_t>(
+                           (bits + 0x7fffU + ((bits >> 16U) & 1U)) >> 16U);
+                       bad |= (!finiteBf16(left)) | (!finiteBf16(right)) |
+                              (!finiteBf16(rounded)) |
+                              ((bits & 0x7f800000U) == 0x7f800000U);
+                       slab.data[slabWord + channel] = rounded;
+                     }
+                     invalid |= bad;
+                   });
+  if (invalid != 0U) fail("prefix/LQ token storage is non-finite or overflowed BF16");
+  if (slab.words > required) {
+    std::fill(slab.data + required, slab.data + slab.words, std::uint16_t{0});
+  }
 }
 
 }  // namespace otc::upscale

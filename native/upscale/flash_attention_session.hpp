@@ -1,5 +1,6 @@
 #pragma once
 
+#include "flash_mask.hpp"
 #include "flash_stage.hpp"
 
 #include <cstddef>
@@ -34,8 +35,10 @@ class FlashAttentionSession final {
 
   // Upload only the valid history prefix. Both pointers are null iff keys=0;
   // otherwise each contains keys*128*1536 finite BF16 storage words.
+  // Callers may set prevalidated only after validating every word of this exact view.
   void beginLayer(const std::uint16_t* k, const std::uint16_t* v,
-                  std::size_t keys, std::size_t elements);
+                  std::size_t keys, std::size_t elements,
+                  bool prevalidated = false);
   FlashAttentionPreTargets preTargets(std::size_t start, std::size_t count);
   void completePre(std::size_t start, std::size_t count);
 
@@ -50,6 +53,10 @@ class FlashAttentionSession final {
   // Empty active rows produce zero, as in the qualified split-key graph.
   void infer(const std::vector<std::uint8_t>& mask,
              const std::function<void(std::size_t, std::size_t)>& progress = {});
+  // Emit ordered IDs directly into one reusable slab buffer when the exact
+  // local-window shortcut holds, avoiding the dense candidate mask allocation.
+  void inferDirect(const FlashDirectMask& plan,
+                   const std::function<void(std::size_t, std::size_t)>& progress = {});
   // The controller must abort the operation on any PRE/POST failure. A target
   // handoff is not an assertion that the caller's subsequent request succeeded.
   std::pair<ov::Tensor, ov::Tensor> postTargets(std::size_t start,

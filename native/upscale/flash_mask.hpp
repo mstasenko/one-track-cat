@@ -33,6 +33,17 @@ struct FlashMaskLayout final {
   std::vector<std::int32_t> cacheIndices;
 };
 
+struct FlashDirectMask final {
+  std::size_t heads = 0U;
+  std::size_t queryBlocks = 0U;
+  std::size_t keyBlocks = 0U;
+  std::size_t spatialRows = 0U;
+  std::size_t spatialCols = 0U;
+  std::size_t groups = 0U;
+  std::size_t localRange = 0U;
+  std::size_t perQueryMax = 0U;
+};
+
 FlashMaskLayout buildFlashMaskLayout(const float* q,
                                      std::size_t qHeads,
                                      std::size_t qBlocks,
@@ -40,6 +51,29 @@ FlashMaskLayout buildFlashMaskLayout(const float* q,
                                      std::size_t kHeads,
                                      std::size_t kBlocks,
                                      const FlashMaskConfig& config);
+
+// Validate inputs identically to buildFlashMaskLayout and return a compact
+// direct-emission plan when the exact local-window shortcut holds without
+// allocating the dense [heads, queryBlocks, keyBlocks] mask. Returns nullopt
+// when callers must use buildFlashMaskLayout + packFlashOrderedIds.
+std::optional<FlashDirectMask> tryPrepareFlashDirectIds(
+    const float* q,
+    std::size_t qHeads,
+    std::size_t qBlocks,
+    const float* k,
+    std::size_t kHeads,
+    std::size_t kBlocks,
+    const FlashMaskConfig& config);
+
+// Emit one [heads, queryBatch, capacity] slab of ordered key IDs (padded with
+// -1, and key 0 for padded queries >= queryCount) directly into caller-owned
+// storage matching buildFlashMaskLayout + packFlashOrderedIds.
+void fillFlashDirectOrderedIds(const FlashDirectMask& plan,
+                               std::size_t queryStart,
+                               std::size_t queryCount,
+                               std::size_t queryBatch,
+                               std::size_t capacity,
+                               std::int32_t* out);
 
 // Pack one validated boolean block mask into the split-key ABI's flattened
 // [heads, queryBlocks, 1, capacity] I32 storage.  Each row contains selected

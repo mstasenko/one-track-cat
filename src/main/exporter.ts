@@ -1,28 +1,26 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, rename, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { ExportRequest, Overlay, SourceSegment, VisualOverlayBase } from '../types'
+import type { ExportRequest, SourceSegment } from '../types'
 import { exportBitrateTarget, STRIP_METADATA_ARGS, withExportBitrate } from './export-bitrate'
-import { exportEncoders, integratedDecodeDevice, softwareEncoder } from './export-encoder'
+import { exportEncoders, hardwareLabelForRenderNode, integratedDecodeDevice, probeVaapiSurfaceDecode, softwareEncoder } from './export-encoder'
+import { buildHybridAudioOnlyFilterGraph, buildHybridVaapiFilterGraph, canUseHybridVaapiGraph, HYBRID_VAAPI_DECODE_ARGS } from './vaapi-filter-graph'
 import { ensureDiskSpace, ensureFaceExportDiskSpace } from './export-space'
 import { jobs } from './jobs'
-import { addTextOverlayFilters, textAnimationFilterExpressions } from './text-filters'
 import { addAudioOverlayFilters } from './audio-filters'
 import { segmentOutputDuration, segmentPlaybackRate, timelineDuration } from '../segment-time'
-import { overlayFit } from '../overlay-fit'
 import { encodeWithFaces } from './face-export'
 import { tryReuseFacePreview } from './face-preview-cache'
 import { restrictedIntelRenderNode } from './intel-device'
-import { encodeWithPrivilegedGpu } from './privileged-export'
+import { encodeWithPrivilegedGpu, encodeWithPrivilegedHybridGpu } from './privileged-export'
 import { clippedFaceRequest, previewFilterGraph, type PreviewRange } from './preview-range'
 import { applyPreviewSeek, prepareTimelineInputs, preparePreviewSeek, type PreviewSeekPlan } from './preview-seek'
 import { addClipDissolveFilter, addVideoRangeTransitionFilters, clipFadeFilter } from './video-range-transition'
-import { frameAlphaFilter } from './frame-alpha'
 import { requireUpscalePack } from './upscale-pack'
 import { encodeWithUpscale, type UpscaleExportContext } from './upscale-export'
 import { isShortCanvas, shortFramePositionExpression } from '../short-frame'
 import { upscalePlan, upscaleRenderRequest, flashSpatialSupportMessage, isFlashSpatialSupported } from '../upscale'
-import { overlayInputArgs, stillFrameFilter } from './export-inputs'
+import { overlayInputArgs } from './export-inputs'
 import { audioTempoFilter, segmentAudioEnvelope } from './segment-audio'
 import { narrationCopyArgs } from './narration-copy'
 import { ffmpegPath } from './binaries'
@@ -30,6 +28,7 @@ import { spinTransitionFilters } from '../spin-transition'
 import { creativeTransitionFilters } from '../creative-transitions'
 import { addFocusZoomFilters } from './focus-zoom'
 import { prepareFfmpegArguments } from './ffmpeg-arguments'
+import { addVisualFilters, type PreparedInput } from './visual-filters'
 export { loopsInput } from './export-inputs'
 
 export { prepareTimelineInputs } from './preview-seek'
@@ -37,27 +36,8 @@ export { estimatedExportBytes, ensureFaceExportDiskSpace } from './export-space'
 
 type Encoder = Awaited<ReturnType<typeof exportEncoders>>[number]
 
-interface PreparedInput {
-  overlay: Overlay
-  index: number
-}
-
 function seconds(value: number): string {
   return Math.max(0, value).toFixed(6)
-}
-
-function visualGeometry(overlay: VisualOverlayBase, width: number, height: number): {
-  width: number
-  height: number
-  x: number
-  y: number
-} {
-  return {
-    width: Math.max(2, Math.round(width * overlay.width / 2) * 2),
-    height: Math.max(2, Math.round(height * overlay.height / 2) * 2),
-    x: Math.round(width * overlay.x),
-    y: Math.round(height * overlay.y)
-  }
 }
 
 export function buildFilterGraph(request: ExportRequest, inputs: PreparedInput[]): {
@@ -242,82 +222,11 @@ function required<T>(value: T | undefined, message: string): T {
   return value
 }
 
-function visualFilter(
-  filters: string[],
-  overlay: Exclude<Overlay, { type: 'audio' }>,
-  index: number,
-  order: number,
-  inputLabel: string,
-  request: ExportRequest
-): string {
-  const outputLabel = `vout${order}`
-  if (overlay.type === 'text') {
-    return addTextOverlayFilters(filters, overlay, index, order, inputLabel, request.canvas)
-  }
-  const { canvas } = request
-  const geometry = visualGeometry(overlay, canvas.width, canvas.height)
-  const fullScreen = fillsFrame(overlay)
-  const scale = overlayFit(overlay, canvas) === 'cover'
-    ? `scale=${canvas.width}:${canvas.height}:force_original_aspect_ratio=increase,crop=${canvas.width}:${canvas.height},format=rgba,setsar=1`
-    : visualScale(fullScreen, geometry, canvas)
-  const bounds = fullScreen ? { x: 0, y: 0, width: canvas.width, height: canvas.height } : geometry
-  const animation = visualAnimationFilter(overlay, bounds, order)
-  const trim = 'sourceIn' in overlay
-    ? `trim=start=${seconds(overlay.sourceIn)}:end=${seconds(overlay.sourceIn + overlay.duration)}`
-    : `trim=duration=${seconds(overlay.duration)}`
-  const still = overlay.type === 'image' ? `${stillFrameFilter(overlay.duration)},` : ''
-  // Coarse source timebases otherwise round fractional starts and drop the last overlay frame.
-  // Hold the decoded final frame until the overlay's exclusive timeline end, not decoder EOF.
-  filters.push(
-    `[${index}:v:0]${still}${trim},settb=AVTB,setpts=PTS-STARTPTS+${seconds(overlay.start)}/TB,` +
-    `${scale},${animation.filter}[ov${order}]`,
-    `[${inputLabel}][ov${order}]overlay=${animation.position}:` +
-    `eof_action=repeat:repeatlast=1:enable='gte(t,${seconds(overlay.start)})*lt(t,${seconds(overlay.start + overlay.duration)})'` +
-    `[${outputLabel}]`
-  )
-  return outputLabel
-}
-
-function visualAnimationFilter(
-  overlay: Exclude<Overlay, { type: 'audio' | 'text' }>,
-  bounds: { x: number; y: number; width: number; height: number },
-  order: number
-): { filter: string; position: string } {
-  const unchanged = { filter: frameAlphaFilter(`visualalpha${order}`, overlay.opacity, '1'), position: `x=${bounds.x}:y=${bounds.y}` }
-  if (overlay.type === 'gif') return unchanged
-  if (!overlay.animation || overlay.animation === 'none') return unchanged
-  // Crop/fit first, then animate around the same center as the preview's content transform.
-  const timing = { duration: overlay.animationDuration, fadeIn: overlay.animationFadeIn, fadeOut: overlay.animationFadeOut }
-  const frame = textAnimationFilterExpressions(overlay.animation, overlay.duration, `(t-${seconds(overlay.start)})`, timing)
-  const alpha = textAnimationFilterExpressions(overlay.animation, overlay.duration, `(T-${seconds(overlay.start)})`, timing)
-  // Apply alpha at a fixed size; converting formats after a dynamic resize can crash or pin its initial size.
-  const resize = frame.scale === '1' ? '' : `,scale=w='max(2,2*round(iw*(${frame.scale})/2))':h='max(2,2*round(ih*(${frame.scale})/2))':eval=frame`
-  return {
-    filter: `${frameAlphaFilter(`visualalpha${order}`, overlay.opacity, alpha.opacity)}${resize}`,
-    position: `x='${bounds.x}+${bounds.width}/2-overlay_w/2+(${frame.x})*${bounds.width}':y='${bounds.y}+${bounds.height}/2-overlay_h/2+(${frame.y})*${bounds.height}':eval=frame`
-  }
-}
-
-function fillsFrame(overlay: VisualOverlayBase): boolean {
-  return overlay.width >= 0.999 && overlay.height >= 0.999
-}
-
-function visualScale(fullScreen: boolean, geometry: { width: number; height: number }, canvas: { width: number; height: number }): string {
-  const { width, height } = fullScreen ? canvas : geometry
-  return `scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
-    `format=rgba,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0`
-}
-
-function addVisualFilters(filters: string[], inputs: PreparedInput[], request: ExportRequest, inputLabel = 'basev'): string {
-  let videoLabel = inputLabel
-  const visualInputs = inputs
-    .filter(({ overlay }) => overlay.type !== 'audio')
-    .sort((left, right) => left.overlay.zIndex - right.overlay.zIndex)
-  visualInputs.forEach(({ overlay, index }, order) => {
-    if (overlay.type === 'audio') return
-    videoLabel = visualFilter(filters, overlay, index, order, videoLabel, request)
-  })
-  return videoLabel
+async function requiresArcAv1Export(): Promise<boolean> {
+  const restrictedNode = await restrictedIntelRenderNode()
+  if (restrictedNode && (await hardwareLabelForRenderNode(restrictedNode)) === 'dGPU') return true
+  const encoders = await exportEncoders()
+  return encoders.some((encoder) => encoder.hardwareLabel === 'dGPU' && encoder.codec === 'av1_vaapi')
 }
 
 export async function exportVideo(request: ExportRequest, range?: PreviewRange): Promise<void> {
@@ -334,11 +243,14 @@ export async function exportVideo(request: ExportRequest, range?: PreviewRange):
   await mkdir(outputDirectory, { recursive: true })
   await ensureDiskSpace(request)
   const temporaryDirectory = await mkdtemp(join(outputDirectory, '.otc-export-'))
-  const temporaryOutput = join(outputDirectory, `.${randomUUID()}.otc.mp4`)
+  const temporaryOutput = join(temporaryDirectory, `.${randomUUID()}.otc.mp4`)
   try {
     const duration = range ? range[1] - range[0] : timelineDuration(request.segments)
     const jobId = randomUUID()
-    const copy = range ? null : narrationCopyArgs(request, temporaryOutput)
+    let copy = range ? null : narrationCopyArgs(request, temporaryOutput)
+    if (copy && await requiresArcAv1Export()) {
+      copy = narrationCopyArgs(request, temporaryOutput, { requireAv1: true })
+    }
     if (copy) await jobs.run(ffmpegPath(), await prepareFfmpegArguments(copy, temporaryDirectory), 'export', duration, jobId, 'Keeping original video; replacing narration', { phase: 'encoding', hardwareLabel: 'CPU' })
     const reused = copy ? true : range || request.upscale ? false : await tryReuseFacePreview(request, temporaryOutput, jobId, duration)
     if (!reused) {
@@ -359,7 +271,31 @@ function isCancellation(error: unknown): boolean {
   return error instanceof Error && error.message.toLowerCase().includes('cancelled')
 }
 
-async function prepareInputs(request: ExportRequest, directory: string, range?: PreviewRange): Promise<{
+async function prepareOverlayArgs(overlays: ExportRequest['overlays'], directory: string): Promise<string[][]> {
+  const args: string[][] = []
+  for (const overlay of overlays) args.push(await overlayInputArgs(overlay, directory))
+  return args
+}
+
+function validateSegmentSources(request: ExportRequest): void {
+  for (const segment of request.segments) {
+    if (!request.sources.some((source) => source.id === segment.sourceId)) {
+      throw new Error('A timeline video source is missing')
+    }
+  }
+}
+
+function usedSourceMetadata(request: ExportRequest): ExportRequest['sources'][number]['metadata'][] {
+  const usedIds = new Set(request.segments.map((segment) => segment.sourceId))
+  return request.sources.filter((source) => usedIds.has(source.id)).map((source) => source.metadata)
+}
+
+async function prepareInputs(
+  request: ExportRequest,
+  directory: string,
+  range?: PreviewRange,
+  overlayArgs?: readonly string[][]
+): Promise<{
   inputArgs: string[]
   preparedInputs: PreparedInput[]
   graphRequest: ExportRequest
@@ -367,12 +303,12 @@ async function prepareInputs(request: ExportRequest, directory: string, range?: 
 }> {
   const inputArgs = ['-hide_banner', '-y']
   const { request: seekRequest, seek } = await preparePreviewSeek(request, range)
-  const decodeDevice = await integratedDecodeDevice(seekRequest.sources.map((source) => source.metadata))
+  const decodeDevice = await integratedDecodeDevice(usedSourceMetadata(seekRequest))
   const decoderInputArgs = decodeDevice ? ['-hwaccel', 'vaapi', '-hwaccel_device', decodeDevice] : []
   const graphRequest = prepareTimelineInputs(seekRequest, inputArgs, seek, decoderInputArgs)
   const preparedInputs: PreparedInput[] = []
   for (const [offset, overlay] of seekRequest.overlays.entries()) {
-    inputArgs.push(...await overlayInputArgs(overlay, directory))
+    inputArgs.push(...(overlayArgs?.[offset] ?? await overlayInputArgs(overlay, directory)))
     preparedInputs.push({ overlay, index: offset + graphRequest.sources.length })
   }
   return { inputArgs, preparedInputs, graphRequest, seek }
@@ -389,6 +325,39 @@ function canRetryEncoding(error: unknown, index: number, count: number): boolean
   return !isCancellation(error) && index < count - 1
 }
 
+async function tryHybridVaapiEncode(
+  encoders: readonly Encoder[], request: ExportRequest, overlayArgs: readonly string[][],
+  directory: string, output: string, duration: number, jobId: string, bitrateTarget: number
+): Promise<boolean> {
+  if (!canUseHybridVaapiGraph(request)) return false
+  const sources = usedSourceMetadata(request)
+  for (const candidate of encoders) {
+    if (!candidate.devicePath) continue
+    if (!(await probeVaapiSurfaceDecode(candidate.executable, candidate.devicePath, sources))) continue
+    const inputArgs = ['-hide_banner', '-y']
+    const graphRequest = prepareTimelineInputs(request, inputArgs, undefined, HYBRID_VAAPI_DECODE_ARGS)
+    const preparedInputs: PreparedInput[] = []
+    for (const [offset, overlay] of request.overlays.entries()) {
+      inputArgs.push(...(overlayArgs[offset] ?? await overlayInputArgs(overlay, directory)))
+      preparedInputs.push({ overlay, index: offset + graphRequest.sources.length })
+    }
+    const hybridFilter = buildHybridVaapiFilterGraph(graphRequest, preparedInputs)
+    const encoder = { ...withExportBitrate(candidate, bitrateTarget), filterSuffix: '', videoLabel: (l: string) => l }
+    try {
+      await jobs.run(
+        encoder.executable,
+        await prepareFfmpegArguments(encoderArgs(encoder, inputArgs, hybridFilter, hybridFilter.graph, duration, request.canvas.fps, output), directory),
+        'export', duration, jobId, '', { phase: 'encoding', hardwareLabel: encoder.hardwareLabel }
+      )
+      return true
+    } catch (error) {
+      if (isCancellation(error)) throw error
+      await rm(output, { force: true }).catch(() => undefined)
+    }
+  }
+  return false
+}
+
 async function encodeVideo(
   request: ExportRequest,
   directory: string,
@@ -402,24 +371,51 @@ async function encodeVideo(
     throw new Error('Upscaling context is missing')
   }
   if (upscaleContext) request = upscaleRenderRequest(request, upscaleContext.plan)
+  const workerRequest = clippedFaceRequest(request, range)
+  const bitrateTarget = exportBitrateTarget(request)
+  const restrictedNode = !upscaleContext && !workerRequest.faceBlurs?.length ? await restrictedIntelRenderNode() : undefined
+  if (!upscaleContext && !workerRequest.faceBlurs?.length && !range && !restrictedNode) {
+    validateSegmentSources(request)
+    const overlayArgs = await prepareOverlayArgs(request.overlays, directory)
+    const encoders = await exportEncoders()
+    if (await tryHybridVaapiEncode(encoders, request, overlayArgs, directory, output, duration, jobId, bitrateTarget)) return
+    const { inputArgs, preparedInputs, graphRequest, seek } = await prepareInputs(request, directory, range, overlayArgs)
+    const filter = previewFilterGraph(applyPreviewSeek(buildFilterGraph(graphRequest, preparedInputs), seek), range)
+    await runEncoderCandidates(encoders, inputArgs, filter, directory, output, duration, request.canvas.fps, jobId, bitrateTarget)
+    return
+  }
   const { inputArgs, preparedInputs, graphRequest, seek } = await prepareInputs(request, directory, range)
   const filter = previewFilterGraph(applyPreviewSeek(buildFilterGraph(graphRequest, preparedInputs), seek), range)
   if (upscaleContext) {
     await encodeWithUpscale(request, inputArgs, filter, directory, output, duration, jobId, upscaleContext)
     return
   }
-  const workerRequest = clippedFaceRequest(request, range)
   if (workerRequest.faceBlurs?.length) {
     const faceContext = { sourceRequest: request, frameOffset: Math.round((range?.[0] ?? 0) * request.canvas.fps), preparationStart: seek?.offset ?? 0 }
     await encodeWithFaces(workerRequest, inputArgs, filter, directory, output, duration, jobId, faceContext)
     return
   }
-  // Compute target from the original un-trimmed request sources so full-file
-  // size/duration reflects true source bitrate rather than a trimmed segment span.
-  const bitrateTarget = exportBitrateTarget(request)
-  const restrictedNode = await restrictedIntelRenderNode()
   if (restrictedNode) {
     await ensureFaceExportDiskSpace(request, directory)
+    if (canUseHybridVaapiGraph(request)) {
+      try {
+        const hybridInputs = ['-hide_banner', '-y']
+        const hybridGraphRequest = prepareTimelineInputs(request, hybridInputs, undefined, HYBRID_VAAPI_DECODE_ARGS)
+        const hybridPrepared: PreparedInput[] = []
+        for (const [offset, overlay] of request.overlays.entries()) {
+          hybridInputs.push(...await overlayInputArgs(overlay, directory))
+          hybridPrepared.push({ overlay, index: offset + hybridGraphRequest.sources.length })
+        }
+        const hybridFilter = buildHybridVaapiFilterGraph(hybridGraphRequest, hybridPrepared, { videoOnly: true })
+        const audioFilter = buildHybridAudioOnlyFilterGraph(graphRequest, preparedInputs)
+        await encodeWithPrivilegedHybridGpu(
+          request, hybridInputs, hybridFilter, inputArgs, audioFilter, directory, output, duration, jobId, restrictedNode
+        )
+        return
+      } catch (error) {
+        if (isCancellation(error)) throw error
+      }
+    }
     try {
       await encodeWithPrivilegedGpu(request, inputArgs, filter, directory, output, duration, jobId, restrictedNode)
       return
@@ -435,15 +431,20 @@ async function encodeVideo(
     )
     return
   }
-  const encoders = await exportEncoders()
+  await runEncoderCandidates(await exportEncoders(), inputArgs, filter, directory, output, duration, request.canvas.fps, jobId, bitrateTarget)
+}
+
+async function runEncoderCandidates(
+  encoders: readonly Encoder[], inputArgs: string[], filter: ReturnType<typeof buildFilterGraph>,
+  directory: string, output: string, duration: number, fps: number, jobId: string, bitrateTarget: number
+): Promise<void> {
   for (const [index, candidate] of encoders.entries()) {
     const encoder = withExportBitrate(candidate, bitrateTarget)
     const graph = encoderGraph(encoder, filter.graph, filter.videoLabel)
     try {
       await jobs.run(
-        encoder.executable, await prepareFfmpegArguments(encoderArgs(encoder, inputArgs, filter, graph, duration, request.canvas.fps, output), directory),
-        'export', duration, jobId, '',
-        { phase: 'encoding', hardwareLabel: encoder.hardwareLabel }
+        encoder.executable, await prepareFfmpegArguments(encoderArgs(encoder, inputArgs, filter, graph, duration, fps, output), directory),
+        'export', duration, jobId, '', { phase: 'encoding', hardwareLabel: encoder.hardwareLabel }
       )
       return
     } catch (error) {

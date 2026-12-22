@@ -18,4 +18,9 @@ bool exactRgbEqual(int width, int height,
                    const std::vector<std::uint8_t>& first,
                    const std::vector<std::uint8_t>& second);
 
+// Exact double bilinear resize using a two-row horizontal cache.
+std::vector<std::uint8_t> resizeRgbExact(int sourceWidth, int sourceHeight,
+                                         const std::vector<std::uint8_t>& sourcePixels,
+                                         int outputWidth, int outputHeight);
+
 }  // namespace otc::upscale

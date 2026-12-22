@@ -92,11 +92,14 @@ describe('Upscale scratch-space guard', () => {
     expect(estimatedFlashScratchBytes({ ...spatial, upscale: { mode: 'base' } })).toBe(53_277_097_984)
   })
 
-  it('does not reserve Flash history for RIFE-only or single-call ranges', () => {
+  it('does not reserve Flash history for RIFE-only or single-call ranges and bounds 2-call slots', () => {
     expect(estimatedFlashScratchBytes({ ...spatial, canvas: { ...spatial.canvas, width: 3840, height: 2160 } })).toBe(0)
     const single = { ...spatial, segments: [{ id: 'short', sourceId: 'source', sourceStart: 0, sourceEnd: 13 / 30 }] }
     expect(estimatedFlashScratchBytes(single)).toBe(0)
-    expect(estimatedFlashScratchBytes({ ...single, segments: [{ id: 'short', sourceId: 'source', sourceStart: 0, sourceEnd: 14 / 30 }] })).toBeGreaterThan(0)
+    const twoCall = { ...single, segments: [{ id: 'short', sourceId: 'source', sourceStart: 0, sourceEnd: 29 / 30 }] }
+    expect(estimatedFlashScratchBytes(twoCall)).toBe(35 * 510 * 128 * 1536 * 4 + 16 * 1024 ** 3)
+    expect(estimatedFlashScratchBytes({ ...twoCall, upscale: { mode: 'base' } }))
+      .toBe(60 * 510 * 128 * 1536 * 4 + 16 * 1024 ** 3)
   })
 
   it('reports low scratch space before starting workers', async () => {

@@ -265,67 +265,143 @@ int main(int argc, char** argv) {
     std::size_t detectedFrames = 0U;
     enum class ProcessingMode { none, cached, inference };
     ProcessingMode lastProcessingMode = ProcessingMode::none;
-    while (stopRequested == 0 && readFrame(std::cin, frame)) {
-      if (static_cast<std::uint64_t>(frameIndex) > std::numeric_limits<std::uint64_t>::max() - options.frameOffset) {
-        throw std::runtime_error("frame index exceeds the bounded global frame range");
-      }
-      const std::uint64_t globalFrame = options.frameOffset + static_cast<std::uint64_t>(frameIndex);
-      const std::optional<std::vector<Detection>> cachedDetections =
-          detectionCache ? detectionCache->lookup(globalFrame) : std::nullopt;
-      if (cachedDetections) {
-        cacheHits += 1U;
-      }
-      // frameOffset identifies cache rows only. Effects are rebased by the caller for
-      // clipped preview ranges, so their timeline remains local to this worker stream.
-      const double timestamp = static_cast<double>(frameIndex) / options.fps;
-      const int effectIndex = activeEffect(effects, timestamp);
-      if (effectIndex < 0) {
-        lastProcessingMode = ProcessingMode::none;
-        tracker.reset();
-        previousSceneSample.clear();
-        previousEffect = effectIndex;
-        if (options.emitDetections && cachedDetections) {
-          (void)writeDetectionRow(std::cerr, globalFrame, *cachedDetections, options.width, options.height);
-        }
-        std::cout.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
-        if (!std::cout) throw std::runtime_error("output pipe closed");
-        frameIndex += 1U;
-        continue;
-      }
-      std::vector<std::uint8_t> currentSceneSample = sceneCutSample(frame, options.width, options.height);
-      if (effectIndex != previousEffect ||
+    struct PendingFrame {
+      std::vector<std::uint8_t> frame;
+      std::size_t slot = 0U;
+      std::uint64_t globalFrame = 0U;
+      double timestamp = 0.0;
+      int effectIndex = -1;
+      const Effect* effect = nullptr;
+      bool active = false;
+    } pending;
+    const auto cancelPending = [&]() noexcept {
+      if (pending.active && detector) detector->cancelSingleFrame(pending.slot);
+      pending.active = false;
+    };
+    const auto finalizeFrame = [&](std::vector<std::uint8_t>& buffer,
+                                   std::uint64_t gFrame,
+                                   double ts,
+                                   int effIndex,
+                                   const Effect* eff,
+                                   const std::vector<Detection>& detections,
+                                   bool isCached) {
+      std::vector<std::uint8_t> currentSceneSample = sceneCutSample(buffer, options.width, options.height);
+      if (effIndex != previousEffect ||
           (!previousSceneSample.empty() &&
            looksLikeCut(previousSceneSample, currentSceneSample, sceneCutSampleWidth, sceneCutSampleHeight))) {
         tracker.reset();
       }
-      const Effect* effect = effectIndex >= 0 ? &effects[static_cast<std::size_t>(effectIndex)] : nullptr;
       previousSceneSample.swap(currentSceneSample);
-      std::vector<Detection> detections;
-      if (cachedDetections) {
+      if (isCached) {
         if (lastProcessingMode != ProcessingMode::cached) {
           std::cerr << "otc-face-blur: mode=cached render=CPU\n";
           lastProcessingMode = ProcessingMode::cached;
         }
-        detections = *cachedDetections;
       } else {
-        detections = detectFrame(ensureDetector(), frame, options.width, options.height, effect);
         detectedFrames += 1U;
         if (lastProcessingMode != ProcessingMode::inference) {
           std::cerr << "otc-face-blur: mode=inference render=CPU\n";
           lastProcessingMode = ProcessingMode::inference;
         }
       }
-      if (stopRequested != 0) break;
+      if (stopRequested != 0) return;
       if (options.emitDetections) {
-        (void)writeDetectionRow(std::cerr, globalFrame, detections, options.width, options.height);
+        (void)writeDetectionRow(std::cerr, gFrame, detections, options.width, options.height);
       }
-      const std::vector<Box> boxes = tracker.update(detections, timestamp, effect == nullptr ? 0.0F : effect->holdSeconds,
+      const std::vector<Box> boxes = tracker.update(detections, ts, eff == nullptr ? 0.0F : eff->holdSeconds,
                                                      options.width, options.height);
-      if (effect != nullptr) renderEffects(frame, options.width, options.height, boxes, effect->style, effect->strength);
-      std::cout.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+      if (eff != nullptr) renderEffects(buffer, options.width, options.height, boxes, eff->style, eff->strength);
+      std::cout.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
       if (!std::cout) throw std::runtime_error("output pipe closed");
-      previousEffect = effectIndex;
-      frameIndex += 1U;
+      previousEffect = effIndex;
+    };
+    const auto drainPending = [&]() {
+      if (!pending.active) return;
+      const float threshold = pending.effect == nullptr
+          ? 0.55F
+          : faceScoreThresholdForSensitivity(pending.effect->sensitivity);
+      std::vector<Detection> detections;
+      try {
+        detections = ensureDetector().finishSingleFrame(pending.slot, options.width, options.height, threshold);
+      } catch (...) {
+        pending.active = false;
+        throw;
+      }
+      pending.active = false;
+      finalizeFrame(pending.frame, pending.globalFrame, pending.timestamp, pending.effectIndex, pending.effect,
+                    detections, false);
+    };
+    try {
+      while (stopRequested == 0 && readFrame(std::cin, frame)) {
+        if (static_cast<std::uint64_t>(frameIndex) > std::numeric_limits<std::uint64_t>::max() - options.frameOffset) {
+          throw std::runtime_error("frame index exceeds the bounded global frame range");
+        }
+        const std::uint64_t globalFrame = options.frameOffset + static_cast<std::uint64_t>(frameIndex);
+        const std::optional<std::vector<Detection>> cachedDetections =
+            detectionCache ? detectionCache->lookup(globalFrame) : std::nullopt;
+        if (cachedDetections) {
+          cacheHits += 1U;
+        }
+        // frameOffset identifies cache rows only. Effects are rebased by the caller for
+        // clipped preview ranges, so their timeline remains local to this worker stream.
+        const double timestamp = static_cast<double>(frameIndex) / options.fps;
+        const int effectIndex = activeEffect(effects, timestamp);
+        if (effectIndex < 0) {
+          drainPending();
+          if (stopRequested != 0) break;
+          lastProcessingMode = ProcessingMode::none;
+          tracker.reset();
+          previousSceneSample.clear();
+          previousEffect = effectIndex;
+          if (options.emitDetections && cachedDetections) {
+            (void)writeDetectionRow(std::cerr, globalFrame, *cachedDetections, options.width, options.height);
+          }
+          std::cout.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+          if (!std::cout) throw std::runtime_error("output pipe closed");
+          frameIndex += 1U;
+          continue;
+        }
+        const Effect* effect = &effects[static_cast<std::size_t>(effectIndex)];
+        if (cachedDetections) {
+          drainPending();
+          if (stopRequested != 0) break;
+          finalizeFrame(frame, globalFrame, timestamp, effectIndex, effect, *cachedDetections, true);
+          frameIndex += 1U;
+          continue;
+        }
+        RetinaFaceDetector& activeDetector = ensureDetector();
+        if (!effect->detail && activeDetector.supportsAsyncSingleFrame()) {
+          // Submit frame k+1 before waiting on k so GPU inference overlaps tracking/blur/write.
+          if (pending.frame.size() != frameBytes) pending.frame.resize(frameBytes);
+          const std::size_t nextSlot = activeDetector.submitSingleFrame(frame, options.width, options.height);
+          try {
+            drainPending();
+          } catch (...) {
+            activeDetector.cancelSingleFrame(nextSlot);
+            throw;
+          }
+          std::swap(pending.frame, frame);
+          pending.slot = nextSlot;
+          pending.globalFrame = globalFrame;
+          pending.timestamp = timestamp;
+          pending.effectIndex = effectIndex;
+          pending.effect = effect;
+          pending.active = true;
+          frameIndex += 1U;
+          continue;
+        }
+        drainPending();
+        if (stopRequested != 0) break;
+        // Pass unmodified input frame before renderEffects mutates it in place.
+        const std::vector<Detection> detections = detectFrame(activeDetector, frame, options.width, options.height, effect);
+        finalizeFrame(frame, globalFrame, timestamp, effectIndex, effect, detections, false);
+        frameIndex += 1U;
+      }
+      if (stopRequested == 0) drainPending();
+      else cancelPending();
+    } catch (...) {
+      cancelPending();
+      throw;
     }
     if (stopRequested == 0 && detectionCache) detectionCache->flush();
     if (stopRequested == 0 && options.emitDetections) {

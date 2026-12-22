@@ -28,7 +28,7 @@ vi.mock('./binaries', () => ({ ffmpegPath: mocks.ffmpegPath, hardwareFfmpegCandi
 vi.mock('./face-process', () => ({ runFacePipeline: mocks.runFacePipeline }))
 vi.mock('./jobs', () => ({ jobs: { run: mocks.jobsRun } }))
 
-import { encodeWithPrivilegedGpu, privilegedFacePipelineCommand, privilegedVideoEncoderCommand, vaapiFfmpegPath } from './privileged-export'
+import { encodeWithPrivilegedGpu, encodeWithPrivilegedHybridGpu, privilegedFacePipelineCommand, privilegedHybridVaapiCommand, privilegedVideoEncoderCommand, vaapiFfmpegPath } from './privileged-export'
 
 const request: ExportRequest = {
   canvas: { width: 1280, height: 720, fps: 60, fit: 'contain' },
@@ -124,7 +124,7 @@ describe('privileged ordinary-video export', () => {
     expect(muxer).toEqual({
       executable: '/bundled/ffmpeg',
       args: [
-        '-hide_banner', '-y', '-f', 'nut', '-i', 'pipe:0', '-c:v', 'copy', '-an', '-movflags', '+faststart',
+        '-hide_banner', '-y', '-f', 'nut', '-i', 'pipe:0', '-c:v', 'copy', '-an',
         '-progress', 'pipe:1', '-nostats', '/home/user/otc-export-123/gpu-video.mp4'
       ]
     })
@@ -340,6 +340,41 @@ describe('privileged ordinary-video export', () => {
       else process.env.otc_FAKE_VAAPI_FAILURES = previousFailures
       await rm(directory, { recursive: true, force: true })
     }
+  })
+
+  it('streams hybrid privileged VAAPI NUT video to stdout with zero root disk writes and cleans up on failure', async () => {
+    const cmd = privilegedHybridVaapiCommand(
+      { fps: 60 },
+      ['-hwaccel', 'vaapi', '-hwaccel_device', 'enc', '-hwaccel_output_format', 'vaapi', '-i', '/input.mp4'],
+      { graph: '[0:v:0]null[basev]', videoLabel: 'basev' },
+      5, '/dev/dri/renderD130', '/usr/bin/ffmpeg', 12_000_000
+    )
+    expect(cmd).toMatchObject({ executable: '/usr/bin/pkexec', elevated: true })
+    expect(cmd.args).toEqual(expect.arrayContaining([
+      '-init_hw_device', 'vaapi=enc:/dev/dri/renderD130', '-filter_hw_device', 'enc',
+      '-filter_complex', '[0:v:0]null[basev]', '-map', '[basev]', '-f', 'nut', 'pipe:1'
+    ]))
+    expect(cmd.args).not.toContain('/home/user/final.mp4')
+
+    await encodeWithPrivilegedHybridGpu(
+      request,
+      ['-i', '/input.mp4'], { graph: '[0:v:0]null[basev]', videoLabel: 'basev' },
+      ['-i', '/input.mp4'], { graph: '[0:a:0]anull[aout]', audioLabel: 'aout' },
+      '/home/user/otc-hybrid-1', '/home/user/final.mp4', 5, 'hybrid-job', '/dev/dri/renderD130'
+    )
+    expect(mocks.runFacePipeline).toHaveBeenCalledOnce()
+    const hybridCall = mocks.runFacePipeline.mock.calls[0] as unknown as PipelineCall
+    expect(hybridCall[0]).toHaveLength(2)
+    expect(hybridCall[0][0]?.elevated).toBe(true)
+    expect(hybridCall[0][1]?.elevated).toBeUndefined()
+    expect(mocks.jobsRun).toHaveBeenCalledTimes(2) // audio-only AAC + final mux
+
+    await expect(encodeWithPrivilegedHybridGpu(
+      request,
+      ['-i', '/input.mp4'], { graph: 'a'.repeat(32 * 1024), videoLabel: 'basev' },
+      ['-i', '/input.mp4'], { graph: '[0:a:0]anull[aout]', audioLabel: 'aout' },
+      '/home/user/otc-hybrid-2', '/home/user/final.mp4', 5, 'big-job', '/dev/dri/renderD130'
+    )).rejects.toThrow(/exceeds inline/)
   })
 })
 

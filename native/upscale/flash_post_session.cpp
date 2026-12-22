@@ -9,7 +9,9 @@
 #include <openvino/op/result.hpp>
 
 #include <array>
+#include <future>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -174,12 +176,35 @@ class FlashPostSession::Impl final {
     stage_->bind(structural_);
   }
 
+  ~Impl() { cancelPrefetch(); }
+
+  void prefetchLayer(std::size_t layer) {
+    const auto& pins = layerPins(mode_);
+    require(layer < pins.size(), "layer index is outside [0,30)");
+    if (prefetchedLayer_ == layer && prefetched_.valid()) return;
+    cancelPrefetch();
+    const auto assets = assets_;
+    const auto pin = pins[layer];
+    prefetched_ = std::async(std::launch::async, [assets, pin]() {
+      return readModelIr(assets, kFlashPostXml, pin,
+                         flashWeightSpans(kFlashPostWeights));
+    });
+    prefetchedLayer_ = layer;
+  }
+
   void bindLayer(std::size_t layer) {
     stage_->invalidate();
     const auto& pins = layerPins(mode_);
     require(layer < pins.size(), "layer index is outside [0,30)");
     // The initial owner remains alive for IR Constants; later layer owners
     // exist only through their synchronous upload, not as a second host cache.
+    if (prefetchedLayer_ == layer && prefetched_.valid()) {
+      prefetchedLayer_.reset();
+      auto owner = prefetched_.get();
+      stage_->bind(owner);
+      return;
+    }
+    cancelPrefetch();
     auto owner = readModelIr(assets_, kFlashPostXml, pins[layer], flashWeightSpans(kFlashPostWeights));
     stage_->bind(owner);
   }
@@ -192,14 +217,28 @@ class FlashPostSession::Impl final {
         {"gate_mlp", inputs.gateMlp}}, {{"x_out", output}});
   }
 
-  void suspend() noexcept { stage_->suspend(); }
+  void suspend() noexcept {
+    cancelPrefetch();
+    stage_->suspend();
+  }
 
  private:
+  void cancelPrefetch() noexcept {
+    prefetchedLayer_.reset();
+    if (!prefetched_.valid()) return;
+    try {
+      (void)prefetched_.get();
+    } catch (...) {
+    }
+  }
+
   std::filesystem::path assets_;
   FlashMode mode_;
   VerifiedKernelFiles kernels_;
   ModelOwnedIr structural_;
   std::unique_ptr<FlashGpuStage> stage_;
+  std::optional<std::size_t> prefetchedLayer_;
+  std::future<ModelOwnedIr> prefetched_;
 };
 
 FlashPostSession::FlashPostSession(ov::Core& core, ov::RemoteContext context,
@@ -208,6 +247,7 @@ FlashPostSession::FlashPostSession(ov::Core& core, ov::RemoteContext context,
 FlashPostSession::~FlashPostSession() = default;
 FlashPostSession::FlashPostSession(FlashPostSession&&) noexcept = default;
 FlashPostSession& FlashPostSession::operator=(FlashPostSession&&) noexcept = default;
+void FlashPostSession::prefetchLayer(std::size_t layer) { impl_->prefetchLayer(layer); }
 void FlashPostSession::bindLayer(std::size_t layer) { impl_->bindLayer(layer); }
 void FlashPostSession::run(const FlashPostInputs& inputs, const ov::Tensor& output) {
   impl_->run(inputs, output);

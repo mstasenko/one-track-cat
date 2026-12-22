@@ -53,17 +53,21 @@ FlashTokenSession::FlashTokenSession(ov::RemoteContext context,
   windows_ = geometry_.windowCount();
   paddedWindows_ = ((windows_ + kFlashTokenSlabWindows - 1U) /
                     kFlashTokenSlabWindows) * kFlashTokenSlabWindows;
-  rootShape_ = {1U, paddedWindows_ * kFlashTokenWindowTokens,
-                kFlashTokenChannels};
+  slabCount_ = paddedWindows_ / kFlashTokenSlabWindows;
   slabShape_ = {1U, kFlashTokenSlabRows, kFlashTokenChannels};
 
-  root_ = flashDeviceTensor(context_, ov::element::bf16, rootShape_);
-  inputSlab_ = flashDeviceTensor(context_, ov::element::bf16, slabShape_);
+  slabs_.reserve(slabCount_);
+  slabHandles_.reserve(slabCount_);
+  for (std::size_t index = 0U; index < slabCount_; ++index) {
+    auto slab = flashDeviceTensor(context_, ov::element::bf16, slabShape_);
+    void* handle = validateRemoteRoot(slab, slabShape_, "token slab root");
+    require(std::find(slabHandles_.begin(), slabHandles_.end(), handle) ==
+                slabHandles_.end(),
+            "token slab roots must not alias");
+    slabs_.push_back(std::move(slab));
+    slabHandles_.push_back(handle);
+  }
   staging_.resize(kFlashTokenSlabRows * kFlashTokenChannels);
-  rootHandle_ = validateRemoteRoot(root_, rootShape_, "window-major root");
-  inputSlabHandle_ = validateRemoteRoot(inputSlab_, slabShape_, "input slab");
-  require(rootHandle_ != inputSlabHandle_,
-          "window-major root and input slab must not alias");
 }
 
 void FlashTokenSession::validateLoaded(const char* operation) const {
@@ -103,6 +107,16 @@ ov::Tensor FlashTokenSession::roi(const ov::Tensor& root,
                                          kFlashTokenChannels});
 }
 
+std::size_t FlashTokenSession::slabIndexFor(std::size_t windowStart,
+                                           std::size_t windowCount) const {
+  require(windowStart % kFlashTokenSlabWindows == 0U,
+          "token slab start must align to 32 windows");
+  (void)validWords(windowStart, windowCount);
+  const auto index = windowStart / kFlashTokenSlabWindows;
+  require(index < slabs_.size(), "token slab index exceeds allocated slabs");
+  return index;
+}
+
 std::size_t FlashTokenSession::validWords(std::size_t windowStart,
                                           std::size_t windowCount) const {
   return flashTokenSlabWords(geometry_, windowStart, windowCount);
@@ -129,16 +143,16 @@ void FlashTokenSession::load(FlashBf16ConstBuffer canonical,
          start += kFlashTokenSlabWindows) {
       const auto count = std::min(kFlashTokenSlabWindows, windows_ - start);
       (void)validWords(start, count);
-      // The terminal range is shorter than a full graph slab.  Uploading the
-      // entire zeroed staging slab makes the padded root deterministic, so a
-      // later full-slab inputSlab() read cannot expose a previous layer tail.
-      std::fill(staging_.begin(), staging_.end(), std::uint16_t{0});
-      flashCombineTokenSlab(geometry_, canonical, condition, start, count,
-                            {staging_.data(), staging_.size()});
+      // The terminal range is shorter than a full graph slab.  Zeroing the
+      // staging tail inside flashCombineTokenSlabIntoStaging makes the padded
+      // root deterministic so a later full-slab inputSlab() read cannot expose
+      // a previous layer tail.
+      flashCombineTokenSlabIntoStaging(geometry_, canonical, condition, start,
+                                       count,
+                                       {staging_.data(), staging_.size()});
       ov::Tensor host(ov::element::bf16,
                       slabShape_, staging_.data());
-      host.copy_to(roi(root_, start * kFlashTokenWindowTokens,
-                       kFlashTokenSlabRows));
+      host.copy_to(slabs_.at(start / kFlashTokenSlabWindows));
     }
     loaded_ = true;
   } catch (...) {
@@ -152,32 +166,29 @@ void FlashTokenSession::load(FlashBf16ConstBuffer canonical,
 const ov::Tensor& FlashTokenSession::inputSlab(std::size_t windowStart,
                                                std::size_t windowCount) {
   validateLoaded("inputSlab");
-  (void)validWords(windowStart, windowCount);
-  try {
-    roi(root_, windowStart * kFlashTokenWindowTokens,
-        kFlashTokenSlabRows).copy_to(inputSlab_);
-    return inputSlab_;
-  } catch (...) {
-    loaded_ = false;
-    passComplete_ = false;
-    throw;
-  }
+  return slabs_.at(slabIndexFor(windowStart, windowCount));
 }
 
 void FlashTokenSession::commit(std::size_t windowStart,
                                std::size_t windowCount,
-                               const ov::Tensor& postOutputRoot) {
+                               ov::Tensor& postOutputRoot) {
   validateLoaded("commit");
   require(windowStart == nextCommit_, "post commits must be sequential");
+  const auto index = slabIndexFor(windowStart, windowCount);
   const auto valid = validWords(windowStart, windowCount) /
                      kFlashTokenChannels;
   const auto outputHandle = validateRemoteRoot(
       postOutputRoot, slabShape_, "post output root");
-  require(outputHandle != rootHandle_ && outputHandle != inputSlabHandle_,
+  require(std::find(slabHandles_.begin(), slabHandles_.end(), outputHandle) ==
+              slabHandles_.end(),
           "post output root must not alias session roots");
   try {
-    roi(postOutputRoot, 0U, valid).copy_to(
-        roi(root_, windowStart * kFlashTokenWindowTokens, valid));
+    if (valid == kFlashTokenSlabRows) {
+      std::swap(slabs_.at(index), postOutputRoot);
+      slabHandles_.at(index) = outputHandle;
+    } else {
+      roi(postOutputRoot, 0U, valid).copy_to(roi(slabs_.at(index), 0U, valid));
+    }
     nextCommit_ = windowStart + windowCount;
     if (nextCommit_ == windows_) {
       nextCommit_ = 0U;
@@ -206,7 +217,7 @@ void FlashTokenSession::read(FlashBf16Buffer canonical) {
       const auto valid = count * kFlashTokenWindowTokens;
       ov::Tensor host(ov::element::bf16,
                       {1U, valid, kFlashTokenChannels}, staging_.data());
-      roi(root_, start * kFlashTokenWindowTokens, valid).copy_to(host);
+      roi(slabs_.at(start / kFlashTokenSlabWindows), 0U, valid).copy_to(host);
       flashScatterTokenSlab(geometry_, {staging_.data(), staging_.size()}, start,
                             count, canonical);
     }

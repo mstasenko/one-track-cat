@@ -222,4 +222,15 @@ describe('AI input crop graph', () => {
     ]))
     expect(upscaleWorker?.args).not.toContain('/input/source.mp4')
   })
+
+  it('probes hardware decode only for sources referenced by timeline segments', async () => {
+    upscalePipeline.integratedDecodeDevice.mockResolvedValue('/dev/dri/renderD128')
+    const base = request({ width: 1280, height: 720, fps: 30, fit: 'contain' })
+    const unusedMeta = { ...base.sources[0]?.metadata, path: '/unused-broken.mkv', videoCodec: 'mpeg2video' }
+    await exportVideo({
+      ...base,
+      sources: [...base.sources, { id: 'unused', metadata: unusedMeta as ExportRequest['sources'][number]['metadata'] }]
+    })
+    expect(upscalePipeline.integratedDecodeDevice).toHaveBeenCalledWith([base.sources[0]?.metadata])
+  })
 })

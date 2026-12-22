@@ -338,47 +338,10 @@ void checkCancellation(const std::filesystem::path& path) {
 // Take ownership so unchanged geometry can pass through without a second RGB copy.
 upscale::RgbFrame resizeRgb(upscale::RgbFrame source, int outputWidth, int outputHeight) {
   if (source.width == outputWidth && source.height == outputHeight) return source;
-  upscale::RgbFrame result{
+  return upscale::RgbFrame{
       outputWidth, outputHeight,
-      std::vector<std::uint8_t>(static_cast<std::size_t>(outputWidth) *
-                                static_cast<std::size_t>(outputHeight) * 3U)};
-  // Horizontal coordinates repeat for every row. Precompute them once while
-  // preserving the original double arithmetic and rounding exactly.
-  struct Column { int first, second; double fraction; };
-  std::vector<Column> columns(static_cast<std::size_t>(outputWidth));
-  for (int x = 0; x < outputWidth; ++x) {
-    const double sourceX = (static_cast<double>(x) + 0.5) * source.width /
-                               static_cast<double>(outputWidth) - 0.5;
-    const int x0 = std::clamp(static_cast<int>(std::floor(sourceX)), 0, source.width - 1);
-    columns[x] = {x0, std::clamp(x0 + 1, 0, source.width - 1),
-                  std::clamp(sourceX - x0, 0.0, 1.0)};
-  }
-  for (int y = 0; y < outputHeight; ++y) {
-    const double sourceY = (static_cast<double>(y) + 0.5) * source.height /
-                               static_cast<double>(outputHeight) - 0.5;
-    const int y0 = std::clamp(static_cast<int>(std::floor(sourceY)), 0, source.height - 1);
-    const int y1 = std::clamp(y0 + 1, 0, source.height - 1);
-    const double fy = std::clamp(sourceY - y0, 0.0, 1.0);
-    for (int x = 0; x < outputWidth; ++x) {
-      const auto& column = columns[x];
-      const int x0 = column.first, x1 = column.second;
-      const double fx = column.fraction;
-      const auto destination = (static_cast<std::size_t>(y) * outputWidth + x) * 3U;
-      const auto a = (static_cast<std::size_t>(y0) * source.width + x0) * 3U;
-      const auto b = (static_cast<std::size_t>(y0) * source.width + x1) * 3U;
-      const auto c = (static_cast<std::size_t>(y1) * source.width + x0) * 3U;
-      const auto d = (static_cast<std::size_t>(y1) * source.width + x1) * 3U;
-      for (int channel = 0; channel < 3; ++channel) {
-        const double top = source.pixels[a + channel] * (1.0 - fx) +
-                           source.pixels[b + channel] * fx;
-        const double bottom = source.pixels[c + channel] * (1.0 - fx) +
-                              source.pixels[d + channel] * fx;
-        result.pixels[destination + channel] = static_cast<std::uint8_t>(
-            std::clamp(std::lround(top * (1.0 - fy) + bottom * fy), 0L, 255L));
-      }
-    }
-  }
-  return result;
+      upscale::resizeRgbExact(source.width, source.height, source.pixels,
+                              outputWidth, outputHeight)};
 }
 
 std::vector<std::uint8_t> sceneSample(const upscale::RgbFrame& frame) {
@@ -496,8 +459,9 @@ class RifeSession final {
     compiled_.reset();
   }
 
-  upscale::RgbFrame infer(const upscale::RgbFrame& first, const upscale::RgbFrame& second,
-                    float timestep) {
+  std::shared_ptr<upscale::RgbFrame> inferPooled(const upscale::RgbFrame& first,
+                                                 const upscale::RgbFrame& second,
+                                                 float timestep) {
     if (first.width != second.width || first.height != second.height)
       throw std::runtime_error("RIFE input dimensions differ");
     const int fixedHeight = staticDimension(inputShape_, 2);
@@ -510,6 +474,9 @@ class RifeSession final {
                           static_cast<std::size_t>(tensorWidth)};
     ensureCompiled();
     if (!request_) request_.emplace(compiled_->create_infer_request());
+    const auto expectedBytes = checkedFrameBytes(first.width, first.height, "RIFE output");
+    std::vector<std::uint8_t> leased;
+    bool outputBound = false;
     if (gpuFast_) {
       if (first.width != tensorWidth || first.height != tensorHeight)
         throw std::runtime_error("RIFE RGB input dimensions differ from the compiled model");
@@ -520,6 +487,22 @@ class RifeSession final {
       ov::Tensor step(ov::element::f32, {});
       step.data<float>()[0] = timestep;
       request_->set_input_tensor(2U, step);
+      if (bindOutputPool_) {
+        if (!outputPool_ || outputPool_->bytes() != expectedBytes)
+          outputPool_ = std::make_shared<FrameBufferPool>(expectedBytes, 4U);
+        leased = outputPool_->acquire();
+        try {
+          request_->set_output_tensor(0U, ov::Tensor(ov::element::u8, rgbShape, leased.data()));
+          outputBound = true;
+        } catch (const std::exception&) {
+          bindOutputPool_ = false;
+          outputPool_->release(std::move(leased));
+          request_.emplace(compiled_->create_infer_request());
+          request_->set_input_tensor(0U, ov::Tensor(ov::element::u8, rgbShape, const_cast<std::uint8_t*>(first.pixels.data())));
+          request_->set_input_tensor(1U, ov::Tensor(ov::element::u8, rgbShape, const_cast<std::uint8_t*>(second.pixels.data())));
+          request_->set_input_tensor(2U, step);
+        }
+      }
     } else {
       ov::Tensor input(ov::element::f32, shape);
       auto* destination = input.data<float>();
@@ -530,29 +513,48 @@ class RifeSession final {
       std::fill(destination + 6U * plane, destination + 7U * plane, timestep);
       request_->set_input_tensor(0U, input);
     }
-    request_->infer();
+    try {
+      request_->infer();
+    } catch (...) {
+      if (outputBound && outputPool_) outputPool_->release(std::move(leased));
+      throw;
+    }
     const auto output = request_->get_output_tensor(0U);
     const auto outputShape = output.get_shape();
     if (gpuFast_) {
       const auto finite = request_->get_output_tensor(1U);
       if (finite.get_element_type() != ov::element::boolean ||
           finite.get_shape() != ov::Shape{1U, 3U, static_cast<std::size_t>(first.height)} ||
-          std::memchr(finite.data<const char>(), 0, finite.get_size()) != nullptr)
+          std::memchr(finite.data<const char>(), 0, finite.get_size()) != nullptr) {
+        if (outputBound && outputPool_) outputPool_->release(std::move(leased));
         throw std::runtime_error("RIFE output contains a non-finite value");
+      }
       if (output.get_element_type() != ov::element::u8 ||
           outputShape != ov::Shape{1U, static_cast<std::size_t>(first.height),
-                                  static_cast<std::size_t>(first.width), 3U})
+                                  static_cast<std::size_t>(first.width), 3U} ||
+          output.get_size() != expectedBytes) {
+        if (outputBound && outputPool_) outputPool_->release(std::move(leased));
         throw std::runtime_error("RIFE byte output does not preserve RGB dimensions");
+      }
       const auto* bytes = output.data<const std::uint8_t>();
-      return {first.width, first.height, {bytes, bytes + output.get_size()}};
+      if (outputBound && outputPool_) {
+        if (bytes != leased.data()) std::memcpy(leased.data(), bytes, expectedBytes);
+        auto* frame = new upscale::RgbFrame{first.width, first.height, std::move(leased)};
+        return std::shared_ptr<upscale::RgbFrame>(frame, [pool = outputPool_](upscale::RgbFrame* item) noexcept {
+          auto pixels = std::move(item->pixels);
+          delete item;
+          pool->release(std::move(pixels));
+        });
+      }
+      return std::make_shared<upscale::RgbFrame>(
+          upscale::RgbFrame{first.width, first.height, {bytes, bytes + expectedBytes}});
     }
     if (outputShape.size() != 4U || outputShape[0] != 1U || outputShape[1] != 3U ||
         outputShape[2] < static_cast<std::size_t>(first.height) ||
         outputShape[3] < static_cast<std::size_t>(first.width))
       throw std::runtime_error("RIFE output does not preserve RGB dimensions");
-    upscale::RgbFrame result{
-        first.width, first.height,
-        std::vector<std::uint8_t>(static_cast<std::size_t>(first.width) * first.height * 3U)};
+    auto result = std::make_shared<upscale::RgbFrame>(
+        upscale::RgbFrame{first.width, first.height, std::vector<std::uint8_t>(expectedBytes)});
     const auto* source = output.data<const float>();
     const auto outputPlane = outputShape[2] * outputShape[3];
     for (int y = 0; y < first.height; ++y) {
@@ -561,7 +563,7 @@ class RifeSession final {
         const auto destinationOffset =
             (static_cast<std::size_t>(y) * first.width + x) * 3U;
         for (int channel = 0; channel < 3; ++channel)
-          result.pixels[destinationOffset + channel] =
+          result->pixels[destinationOffset + channel] =
               floatToByte(source[static_cast<std::size_t>(channel) * outputPlane + pixel]);
       }
     }
@@ -616,6 +618,8 @@ class RifeSession final {
   std::shared_ptr<ov::Model> model_;
   ov::PartialShape inputShape_;
   bool gpuFast_ = false;
+  bool bindOutputPool_ = true;
+  std::shared_ptr<FrameBufferPool> outputPool_;
   std::optional<VerifiedKernelFiles> kernels_;
   std::optional<ov::CompiledModel> compiled_;
   std::optional<ov::InferRequest> request_;
@@ -765,11 +769,12 @@ class RifeRuntime final {
     if (session_) session_->suspend();
   }
 
-  upscale::RgbFrame infer(const upscale::RgbFrame& first, const upscale::RgbFrame& second, float timestep) {
+  std::shared_ptr<upscale::RgbFrame> infer(const upscale::RgbFrame& first,
+                                           const upscale::RgbFrame& second, float timestep) {
     checkCancellation(cancelFile_);
     if (!session_ && !activate(first.width, first.height))
       throw std::runtime_error("could not compile RIFE on any requested device");
-    auto result = session_->infer(first, second, timestep);
+    auto result = session_->inferPooled(first, second, timestep);
     checkCancellation(cancelFile_);
     return result;
   }
@@ -868,7 +873,7 @@ bool mayRetryRife(const Options& options) {
 const upscale::RgbFrame* processBaseFrame(const upscale::RgbFrame& first,
                                            const upscale::RgbFrame& second, double alpha,
                                            bool allowRife, RifeRuntime* rife,
-                                           upscale::RgbFrame& generated) {
+                                           std::shared_ptr<upscale::RgbFrame>& generated) {
   if (alpha <= kTimeEpsilon || alpha >= 1.0 - kTimeEpsilon || !allowRife)
     // Keep exact half-frame ties stable despite timestamp subtraction roundoff.
     return alpha < 0.5 - kTimeEpsilon ? &first : &second;
@@ -876,7 +881,7 @@ const upscale::RgbFrame* processBaseFrame(const upscale::RgbFrame& first,
   if (identicalFrames(first, second)) return &first;
   // The caller writes the selected frame before advancing the two-frame window.
   generated = rife->infer(first, second, static_cast<float>(alpha));
-  return &generated;
+  return generated.get();
 }
 
 class ProgressReporter final {
@@ -974,6 +979,8 @@ int main(int argc, char** argv) {
       const auto flashContext = core->get_default_context(flashDevice);
       const auto gpuBytes = core->get_property(flashDevice, "GPU_DEVICE_TOTAL_MEM_SIZE").as<std::uint64_t>();
       const bool useHostTileHistory = needRife && gpuBytes < (16ULL << 30U);
+      const bool keepDecoderAliveWithinCall = !rife;
+      const std::size_t maxParentBatch = (needFlash && needRife && gpuBytes >= (12ULL << 30U)) ? 2U : 1U;
       input = std::make_unique<InputReader>(InputReader{
           options, static_cast<std::size_t>(requiredSourceFrames), 0U, {}});
       auto reader = [inputPtr = input.get()]() -> std::optional<SourceFrame> {
@@ -988,13 +995,14 @@ int main(int argc, char** argv) {
       if (ranges.empty()) ranges.emplace_back(0U, requiredSourceFrames);
       auto progress = std::make_shared<ProgressReporter>(std::cerr, options.cancelFile);
       spatial = std::make_unique<SpatialRangeReader>(std::move(ranges), std::move(reader),
-          [&, flashContext, beforeGpu, useHostTileHistory, progress](SpatialRange range, SpatialRangeReader::Reader source) {
+          [&, flashContext, beforeGpu, useHostTileHistory, keepDecoderAliveWithinCall, maxParentBatch, progress](SpatialRange range, SpatialRangeReader::Reader source) {
             auto report = [range, requiredSourceFrames, progress](double fraction) {
               (*progress)((range.first + fraction * (range.second - range.first)) / requiredSourceFrames);
             };
             auto controller = std::make_shared<FlashVideoController>(
                 *core, flashContext, options.models, options.scratch, options.mode,
-                range.second - range.first, std::move(source), beforeGpu, std::move(report), useHostTileHistory);
+                range.second - range.first, std::move(source), beforeGpu, std::move(report),
+                useHostTileHistory, keepDecoderAliveWithinCall, maxParentBatch);
             return [controller]() { return controller->next(); };
           });
     } else {
@@ -1031,7 +1039,7 @@ int main(int argc, char** argv) {
       window.ensureRight(timestamp);
       if (!window.left) throw std::runtime_error("source frame window is empty");
 
-      RgbFrame generated;
+      std::shared_ptr<RgbFrame> generated;
       const RgbFrame* outputFrame = nullptr;
       if (!window.right) {
         outputFrame = &window.left->frame;
@@ -1064,7 +1072,7 @@ int main(int argc, char** argv) {
       // Alias retained source frames so the bounded writer can overlap encoding
       // with inference without copying RGB bytes or outliving their owner.
       std::shared_ptr<const RgbFrame> output;
-      if (outputFrame == &generated) output = std::make_shared<RgbFrame>(std::move(generated));
+      if (generated && outputFrame == generated.get()) output = std::move(generated);
       else {
         const auto& owner = outputFrame == &window.left->frame ? window.left : window.right;
         output = {owner, outputFrame};

@@ -44,9 +44,13 @@ describe('face cache cleanup', () => {
   it('clears all known preview/detection files and keeps unrelated files', async () => {
     const known = [
       'preview.mp4', 'preview.json', 'preview-0-300.mp4', 'preview-0-300.json',
-      'preview-any-range.mp4', 'preview-any-range.json', 'detections.cache', 'detections.cache.json'
+      'preview-300-600.mp4', 'preview-300-600.json', 'preview-old.mp4', 'preview-old.json',
+      'preview-any-range.mp4', 'preview-family.mp4', 'preview-family.json',
+      'detections.cache', 'detections.cache.json'
     ]
-    const preserved = ['source.mp4', 'project.json', 'preview.mp4.tmp', 'detections.cache.tmp']
+    const preserved = [
+      'source.mp4', 'project.json', 'preview.mp4.tmp', 'detections.cache.tmp'
+    ]
     for (const name of [...known, ...preserved]) await writeFile(join(cacheDirectory, name), name)
 
     await clearFaceCache()

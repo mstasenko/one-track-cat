@@ -231,9 +231,7 @@ export async function pruneProxyCache(
 ): Promise<void> {
   const entries = await readdir(directory, { withFileTypes: true })
   const files = (await Promise.all(entries
-    .filter((entry) => entry.isFile()
-      && entry.name.endsWith('.mp4')
-      && !entry.name.endsWith('.partial.mp4'))
+    .filter((entry) => entry.isFile() && proxyKeyPattern.test(entry.name))
     .map(async (entry) => {
       const path = join(directory, entry.name)
       const details = await stat(path)

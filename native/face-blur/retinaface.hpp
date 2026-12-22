@@ -44,6 +44,14 @@ class RetinaFaceDetector {
                                        const std::vector<Region>& regions,
                                        float scoreThreshold);
 
+  bool supportsAsyncSingleFrame() const noexcept;
+  std::size_t submitSingleFrame(const std::vector<std::uint8_t>& rgb, int width, int height);
+  std::vector<Detection> finishSingleFrame(std::size_t slot,
+                                           int width,
+                                           int height,
+                                           float scoreThreshold);
+  void cancelSingleFrame(std::size_t slot) noexcept;
+
  private:
   std::vector<Detection> detectUnclipped(const std::vector<std::uint8_t>& rgb,
                                          int width,

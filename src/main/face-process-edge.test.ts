@@ -56,6 +56,27 @@ describe('face process failure escalation', () => {
     expect(spawnOptions?.stdio[0]).toBe(children[0]?.stdout)
     expect(children[0]?.stdout.destroy).toHaveBeenCalledOnce()
     expect(children[1]?.stdin).toBeNull()
+    const encoderOptions = childProcessMock.spawn.mock.calls[2]?.[2] as { stdio: unknown[] } | undefined
+    if (process.platform === 'linux') {
+      expect(encoderOptions?.stdio[0]).toBe(children[1]?.stdout)
+      expect(children[1]?.stdout.destroy).toHaveBeenCalledOnce()
+    }
+    children.forEach((child) => {
+      child.exitCode = 0
+      child.emit('close', 0)
+    })
+    await expect(pending).resolves.toBeUndefined()
+  })
+
+  it('keeps elevated encoding pipelines out of direct writer descriptor handoff', async () => {
+    const children: FakeChild[] = []
+    spawnFakeChildren(children)
+    const pending = runFacePipeline([command(), { ...command(), elevated: true }, command()], 'elevated-no-direct-writer', 1, {
+      phase: 'encoding'
+    })
+    await Promise.resolve()
+    const encoderOptions = childProcessMock.spawn.mock.calls[2]?.[2] as { stdio: unknown[] } | undefined
+    expect(encoderOptions?.stdio[0]).toBe('pipe')
     children.forEach((child) => {
       child.exitCode = 0
       child.emit('close', 0)

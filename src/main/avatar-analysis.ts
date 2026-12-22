@@ -5,14 +5,21 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { app } from 'electron'
-import type { AvatarAiSpeechTrack, AvatarAnalysisResult, AvatarSpeechMode, AvatarSwearSpan, ExportRequest, SourceSegment } from '../types'
+import type { AvatarAiSpeechTrack, AvatarAnalysisResult, AvatarSpeechMode, AvatarSwearSpan, ExportRequest, HardwareLabel, SourceSegment } from '../types'
 import type { NarrationPhrase } from '../narration-transcript'
 import { segmentOutputDuration, segmentPlaybackRate, timelineDuration } from '../segment-time'
 import { audioTempoFilter } from './segment-audio'
 import { ffmpegPath } from './binaries'
-import { accessibleIntelDecodeDevice } from './export-encoder'
+import { accessibleIntelDecodeDevice, hardwareLabelForRenderNode } from './export-encoder'
 import { ffmpegEnvironment } from './ffmpeg-environment'
-import { AVATAR_MOTION_HEIGHT, AVATAR_MOTION_WIDTH, analyzeMotionStream } from './avatar-motion'
+import {
+  AVATAR_MOTION_HEIGHT,
+  AVATAR_MOTION_WIDTH,
+  collectMotionRawFrames,
+  finalizeMotionFrames,
+  mergeMotionChunks,
+  type MotionRawChunk
+} from './avatar-motion'
 import { analyzeSpeechStream } from './avatar-speech-stream'
 import { detectSwearSpansFromNarrationPhrases, mainNarrationSpans, mergeSwearSpans } from './avatar-profanity'
 import { defaultAvatarModelsRoot, findAvatarAiRuntimePack, getAvatarAiStatus, voiceSeparatorModelPath } from './avatar-models'
@@ -32,11 +39,24 @@ interface TimelinePart {
 }
 
 const analysisCache = new Map<string, AvatarAnalysisResult>()
+const motionCache = new Map<string, AvatarAnalysisResult['motion']>()
 let cacheGeneration = 0
 
 export function clearAvatarAnalysisCache(): void {
   cacheGeneration += 1
   analysisCache.clear()
+  motionCache.clear()
+}
+
+function motionCacheKey(request: ExportRequest, range: readonly [number, number], fps: number): string {
+  const hash = createHash('sha256')
+  hash.update(JSON.stringify({
+    range,
+    fps,
+    sources: request.sources.map((s) => ({ id: s.id, path: s.metadata.path, size: s.metadata.size, mtime: s.metadata.modifiedAt, dur: s.metadata.duration })),
+    segments: request.segments
+  }))
+  return hash.digest('hex')
 }
 
 function selectedParts(request: ExportRequest, start: number, end: number): TimelinePart[] {
@@ -162,8 +182,15 @@ export function buildAvatarMotionArgs(
   const hwaccelArgs = vaapiDevice
     ? ['-hwaccel', 'vaapi', '-hwaccel_device', vaapiDevice, '-hwaccel_output_format', 'vaapi']
     : []
-  // A single clip needs no common raster for concat. Scale only the frames fps keeps.
-  const lateScale = parts.length === 1 && parts[0]?.segment.kind !== 'freeze'
+  // Scale only kept frames for single clips or strictly homogeneous ordinary multi-cut sequences.
+  const firstMeta = request.sources.find((s) => s.id === parts[0]?.segment.sourceId)?.metadata
+  const lateScale = parts.length > 0 && Boolean(firstMeta) && parts.every((part) => {
+    if (part.segment.kind === 'freeze' || !firstMeta) return false
+    const meta = request.sources.find((s) => s.id === part.segment.sourceId)?.metadata
+    if (!meta) return false
+    return meta.width === firstMeta.width && meta.height === firstMeta.height &&
+      meta.fps === firstMeta.fps && meta.videoCodec === firstMeta.videoCodec
+  })
   for (const [order, part] of parts.entries()) {
     const duration = part.end - part.start
     const source = request.sources.find((s) => s.id === part.segment.sourceId)?.metadata
@@ -185,9 +212,10 @@ export function buildAvatarMotionArgs(
     inputCount += 1
   }
   const labels = parts.map((_, i) => `[mv${i}]`).join('')
+  const lateScaleSuffix = lateScale ? ',' + scale : ''
   filters.push(parts.length > 1
-    ? `${labels}concat=n=${parts.length}:v=1:a=0,fps=${fps.toFixed(4)},trim=end_frame=${totalFrames}[vout]`
-    : `${labels}fps=${fps.toFixed(4)},trim=end_frame=${totalFrames}${lateScale ? ',' + scale : ''}[vout]`)
+    ? `${labels}concat=n=${parts.length}:v=1:a=0,fps=${fps.toFixed(4)},trim=end_frame=${totalFrames}${lateScaleSuffix}[vout]`
+    : `${labels}fps=${fps.toFixed(4)},trim=end_frame=${totalFrames}${lateScaleSuffix}[vout]`)
   return [...args, '-filter_complex_threads', '2', '-filter_complex', filters.join(';'),
     '-map', '[vout]', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1']
 }
@@ -294,7 +322,21 @@ async function maybeRunAiSpeech(
   }).catch(() => undefined)
 }
 
-async function runMotionExtract(args: string[], fps: number, children: ChildProcess[]): Promise<AvatarAnalysisResult['motion']> {
+/** Parallel dual-VDBOX split is beneficial only on discrete Intel GPUs for spans >= 60 s. */
+export function motionSplitPlan(
+  range: readonly [number, number],
+  fps: number,
+  hardwareLabel: HardwareLabel | undefined
+): { mid: number; firstFrames: number; secondFrames: number } | null {
+  const [start, end] = range
+  if (hardwareLabel !== 'dGPU' || end - start < 60) return null
+  const totalFrames = Math.max(1, Math.round((end - start) * fps))
+  if (totalFrames < 2) return null
+  const firstFrames = Math.floor(totalFrames / 2)
+  return { mid: start + firstFrames / fps, firstFrames, secondFrames: totalFrames - firstFrames }
+}
+
+async function runMotionChunk(args: string[], maxFrames: number, children: ChildProcess[]): Promise<MotionRawChunk> {
   const executable = ffmpegPath()
   const child = spawn(executable, args, { stdio: ['ignore', 'pipe', 'pipe'], env: ffmpegEnvironment(executable) })
   children.push(child)
@@ -307,11 +349,37 @@ async function runMotionExtract(args: string[], fps: number, children: ChildProc
     child.once('close', resolve)
   })
   try {
-    const [motion, code] = await Promise.all([analyzeMotionStream(child.stdout, fps, MAX_MOTION_FRAMES), done])
+    const [rawChunk, code] = await Promise.all([collectMotionRawFrames(child.stdout, maxFrames), done])
     if (code !== 0) throw new Error(`Avatar motion analysis failed: ${stderr.trim() || `exit ${code}`}`)
-    return motion
+    return rawChunk
   } finally {
     killIfAlive(child)
+  }
+}
+
+async function runMotionExtract(args: string[], fps: number, children: ChildProcess[]): Promise<AvatarAnalysisResult['motion']> {
+  return finalizeMotionFrames((await runMotionChunk(args, MAX_MOTION_FRAMES, children)).rawFrames, fps)
+}
+
+async function runParallelVaapiMotion(
+  request: ExportRequest,
+  range: readonly [number, number],
+  fps: number,
+  vaapiDevice: string,
+  plan: { mid: number; firstFrames: number; secondFrames: number },
+  children: ChildProcess[]
+): Promise<AvatarAnalysisResult['motion'] | null> {
+  const localChildren: ChildProcess[] = []
+  try {
+    const [first, second] = await Promise.all([
+      runMotionChunk(buildAvatarMotionArgs(request, [range[0], plan.mid], fps, vaapiDevice), plan.firstFrames, localChildren),
+      runMotionChunk(buildAvatarMotionArgs(request, [plan.mid, range[1]], fps, vaapiDevice), plan.secondFrames, localChildren)
+    ]).finally(() => { children.push(...localChildren) })
+    if (first.rawFrames.length === 0 || second.rawFrames.length === 0) return null
+    return mergeMotionChunks(first, second, fps)
+  } catch {
+    localChildren.forEach(killIfAlive)
+    return null
   }
 }
 
@@ -323,6 +391,11 @@ async function runMotionExtractPreferred(
 ): Promise<AvatarAnalysisResult['motion']> {
   const vaapiDevice = await accessibleIntelDecodeDevice()
   if (vaapiDevice) {
+    const split = motionSplitPlan(range, fps, await hardwareLabelForRenderNode(vaapiDevice))
+    if (split) {
+      const merged = await runParallelVaapiMotion(request, range, fps, vaapiDevice, split, children)
+      if (merged) return merged
+    }
     try {
       const motion = await runMotionExtract(buildAvatarMotionArgs(request, range, fps, vaapiDevice), fps, children)
       if (motion.frames.length > 0) return motion
@@ -351,6 +424,8 @@ export async function analyzeAvatarTimeline(
   const span = end - start
   const maxFps = span > 120 ? 10 : 25
   const motionFps = Math.min(maxFps, Math.max(2, Math.floor(MAX_MOTION_FRAMES / Math.max(1, span))))
+  const motionKey = motionCacheKey(request, [start, end], motionFps)
+  const cachedMotion = motionCache.get(motionKey)
   const audioArgs = buildAvatarAudioArgs(request, [start, end])
   const hasNarration = activeNarrationOverlays(request, start, end).length > 0
   // Check AI runtime & model availability before allocating tmpfs PCM storage.
@@ -370,7 +445,7 @@ export async function analyzeAvatarTimeline(
     })()
     const [{ speechFrames, aiTrack }, motion, narrationSwears] = await Promise.all([
       speechAndAi,
-      runMotionExtractPreferred(request, [start, end], motionFps, children),
+      cachedMotion ? Promise.resolve(cachedMotion) : runMotionExtractPreferred(request, [start, end], motionFps, children),
       collectNarrationSwearSpans(request, start, end)
     ])
     const swearSpans = mergeSwearSpans([...mainNarrationSpans(narrationSwears, aiTrack), ...(aiTrack?.swearSpans ?? [])])
@@ -384,6 +459,13 @@ export async function analyzeAvatarTimeline(
       speechTier
     }
     if (generation === cacheGeneration) {
+      if (!cachedMotion) {
+        if (motionCache.size >= MAX_CACHE_ENTRIES) {
+          const oldestMotion = motionCache.keys().next().value
+          if (oldestMotion !== undefined) motionCache.delete(oldestMotion)
+        }
+        motionCache.set(motionKey, motion)
+      }
       if (analysisCache.size >= MAX_CACHE_ENTRIES) {
         const oldest = analysisCache.keys().next().value
         if (oldest !== undefined) analysisCache.delete(oldest)

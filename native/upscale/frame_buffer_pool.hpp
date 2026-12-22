@@ -19,9 +19,11 @@ class FrameBufferPool final {
  public:
   static constexpr std::size_t kSlots = 2U;
 
-  explicit FrameBufferPool(std::size_t bytes) : bytes_(bytes) {
-    if (bytes_ == 0U) throw std::invalid_argument("frame buffer pool requires nonzero bytes");
-    free_.reserve(kSlots);
+  explicit FrameBufferPool(std::size_t bytes, std::size_t maxSlots = kSlots)
+      : bytes_(bytes), maxSlots_(maxSlots) {
+    if (bytes_ == 0U || maxSlots_ == 0U)
+      throw std::invalid_argument("frame buffer pool requires nonzero bytes and slots");
+    free_.reserve(maxSlots_);
   }
 
   std::vector<std::uint8_t> acquire() {
@@ -42,7 +44,7 @@ class FrameBufferPool final {
     if (pixels.size() != bytes_) return;
     try {
       std::lock_guard lock(mutex_);
-      if (free_.size() < kSlots) free_.push_back(std::move(pixels));
+      if (free_.size() < maxSlots_) free_.push_back(std::move(pixels));
     } catch (...) {
       // A release runs from a shared_ptr deleter; failure must discard the
       // buffer rather than escape through destruction.
@@ -58,6 +60,7 @@ class FrameBufferPool final {
 
  private:
   const std::size_t bytes_;
+  const std::size_t maxSlots_;
   mutable std::mutex mutex_;
   std::vector<std::vector<std::uint8_t>> free_;
 };

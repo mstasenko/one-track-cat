@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import type { ExportRequest, ProjectCanvas } from '../types'
@@ -117,7 +118,7 @@ export function privilegedFacePipelineCommand(detector: FaceCommand, encoder: Fa
 /** The remux writer deliberately runs as the calling user, never under pkexec. */
 export function nutVideoRemuxCommand(output: string, executable = ffmpegPath()): FaceCommand {
   return { executable, args: [
-    '-hide_banner', '-y', '-f', 'nut', '-i', 'pipe:0', '-c:v', 'copy', '-an', '-movflags', '+faststart',
+    '-hide_banner', '-y', '-f', 'nut', '-i', 'pipe:0', '-c:v', 'copy', '-an',
     '-progress', 'pipe:1', '-nostats', output
   ] }
 }
@@ -145,6 +146,88 @@ function privilegedPipelineCommands(
     privilegedVideoEncoderCommand({ width, height, fps }, duration, renderNode, hardwareExecutable, 'nv12', undefined, bitrateTarget),
     nutVideoRemuxCommand(video, normalExecutable)
   ]
+}
+
+export function privilegedHybridVaapiCommand(
+  canvas: Pick<ProjectCanvas, 'fps'>,
+  inputArgs: string[],
+  filter: Pick<ExportFilter, 'graph' | 'videoLabel'>,
+  duration: number,
+  renderNode: string,
+  hardwareExecutable: string,
+  bitrateTarget: number
+): FaceCommand {
+  const candidateArgs = vaapiCodecs.flatMap((codec) => {
+    const probe = [hardwareExecutable, ...vaapiProbeArgs(renderNode, codec)]
+    const stream = [
+      hardwareExecutable, '-hide_banner', '-loglevel', 'error', '-filter_threads', '4', '-threads', '4',
+      '-init_hw_device', `vaapi=enc:${renderNode}`, '-filter_hw_device', 'enc',
+      ...inputArgs, '-filter_complex_threads', '4', '-filter_complex', filter.graph,
+      '-map', `[${filter.videoLabel}]`, '-an', '-r:v', String(canvas.fps), '-fps_mode:v', 'cfr',
+      ...vaapiCodecOutput(codec, bitrateTarget), '-t', String(duration), '-f', 'nut', 'pipe:1'
+    ]
+    return [String(probe.length), ...probe, String(stream.length), ...stream]
+  })
+  return {
+    executable: pkexecPath,
+    args: ['--disable-internal-agent', bashPath, '-o', 'pipefail', '-c', encoderProbeScript, '--', String(vaapiCodecs.length), ...candidateArgs],
+    elevated: true
+  }
+}
+
+export async function encodeWithPrivilegedHybridGpu(
+  request: ExportRequest,
+  hybridInputArgs: string[],
+  hybridFilter: Pick<ExportFilter, 'graph' | 'videoLabel'>,
+  audioInputArgs: string[],
+  audioFilter: Pick<ExportFilter, 'graph' | 'audioLabel'>,
+  directory: string,
+  output: string,
+  duration: number,
+  jobId: string,
+  renderNode: string
+): Promise<void> {
+  if (Buffer.byteLength(hybridFilter.graph, 'utf8') >= 32 * 1024) {
+    throw new Error('Hybrid privileged filter graph exceeds inline argument limit')
+  }
+  const executable = await vaapiFfmpegPath()
+  const audio = join(directory, 'gpu-audio.m4a')
+  const video = join(directory, 'gpu-video.mp4')
+  const hardwareLabel = await hardwareLabelForRenderNode(renderNode)
+  const commands: [FaceCommand, FaceCommand] = [
+    privilegedHybridVaapiCommand(
+      request.canvas, hybridInputArgs, hybridFilter, duration, renderNode, executable, exportBitrateTarget(request)
+    ),
+    nutVideoRemuxCommand(video, ffmpegPath())
+  ]
+  try {
+    await runFacePipeline(
+      commands,
+      jobId,
+      duration,
+      {
+        label: hardwareLabel ? `Encoding video using ${hardwareLabel}` : 'Encoding video', phase: 'encoding',
+        authorizationMessage: 'GPU video encoding authorization was denied, cancelled, or unavailable',
+        ...(hardwareLabel === undefined ? {} : { hardwareLabel })
+      }
+    )
+    const audioArgs = await prepareFfmpegArguments([
+      ...audioInputArgs, '-y', '-filter_complex_threads', '4', '-filter_complex', audioFilter.graph,
+      '-map', `[${audioFilter.audioLabel}]`, '-t', String(duration), '-vn', '-c:a', 'aac', '-b:a', '256k', audio
+    ], directory)
+    await jobs.run(ffmpegPath(), audioArgs, 'export', duration, jobId, '', { phase: 'finalizing', announce: false })
+    await jobs.run(
+      ffmpegPath(), muxVideoAudioArgs(video, audio, output),
+      'export', duration, jobId, '', { phase: 'finalizing', announce: false }
+    )
+  } catch (error) {
+    await Promise.all([
+      rm(video, { force: true }).catch(() => undefined),
+      rm(audio, { force: true }).catch(() => undefined),
+      rm(output, { force: true }).catch(() => undefined)
+    ])
+    throw error
+  }
 }
 
 export async function encodeWithPrivilegedGpu(

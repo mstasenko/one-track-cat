@@ -10,9 +10,9 @@
 
 namespace otc::upscale {
 
-// Owns one padded window-major BF16 root and one complete 4096-row BF16 graph
-// input slab.  The caller supplies/consumes GPU tensors; this class owns no
-// model, request, or host copy of the full token stream.
+// Owns padded window-major BF16 slabs (one 4096-row root per slab) so full
+// slabs can swap ownership with POST outputs instead of copying device roots.
+// This class owns no model, request, or host copy of the full token stream.
 class FlashTokenSession final {
  public:
   FlashTokenSession(ov::RemoteContext context, FlashTokenGeometry geometry);
@@ -27,15 +27,16 @@ class FlashTokenSession final {
   void load(FlashBf16ConstBuffer canonical,
             FlashBf16ConstBuffer condition);
 
-  // Read any validated range into the complete [1,4096,1536] input tensor.
-  // The source ROI is always a full slab; terminal padding was zeroed by load.
+  // Return the owning [1,4096,1536] input slab directly without copying.
   const ov::Tensor& inputSlab(std::size_t windowStart,
                               std::size_t windowCount);
 
   // Sequentially commit a POST slab.  postOutputRoot is a distinct same-
   // context USM_DEVICE BF16 [1,4096,1536] output root owned by the caller.
+  // Full slabs swap ownership in O(1); a short terminal slab copies only its
+  // valid prefix so trailing padding stays deterministically zeroed.
   void commit(std::size_t windowStart, std::size_t windowCount,
-              const ov::Tensor& postOutputRoot);
+              ov::Tensor& postOutputRoot);
 
   // Make the canonical root readable after a complete POST pass.  Repeated
   // reads are allowed, and the next commit pass starts again at slab zero.
@@ -51,6 +52,8 @@ class FlashTokenSession final {
                           const char* label) const;
   ov::Tensor roi(const ov::Tensor& root, std::size_t rowStart,
                  std::size_t rowCount) const;
+  std::size_t slabIndexFor(std::size_t windowStart,
+                           std::size_t windowCount) const;
   std::size_t validWords(std::size_t windowStart,
                          std::size_t windowCount) const;
 
@@ -59,13 +62,11 @@ class FlashTokenSession final {
   std::size_t tokens_ = 0U;
   std::size_t windows_ = 0U;
   std::size_t paddedWindows_ = 0U;
-  ov::Shape rootShape_;
+  std::size_t slabCount_ = 0U;
   ov::Shape slabShape_;
-  ov::Tensor root_;
-  ov::Tensor inputSlab_;
+  std::vector<ov::Tensor> slabs_;
+  std::vector<void*> slabHandles_;
   std::vector<std::uint16_t> staging_;
-  void* rootHandle_ = nullptr;
-  void* inputSlabHandle_ = nullptr;
   bool loaded_ = false;
   bool passComplete_ = false;
   std::size_t nextCommit_ = 0U;

@@ -8,7 +8,7 @@ import { isFacePreviewRendering } from './face-preview'
 import { hasActiveJobs } from './jobs'
 
 const cacheDirectoryName = 'face-preview'
-const previewFilePattern = /^preview.*\.(?:mp4|json)$/
+const previewFilePattern = /^preview(?:-[A-Za-z0-9_-]+)?\.(?:mp4|json)$/
 const detectionCacheFiles = new Set(['detections.cache', 'detections.cache.json'])
 const uuidPattern = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 const previewTemporaryPattern = new RegExp(`^preview(?:-[0-9]+-[0-9]+)?\\.(?:mp4|json)\\.${uuidPattern}\\.tmp$`)
@@ -59,7 +59,7 @@ async function cacheEntries(directory: string): Promise<CacheEntry[]> {
 }
 
 /**
- * Discard persisted face-preview media and detector rows for a new project.
+ * Discard persisted face-preview media and detector rows for a confirmed project reset.
  * Active face work owns these files until it finishes, so cleanup is deliberately a no-op
  * while a preview or face export is running.
  */

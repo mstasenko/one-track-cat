@@ -1,3 +1,4 @@
+import { avatarExpandedBox } from '@shared/avatar-types'
 import type { EditSession, ExportRequest, ImageOverlay, Overlay } from '@shared/types'
 import { renderTextBitmap } from './text-render'
 import { fitVideoRangeTransition } from '@shared/video-range-transition'
@@ -9,6 +10,7 @@ import {
   renderAvatarToWebm,
   type AvatarRenderProgress
 } from './avatar-overlay'
+import { renderDroneRoamToWebm } from './drone-roam-export'
 
 function loadedImage(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -41,29 +43,59 @@ async function prepareOverlay(
   overlay: Overlay,
   session: EditSession,
   materializeAvatars: boolean,
+  rasterizeVisuals: boolean,
   newlyRenderedAvatars: string[],
   avatarOptions?: { onProgress?: (progress: AvatarRenderProgress) => void; signal?: AbortSignal }
-): Promise<Overlay> {
-  if (overlay.type === 'audio') return overlay
+): Promise<Overlay[]> {
+  if (overlay.type === 'audio') return [overlay]
   if (overlay.type === 'avatar') {
-    if (!materializeAvatars) return overlay
+    if (!materializeAvatars) return [overlay]
     const speechMode = overlay.avatar.speechMode ?? 'ai'
     const key = avatarRenderKey(avatarTimelineKey(session, overlay.start, overlay.duration, speechMode), overlay)
     const reused = getAppliedAvatarPreview(overlay.id, key)
-    if (reused) return { ...overlay, renderedVideoPath: reused.path }
-    const renderedPath = await renderAvatarToWebm(overlay, session, avatarOptions)
-    newlyRenderedAvatars.push(renderedPath)
-    return { ...overlay, renderedVideoPath: renderedPath }
+    const expanded = avatarExpandedBox(overlay, overlay.avatar.neckwear)
+    let mainOverlay: Overlay
+    if (reused) {
+      mainOverlay = { ...overlay, ...expanded, renderedVideoPath: reused.path }
+    } else {
+      const renderedPath = await renderAvatarToWebm(overlay, session, avatarOptions)
+      newlyRenderedAvatars.push(renderedPath)
+      mainOverlay = { ...overlay, ...expanded, renderedVideoPath: renderedPath }
+    }
+    const roam = await renderDroneRoamToWebm(overlay, session, avatarOptions)
+    if (!roam) return [mainOverlay]
+    newlyRenderedAvatars.push(roam.path)
+    return [mainOverlay, {
+      ...overlay,
+      id: `${overlay.id}-drone`,
+      name: `${overlay.name} Drone`,
+      avatar: { ...overlay.avatar, neckwear: 'none' },
+      start: roam.start,
+      duration: roam.duration,
+      x: roam.x,
+      y: roam.y,
+      width: roam.width,
+      height: roam.height,
+      zIndex: overlay.zIndex + 1,
+      animation: 'none',
+      renderedVideoPath: roam.path
+    }]
   }
+  if (!rasterizeVisuals) return [overlay]
   if (overlay.type === 'text') {
-    return {
+    return [{
       ...overlay,
       renderedTextBitmap: await renderTextBitmap(overlay, session.canvas.width, session.canvas.height)
-    }
+    }]
   }
-  return isSvgImage(overlay)
+  return [isSvgImage(overlay)
     ? { ...overlay, renderedImageDataUrl: await renderSvg(overlay) }
-    : overlay
+    : overlay]
+}
+
+function overlayInPreviewRange(overlay: Overlay, previewRange: readonly [number, number] | undefined): boolean {
+  if (!previewRange || overlay.type === 'audio') return true
+  return overlay.start + overlay.duration > previewRange[0] && overlay.start < previewRange[1]
 }
 
 export async function prepareExportRequest(
@@ -71,11 +103,14 @@ export async function prepareExportRequest(
   outputPath: string,
   options: {
     materializeAvatars?: boolean
+    rasterizeVisuals?: boolean
+    previewRange?: readonly [number, number]
     onAvatarProgress?: (progress: AvatarRenderProgress) => void
     signal?: AbortSignal
   } = {}
 ): Promise<ExportRequest> {
   const materializeAvatars = options.materializeAvatars ?? false
+  const rasterizeVisuals = options.rasterizeVisuals ?? true
   const avatarOptions = options.onAvatarProgress || options.signal
     ? { onProgress: options.onAvatarProgress, signal: options.signal }
     : undefined
@@ -84,8 +119,8 @@ export async function prepareExportRequest(
   try {
     // Rasterize one overlay at a time to avoid keeping many full-size canvases live together.
     for (const overlay of session.overlays) {
-      if (narrationSubtitleVisible(overlay, session.overlays)) {
-        overlays.push(await prepareOverlay(overlay, session, materializeAvatars, newlyRenderedAvatars, avatarOptions))
+      if (narrationSubtitleVisible(overlay, session.overlays) && overlayInPreviewRange(overlay, options.previewRange)) {
+        overlays.push(...await prepareOverlay(overlay, session, materializeAvatars, rasterizeVisuals, newlyRenderedAvatars, avatarOptions))
       }
     }
   } catch (error) {

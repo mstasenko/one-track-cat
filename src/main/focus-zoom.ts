@@ -4,6 +4,7 @@ import {
   focusZoomTransitionDuration,
   smoothstepExpression
 } from '../focus-zoom'
+import { timelineDuration } from '../segment-time'
 import type { ExportRequest, FocusZoomEffect } from '../types'
 
 function seconds(value: number): string {
@@ -15,10 +16,9 @@ function expression(value: string): string {
   return value.replaceAll(',', '\\,')
 }
 
-function focusZoomExpression(request: ExportRequest): { zoom: string; x: string; y: string } | null {
-  const effects = (request.focusZooms ?? []).filter((effect) => effect.mode !== 'circle')
+function focusZoomExpression(effects: readonly FocusZoomEffect[], fps: number, timeOffset = 0): { zoom: string; x: string; y: string } | null {
   if (effects.length === 0) return null
-  const time = `on/${request.canvas.fps}`
+  const time = timeOffset > 0 ? `((on/${fps})+${seconds(timeOffset)})` : `on/${fps}`
   let zoom = '1'
   let x = '0'
   let y = '0'
@@ -35,6 +35,76 @@ function focusZoomExpression(request: ExportRequest): { zoom: string; x: string;
     y = `if(${active},max(0,min(ih-ih/zoom,${effect.focusY}*ih-ih/(2*zoom))),${y})`
   }
   return { zoom, x, y }
+}
+
+interface ZoomInterval {
+  startFrame: number
+  endFrame: number
+  effects: FocusZoomEffect[]
+}
+
+function mergeZoomIntervals(effects: readonly FocusZoomEffect[], totalFrames: number, fps: number): ZoomInterval[] {
+  const sorted = [...effects].sort((left, right) => left.start - right.start)
+  const merged: ZoomInterval[] = []
+  for (const effect of sorted) {
+    const startFrame = Math.max(0, Math.min(totalFrames, Math.floor(effect.start * fps)))
+    const endFrame = Math.max(startFrame, Math.min(totalFrames, Math.ceil((effect.start + effect.duration) * fps)))
+    if (endFrame <= startFrame) continue
+    const last = merged[merged.length - 1]
+    if (last && startFrame <= last.endFrame) {
+      last.endFrame = Math.max(last.endFrame, endFrame)
+      last.effects.push(effect)
+    } else {
+      merged.push({ startFrame, endFrame, effects: [effect] })
+    }
+  }
+  return merged
+}
+
+function addSparseFocusZoomFilters(
+  filters: string[], input: string, effects: readonly FocusZoomEffect[], request: ExportRequest
+): string {
+  const { width, height, fps } = request.canvas
+  const totalDuration = timelineDuration(request.segments)
+  const totalFrames = Math.max(1, Math.round(totalDuration * fps))
+  const intervals = mergeZoomIntervals(effects, totalFrames, fps)
+  if (intervals.length === 0) return input
+  const first = intervals[0]
+  if (intervals.length === 1 && first?.startFrame === 0 && first.endFrame >= totalFrames) {
+    const expr = focusZoomExpression(first.effects, fps)
+    if (!expr) return input
+    filters.push(`[${input}]zoompan=z='${expr.zoom}':x='${expr.x}':y='${expr.y}':d=1:s=${width}x${height}:fps=${fps}[camera]`)
+    return 'camera'
+  }
+  const pieces: { startFrame: number; endFrame?: number; effects?: FocusZoomEffect[] }[] = []
+  let cursor = 0
+  for (const interval of intervals) {
+    if (interval.startFrame > cursor) pieces.push({ startFrame: cursor, endFrame: interval.startFrame })
+    pieces.push(interval)
+    cursor = interval.endFrame
+  }
+  if (cursor < totalFrames) pieces.push({ startFrame: cursor })
+  const splitLabels = pieces.map((_, i) => `[zsplit${i}]`)
+  filters.push(`[${input}]split=${pieces.length}${splitLabels.join('')}`)
+  const concatLabels = pieces.map((piece, i) => {
+    const trim = piece.endFrame === undefined
+      ? `trim=start_frame=${piece.startFrame}`
+      : `trim=start_frame=${piece.startFrame}:end_frame=${piece.endFrame}`
+    const out = `[zseg${i}]`
+    if (!piece.effects) {
+      filters.push(`[zsplit${i}]${trim},setpts=PTS-STARTPTS,settb=AVTB${out}`)
+      return out
+    }
+    const expr = focusZoomExpression(piece.effects, fps, piece.startFrame / fps)
+    if (!expr) {
+      filters.push(`[zsplit${i}]${trim},setpts=PTS-STARTPTS,settb=AVTB${out}`)
+      return out
+    }
+    filters.push(`[zsplit${i}]${trim},setpts=PTS-STARTPTS,zoompan=z='${expr.zoom}':x='${expr.x}':y='${expr.y}':d=1:s=${width}x${height}:fps=${fps},setpts=PTS-STARTPTS,settb=AVTB${out}`)
+    return out
+  })
+  filters.push(`${concatLabels.join('')}concat=n=${pieces.length}:v=1:a=0[camera]`)
+  return 'camera'
 }
 
 function focusZoomOpacityExpression(effect: Pick<FocusZoomEffect, 'start' | 'duration' | 'transitionDuration'>): string {
@@ -74,14 +144,13 @@ function circleRingFilter(effect: FocusZoomEffect, request: ExportRequest, index
   const drawProgress = smoothstepExpression(`(T-${seconds(effect.start)})/${seconds(circleDrawDuration(effect))}`)
   const arc = `lte(${angle},${drawProgress}*2*PI)`
   const active = `between(T,${seconds(effect.start)},${seconds(effect.start + effect.duration)})`
-  const redStroke = `${active}*${redRing}*${arc}`
-  const blackStroke = `${active}*${blackRing}*${arc}`
   const opacity = focusZoomOpacityExpression(effect)
-  const ringAlpha = `min(1,${redStroke}+${blackStroke})*255*${opacity}`
+  // Guard the expensive atan2/smoothstep/opacity work behind ring membership.
+  const ringAlpha = `if(${redRing}+${blackRing},if(${active}*${arc},255*${opacity},0),0)`
 
   // The overlay contains only the animated outline. Its interior and exterior stay transparent,
   // so circle mode never crops, magnifies, or replaces the original footage.
-  const red = `if(${redStroke},255,0)`
+  const red = `if(${redRing},if(${active}*${arc},255,0),0)`
   const geq = `format=rgba,geq=r='${expression(red)}':g='0':b='0':a='${expression(ringAlpha)}'`
   const ringDuration = seconds(effect.duration)
   return {
@@ -103,13 +172,8 @@ function addCircleFocusZoomFilter(filters: string[], inputLabel: string, effect:
 }
 
 export function addFocusZoomFilters(filters: string[], request: ExportRequest, input = 'basev'): string {
-  const frame = focusZoomExpression(request)
-  let current = input
-  if (frame) {
-    const { width, height, fps } = request.canvas
-    filters.push(`[${current}]zoompan=z='${frame.zoom}':x='${frame.x}':y='${frame.y}':d=1:s=${width}x${height}:fps=${fps}[camera]`)
-    current = 'camera'
-  }
+  const frameEffects = (request.focusZooms ?? []).filter((effect) => effect.mode !== 'circle')
+  let current = frameEffects.length > 0 ? addSparseFocusZoomFilters(filters, input, frameEffects, request) : input
   for (const [index, effect] of (request.focusZooms ?? []).entries()) {
     if (effect.mode !== 'circle') continue
     current = addCircleFocusZoomFilter(filters, current, effect, request, index)

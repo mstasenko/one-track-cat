@@ -25,21 +25,27 @@ struct DecoderStage final {
   // retire. Learned banks (including child spans) are uploaded synchronously.
   ModelOwnedIr owner;
   std::unique_ptr<FlashGpuStage> gpu;
+  std::unique_ptr<FlashGpuStage> combinedCheck;
 
   template<class Bindings>
   DecoderStage(ov::Core& core, const ov::RemoteContext& context,
                const std::filesystem::path& assets,
                const ModelAssetPin& xml, const ModelAssetPin& bin,
                const Bindings& bindings, FlashDecoderRole role,
-               FlashOutputCheck check)
+               FlashOutputCheck check, bool combineOutputCheck = false)
       : owner(readModelIr(assets, xml, bin, flashWeightSpans(bindings))) {
     const ov::Tensor bytes(ov::element::u8, {owner.binBytes()}, owner.binData());
     auto model = core.read_model(owner.xml(), bytes);
     validateFlashDecoderModel(*model, role, 2176, 3840);
     gpu = std::make_unique<FlashGpuStage>(core, context, model,
         flashStageWeights(bindings), FlashPrecision::pluginDefault, std::string{},
-        std::vector<std::string>{}, check);
+        std::vector<std::string>{}, combineOutputCheck ? FlashOutputCheck::none : check);
     gpu->bind(owner);
+    if (combineOutputCheck) {
+      combinedCheck = std::make_unique<FlashGpuStage>(core, context,
+          makeFlashBf16OutputCheck(*model), std::vector<FlashStageWeight>{},
+          FlashPrecision::pluginDefault, std::string{}, std::vector<std::string>{"finite"});
+    }
   }
 };
 
@@ -102,7 +108,7 @@ class FlashDecoderSession::Impl final {
     checkRoom(core, "after front compilation");
     grow_ = std::make_unique<DecoderStage>(core, context_, assets,
         kFlashDecoderGrowXml, kFlashDecoderGrowBin, kFlashDecoderGrowWeights,
-        FlashDecoderRole::grow, FlashOutputCheck::bf16);
+        FlashDecoderRole::grow, FlashOutputCheck::none, true);
     checkRoom(core, "after growth compilation");
     // The only frame readback is validated in its original BF16 domain by
     // normalizeAndScatterFlashDecoderTile, so no redundant GPU checker.
@@ -141,13 +147,57 @@ class FlashDecoderSession::Impl final {
       growthBanks_[i] = upload(grow_->owner, kFlashDecoderGrowChildSpans[i], {256, 256, 1, 1});
       frameBanks_[i] = upload(frame_->owner, kFlashDecoderFrameChildSpans[i], {128, 128, 1, 1});
     }
-    for (auto& frame : frames_) frame.resize(3 * height_ * width_);
   }
 
   void run(const ov::Tensor& packed, const FrameConsumer& consume, const Progress& progress) {
     if (failed_) throw std::logic_error("FlashVSR+ decoder stream has failed");
+    if (!consume) throw std::logic_error("FlashVSR+ decoder consumer or parent count differs");
+    for (auto& frame : frames_) frame.resize(3 * height_ * width_);
+    runParents(
+        packed,
+        [&](std::size_t slot, std::size_t lane) {
+          normalizeAndScatterFlashDecoderTile(
+              static_cast<const std::uint16_t*>(hostRaw_.data()), hostRaw_.get_size(),
+              lane, height_, width_, frames_[slot].data(), frames_[slot].size());
+        },
+        [&](std::size_t index, std::size_t slot) {
+          consume(index, frames_[slot].data(), frames_[slot].size());
+        },
+        progress);
+  }
+
+  void runRgb8(const ov::Tensor& packed, const Rgb8FrameConsumer& consume, const Progress& progress) {
+    if (failed_) throw std::logic_error("FlashVSR+ decoder stream has failed");
+    if (!consume) throw std::logic_error("FlashVSR+ decoder consumer or parent count differs");
+    for (auto& frame : framesRgb8_) frame.resize(3 * height_ * width_);
+    runParents(
+        packed,
+        [&](std::size_t slot, std::size_t lane) {
+          normalizeAndScatterFlashDecoderTileRgb8(
+              static_cast<const std::uint16_t*>(hostRaw_.data()), hostRaw_.get_size(),
+              lane, height_, width_, framesRgb8_[slot].data(), framesRgb8_[slot].size());
+        },
+        [&](std::size_t index, std::size_t slot) {
+          const auto elements = framesRgb8_[slot].size();
+          consume(index, std::move(framesRgb8_[slot]), elements);
+        },
+        progress);
+  }
+
+  void suspend() noexcept {
+    front_->gpu->suspend();
+    grow_->gpu->suspend();
+    if (grow_->combinedCheck) grow_->combinedCheck->suspend();
+    frame_->gpu->suspend();
+  }
+
+ private:
+  template <class Scatter, class Publish>
+  void runParents(const ov::Tensor& packed, Scatter&& scatter, Publish&& publish,
+                  const Progress& progress) {
+    if (failed_) throw std::logic_error("FlashVSR+ decoder stream has failed");
     try {
-      if (!consume || parent_ >= plan_.requestedLatents())
+      if (parent_ >= plan_.requestedLatents())
         throw std::logic_error("FlashVSR+ decoder consumer or parent count differs");
       if (progress) progress(0, past_.size());
       runFront(packed);
@@ -164,12 +214,9 @@ class FlashDecoderSession::Impl final {
             frame_->gpu->run({{"middle", growthMiddle_}, {"frame_grow", frameBanks_[frameChild]}},
                               {{"frame", rawFrame_}});
             rawFrame_.copy_to(hostRaw_);
-            const auto slot = 2 * child + frameChild;
             // Check discarded startup/tail frames too before committing their
             // causal histories. Publication is trimmed only after all lanes.
-            normalizeAndScatterFlashDecoderTile(
-                static_cast<const std::uint16_t*>(hostRaw_.data()), hostRaw_.get_size(),
-                lane, height_, width_, frames_[slot].data(), frames_[slot].size());
+            scatter(2 * child + frameChild, lane);
           }
           // S0/S1/S2 are inputs to source blocks17/18/19, not final block
           // outputs. Rotate only after their finite checks and both consumers.
@@ -177,28 +224,22 @@ class FlashDecoderSession::Impl final {
         }
         if (progress) progress(lane + 1, past_.size());
       }
-      for (std::size_t slot = 0; slot < frames_.size(); ++slot) {
+      for (std::size_t slot = 0; slot < 4; ++slot) {
         const auto rawIndex = 4 * parent_ + slot;
         if (rawIndex >= 3 && rawIndex - 3 < plan_.outputFrames())
-          consume(rawIndex - 3, frames_[slot].data(), frames_[slot].size());
+          publish(rawIndex - 3, slot);
       }
       ++parent_;
     } catch (...) {
       failed_ = true;
       front_->gpu->invalidate();
       grow_->gpu->invalidate();
+      if (grow_->combinedCheck) grow_->combinedCheck->invalidate();
       frame_->gpu->invalidate();
       throw;
     }
   }
 
-  void suspend() noexcept {
-    front_->gpu->suspend();
-    grow_->gpu->suspend();
-    frame_->gpu->suspend();
-  }
-
- private:
   void checkRoom(ov::Core& core, const char* phase) const {
     // Early rejection, not an atomic reservation or a first-inference peak
     // guarantee. Host-only USM is outside this device-capacity check.
@@ -273,6 +314,8 @@ class FlashDecoderSession::Impl final {
       outputs.emplace("residual_linear_" + std::to_string(6 + i), growthResiduals_[i]);
     }
     grow_->gpu->run(inputs, outputs);
+    // Validate all 7 growth outputs in one fused GPU submission (flag poisoned before submit).
+    grow_->combinedCheck->run(outputs, {});
   }
 
   ov::RemoteContext context_;
@@ -287,6 +330,7 @@ class FlashDecoderSession::Impl final {
   std::array<Histories, kFlashDecoderFrameLanes> past_;
   std::array<ov::Tensor, 2> growthBanks_, frameBanks_;
   std::array<std::vector<float>, 4> frames_;
+  std::array<std::vector<std::uint8_t>, 4> framesRgb8_;
   // Destroy requests (and all aliases they retain) before the root owners.
   std::unique_ptr<DecoderStage> front_, grow_, frame_;
 };
@@ -302,6 +346,10 @@ FlashDecoderSession& FlashDecoderSession::operator=(FlashDecoderSession&&) noexc
 void FlashDecoderSession::run(const ov::Tensor& packed, const FrameConsumer& consume,
                               const Progress& progress) {
   impl_->run(packed, consume, progress);
+}
+void FlashDecoderSession::runRgb8(const ov::Tensor& packed, const Rgb8FrameConsumer& consume,
+                                  const Progress& progress) {
+  impl_->runRgb8(packed, consume, progress);
 }
 void FlashDecoderSession::suspend() noexcept { impl_->suspend(); }
 

@@ -1,6 +1,6 @@
 import { basename } from 'node:path'
 import { validateNarrationOverlay } from './narration-validation'
-import { validateAvatarOverlay } from './avatar-validation'
+import { validateAvatarOverlay, validateAvatarVisual } from './avatar-validation'
 import { focusZoomMaxTransitionDuration, focusZoomMinTransitionDuration } from '../focus-zoom'
 import { record, text, identifier, number, boolean, oneOf, validateUniqueIds, type UnknownRecord } from './validation-values'
 import { parseShortFraming } from './short-frame-validation'
@@ -310,7 +310,7 @@ function validateOverlay(value: unknown, timelineDuration: number, canvas: Proje
     case 'gif': validateTimedVisualOverlay(input); break
     case 'video': validateVideoOverlay(input); break
     case 'audio': validateAudioOverlay(input); break
-    case 'avatar': validateVisual(input); validateAvatarOverlay(input, timelineDuration); break
+    case 'avatar': validateAvatarVisual(input); validateAvatarOverlay(input, timelineDuration); break
   }
   return value as Overlay
 }

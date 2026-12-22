@@ -123,6 +123,65 @@ const std::array<float, 1U << 16>& normalizationLut() {
   return value;
 }
 
+std::uint8_t publish8(float value) {
+  require(std::isfinite(value), "decoder normalization produced non-finite F32");
+  const float clipped = std::clamp(value, -1.0F, 1.0F);
+  // Preserve the original F32 scaling, then round the bounded nonnegative
+  // value without a libm call for each UHD channel.
+  return static_cast<std::uint8_t>(static_cast<double>((clipped + 1.0F) * 127.5F) + 0.5);
+}
+
+const std::array<std::uint8_t, 1U << 16>& rgb8NormalizationLut() {
+  static const auto value = [] {
+    std::array<std::uint8_t, 1U << 16> result{};
+    const auto& normal = normalizationLut();
+    for (std::size_t bits = 0; bits < result.size(); ++bits) {
+      if (validRawBf16(static_cast<std::uint16_t>(bits)))
+        result[bits] = publish8(normal[bits]);
+    }
+    return result;
+  }();
+  return value;
+}
+
+const FlashDecoderFrameTile& validateTileScatter(const std::uint16_t* raw_bf16,
+                                                 std::size_t raw_elements,
+                                                 std::size_t lane,
+                                                 std::size_t visible_height,
+                                                 std::size_t visible_width,
+                                                 const void* destination,
+                                                 std::size_t destination_elements,
+                                                 std::size_t element_bytes) {
+  const auto& tile = flashDecoderFrameTile(lane);
+  require(visible_height > 0 && visible_height <= kFlashDecoderFrameWorkingHeight &&
+              visible_width > 0 && visible_width <= kFlashDecoderFrameWorkingWidth,
+          "decoder visible crop exceeds the fixed working raster");
+  require(raw_elements == kRawTileElements, "decoder raw tile element count differs");
+  // The crop bounds above cap this product at 25,067,520 elements.
+  const auto expectedDestination = kFlashDecoderFrameChannels * visible_height * visible_width;
+  require(destination_elements == expectedDestination,
+          "decoder destination element count differs");
+  require(raw_bf16 != nullptr && destination != nullptr,
+          "decoder tile and destination pointers are required");
+  requireDisjoint(raw_bf16, raw_elements * sizeof(*raw_bf16),
+                  destination, destination_elements * element_bytes);
+  require(tile.compact_row_start + tile.compact_row_count <=
+              kFlashDecoderFrameCompactRows,
+          "decoder compact tile exceeds its parent");
+  require(tile.local_frame_output_start + tile.core_rows <=
+              kFlashDecoderFrameTileRows &&
+              tile.global_frame_start + tile.core_rows <=
+                  kFlashDecoderFrameWorkingHeight,
+          "decoder tile core exceeds its raw or global raster");
+
+  // Validate the entire raw result, including halo/discarded rows, before
+  // touching the caller's frame, so a nonfinite tile cannot partly update it.
+  for (std::size_t index = 0; index < raw_elements; ++index)
+    require(validRawBf16(raw_bf16[index]),
+            "decoder tile contains non-finite or overflowing BF16");
+  return tile;
+}
+
 }  // namespace
 
 const FlashDecoderFrameTile& flashDecoderFrameTile(std::size_t lane) {
@@ -223,34 +282,10 @@ void normalizeAndScatterFlashDecoderTile(const std::uint16_t* raw_bf16,
                                           std::size_t visible_width,
                                           float* destination,
                                           std::size_t destination_elements) {
-  const auto& tile = flashDecoderFrameTile(lane);
-  require(visible_height > 0 && visible_height <= kFlashDecoderFrameWorkingHeight &&
-              visible_width > 0 && visible_width <= kFlashDecoderFrameWorkingWidth,
-          "decoder visible crop exceeds the fixed working raster");
-  require(raw_elements == kRawTileElements, "decoder raw tile element count differs");
-  // The crop bounds above cap this product at 25,067,520 elements.
-  const auto expectedDestination = kFlashDecoderFrameChannels * visible_height * visible_width;
-  require(destination_elements == expectedDestination,
-          "decoder destination element count differs");
-  require(raw_bf16 != nullptr && destination != nullptr,
-          "decoder tile and destination pointers are required");
-  requireDisjoint(raw_bf16, raw_elements * sizeof(*raw_bf16),
-                  destination, destination_elements * sizeof(*destination));
-  require(tile.compact_row_start + tile.compact_row_count <=
-              kFlashDecoderFrameCompactRows,
-          "decoder compact tile exceeds its parent");
-  require(tile.local_frame_output_start + tile.core_rows <=
-              kFlashDecoderFrameTileRows &&
-              tile.global_frame_start + tile.core_rows <=
-                  kFlashDecoderFrameWorkingHeight,
-          "decoder tile core exceeds its raw or global raster");
-
-  // Validate the entire raw result, including halo/discarded rows, before
-  // touching the caller's frame, so a nonfinite tile cannot partly update it.
-  for (std::size_t index = 0; index < raw_elements; ++index)
-    require(validRawBf16(raw_bf16[index]),
-            "decoder tile contains non-finite or overflowing BF16");
-
+  const auto& tile = validateTileScatter(raw_bf16, raw_elements, lane,
+                                         visible_height, visible_width,
+                                         destination, destination_elements,
+                                         sizeof(*destination));
   const auto& lut = normalizationLut();
   const auto targetStop = std::min(tile.global_frame_start + tile.core_rows,
                                    visible_height);
@@ -268,6 +303,38 @@ void normalizeAndScatterFlashDecoderTile(const std::uint16_t* raw_bf16,
       const auto destinationRow = destinationChannel + globalRow * visible_width;
       for (std::size_t column = 0; column < visible_width; ++column)
         destination[destinationRow + column] = lut[raw_bf16[rawRow + column]];
+    }
+  }
+}
+
+void normalizeAndScatterFlashDecoderTileRgb8(const std::uint16_t* raw_bf16,
+                                              std::size_t raw_elements,
+                                              std::size_t lane,
+                                              std::size_t visible_height,
+                                              std::size_t visible_width,
+                                              std::uint8_t* destination,
+                                              std::size_t destination_elements) {
+  const auto& tile = validateTileScatter(raw_bf16, raw_elements, lane,
+                                         visible_height, visible_width,
+                                         destination, destination_elements,
+                                         sizeof(*destination));
+  const auto& lut = rgb8NormalizationLut();
+  const auto targetStop = std::min(tile.global_frame_start + tile.core_rows,
+                                   visible_height);
+  if (targetStop <= tile.global_frame_start) return;
+  constexpr auto rawPlane = kFlashDecoderFrameTileRows * kFlashDecoderFrameWorkingWidth;
+  for (std::size_t globalRow = tile.global_frame_start;
+       globalRow < targetStop; ++globalRow) {
+    const auto localRow = tile.local_frame_output_start +
+                          (globalRow - tile.global_frame_start);
+    const auto* rawR = raw_bf16 + localRow * kFlashDecoderFrameWorkingWidth;
+    const auto* rawG = rawR + rawPlane;
+    const auto* rawB = rawG + rawPlane;
+    auto* dst = destination + globalRow * visible_width * kFlashDecoderFrameChannels;
+    for (std::size_t column = 0; column < visible_width; ++column) {
+      dst[column * 3U] = lut[rawR[column]];
+      dst[column * 3U + 1U] = lut[rawG[column]];
+      dst[column * 3U + 2U] = lut[rawB[column]];
     }
   }
 }

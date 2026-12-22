@@ -8,30 +8,40 @@ const clamp = (x: number, k = 1): number => Math.max(-k, Math.min(k, x))
 const num = (a: ArrayLike<number>, i: number): number => a[i] ?? 0
 
 function coarseShift(a: Uint8Array, b: Uint8Array): { best: number; X: number; Y: number } {
+  let A = 0
+  let aa = 0
+  let n = 0
+  for (let j = 7; j < 47; j += 3) {
+    const row = j * AVATAR_MOTION_WIDTH
+    for (let i = row + 11; i < row + 85; i += 3) {
+      const p = num(a, i)
+      A += p
+      aa += p * p
+      n += 1
+    }
+  }
+  const naaMinusAA = n * aa - A * A
   let best = -2
   let X = 0
   let Y = 0
   for (let y = -6; y <= 6; y += 1) {
+    const yOffset = AVATAR_MOTION_WIDTH * y
     for (let x = -10; x <= 10; x += 1) {
+      const shift = x + yOffset
       let ab = 0
-      let aa = 0
       let bb = 0
-      let A = 0
       let B = 0
-      let n = 0
       for (let j = 7; j < 47; j += 3) {
-        for (let i = j * AVATAR_MOTION_WIDTH + 11; i < j * AVATAR_MOTION_WIDTH + 85; i += 3) {
+        const row = j * AVATAR_MOTION_WIDTH
+        for (let i = row + 11; i < row + 85; i += 3) {
           const p = num(a, i)
-          const q = num(b, i + x + AVATAR_MOTION_WIDTH * y)
-          A += p
+          const q = num(b, i + shift)
           B += q
-          aa += p * p
           bb += q * q
           ab += p * q
-          n += 1
         }
       }
-      const score = (n * ab - A * B) / Math.sqrt(1 + (n * aa - A * A) * (n * bb - B * B)) - 0.0005 * (x * x + y * y)
+      const score = (n * ab - A * B) / Math.sqrt(1 + naaMinusAA * (n * bb - B * B)) - 0.0005 * (x * x + y * y)
       if (score > best) {
         best = score
         X = x
@@ -101,14 +111,24 @@ export function flow(a: Uint8Array, b: Uint8Array): Omit<AvatarMotionFrame, 'act
   return { dx, dy, localX, localY, diff, cut, confidence }
 }
 
-export async function analyzeMotionStream(
+export type MotionRawFrame = Omit<AvatarMotionFrame, 'action'>
+
+export interface MotionRawChunk {
+  rawFrames: MotionRawFrame[]
+  firstGray: Buffer | null
+  lastGray: Buffer | null
+}
+
+/** Collects raw optical-flow samples while retaining only the two 5 KB edge frames for parallel chunk merging. */
+export async function collectMotionRawFrames(
   stream: Readable,
-  fps: number,
   maxFrames = 18_000
-): Promise<{ fps: number; width: number; frames: AvatarMotionFrame[] }> {
-  const rawFrames: Omit<AvatarMotionFrame, 'action'>[] = []
+): Promise<MotionRawChunk> {
+  const rawFrames: MotionRawFrame[] = []
   let previous = Buffer.alloc(N)
   let current = Buffer.alloc(N)
+  let firstGray: Buffer | null = null
+  let lastGray: Buffer | null = null
   let pos = 0
   for await (const chunk of stream as AsyncIterable<Buffer>) {
     for (let offset = 0; offset < chunk.length;) {
@@ -118,7 +138,9 @@ export async function analyzeMotionStream(
       pos += n
       if (pos === N) {
         if (rawFrames.length < maxFrames) {
+          if (rawFrames.length === 0) firstGray = Buffer.from(current)
           rawFrames.push(flow(rawFrames.length ? previous : current, current))
+          if (rawFrames.length === maxFrames) lastGray = Buffer.from(current)
         }
         const swap = previous
         previous = current
@@ -127,6 +149,15 @@ export async function analyzeMotionStream(
       }
     }
   }
+  if (rawFrames.length > 0 && !lastGray) lastGray = Buffer.from(previous)
+  return { rawFrames, firstGray, lastGray }
+}
+
+/** Applies global 92.5th-percentile non-cut action normalization across a complete sequence of raw flow frames. */
+export function finalizeMotionFrames(
+  rawFrames: readonly MotionRawFrame[],
+  fps: number
+): { fps: number; width: number; frames: AvatarMotionFrame[] } {
   // Exclude cuts from action normalization so hard cuts never cause false paw clicks.
   const magnitudes = rawFrames.map((f) => (f.cut ? 0 : f.diff + 3 * Math.hypot(f.dx, f.dy)))
   const nonCut = magnitudes.filter((_, i) => !rawFrames[i]?.cut).sort((a, b) => a - b)
@@ -136,4 +167,31 @@ export async function analyzeMotionStream(
     action: frame.cut ? 0 : Math.min(1, num(magnitudes, i) / scale)
   }))
   return { fps, width: AVATAR_MOTION_WIDTH, frames }
+}
+
+/** Recomputes the seam frame between two consecutive decoded chunks before global action normalization. */
+export function mergeMotionChunks(
+  first: MotionRawChunk,
+  second: MotionRawChunk,
+  fps: number
+): { fps: number; width: number; frames: AvatarMotionFrame[] } {
+  if (first.rawFrames.length === 0) return finalizeMotionFrames(second.rawFrames, fps)
+  if (second.rawFrames.length === 0) return finalizeMotionFrames(first.rawFrames, fps)
+  const firstOfSecond = second.rawFrames[0]
+  const seam = first.lastGray && second.firstGray
+    ? flow(first.lastGray, second.firstGray)
+    : firstOfSecond
+  const merged = seam
+    ? [...first.rawFrames, seam, ...second.rawFrames.slice(1)]
+    : [...first.rawFrames, ...second.rawFrames]
+  return finalizeMotionFrames(merged, fps)
+}
+
+export async function analyzeMotionStream(
+  stream: Readable,
+  fps: number,
+  maxFrames = 18_000
+): Promise<{ fps: number; width: number; frames: AvatarMotionFrame[] }> {
+  const chunk = await collectMotionRawFrames(stream, maxFrames)
+  return finalizeMotionFrames(chunk.rawFrames, fps)
 }

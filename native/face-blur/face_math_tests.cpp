@@ -331,5 +331,105 @@ int main() {
     limitThrown = true;
   }
   require(limitThrown, "NMS limit");
+
+  // 288-case bit-exact check of renderEffects vs unoptimized scalar reference.
+  const auto refExpand = [](const Box& box, float ratio, int w, int h) -> Box {
+    const float bw = std::max(1.0F, box.x2 - box.x1);
+    const float bh = std::max(1.0F, box.y2 - box.y1);
+    return clipBox({box.x1 - bw * ratio, box.y1 - bh * ratio, box.x2 + bw * ratio, box.y2 + bh * ratio}, w, h);
+  };
+  const auto refOpacity = [](const Box& core, const Box& outer, int x, int y) -> float {
+    if (x >= static_cast<int>(std::floor(core.x1)) && x < static_cast<int>(std::ceil(core.x2)) &&
+        y >= static_cast<int>(std::floor(core.y1)) && y < static_cast<int>(std::ceil(core.y2))) return 1.0F;
+    const float px = static_cast<float>(x) + 0.5F;
+    const float py = static_cast<float>(y) + 0.5F;
+    const float dx = std::max({core.x1 - px, 0.0F, px - core.x2});
+    const float dy = std::max({core.y1 - py, 0.0F, py - core.y2});
+    const float hm = px < core.x1 ? std::max(core.x1 - outer.x1, 1.0F) : std::max(outer.x2 - core.x2, 1.0F);
+    const float vm = py < core.y1 ? std::max(core.y1 - outer.y1, 1.0F) : std::max(outer.y2 - core.y2, 1.0F);
+    const float fade = std::clamp(std::sqrt((dx / hm) * (dx / hm) + (dy / vm) * (dy / vm)), 0.0F, 1.0F);
+    return std::clamp(1.0F - fade * fade * (3.0F - 2.0F * fade), 0.0F, 1.0F);
+  };
+  const auto renderRef = [&](std::vector<std::uint8_t> img, int w, int h, const std::vector<Box>& boxes, int style, float strength) {
+    if (boxes.empty()) return img;
+    const float bs = std::clamp(strength, 0.0F, 1.0F);
+    const auto src = img;
+    auto trans = img;
+    auto horiz = img;
+    const auto off = [&](int x, int y) { return (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)) * 3U; };
+    for (const auto& raw : boxes) {
+      const Box det = clipBox(raw, w, h);
+      if (!otc::face::validBox(det)) continue;
+      const Box core = refExpand(det, 0.15F, w, h);
+      if (!otc::face::validBox(core)) continue;
+      const Box outer = refExpand(core, 0.12F + 0.16F * bs, w, h);
+      const int l = std::clamp(static_cast<int>(std::floor(outer.x1)), 0, w - 1);
+      const int r = std::clamp(static_cast<int>(std::ceil(outer.x2)), l + 1, w);
+      const int t = std::clamp(static_cast<int>(std::floor(outer.y1)), 0, h - 1);
+      const int b = std::clamp(static_cast<int>(std::ceil(outer.y2)), t + 1, h);
+      const float fs = std::min(core.x2 - core.x1, core.y2 - core.y1);
+      if (style == 0) {
+        const int block = std::max(3, 3 + static_cast<int>(std::lround(fs * (0.08F + 0.16F * bs))));
+        for (int by = t; by < b; by += block)
+          for (int bx = l; bx < r; bx += block) {
+            std::uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (int y = by; y < std::min(by + block, b); ++y)
+              for (int x = bx; x < std::min(bx + block, r); ++x) {
+                const auto o = off(x, y); sr += src[o]; sg += src[o + 1]; sb += src[o + 2]; ++cnt;
+              }
+            for (int y = by; y < std::min(by + block, b); ++y)
+              for (int x = bx; x < std::min(bx + block, r); ++x) {
+                const auto o = off(x, y); trans[o] = sr / cnt; trans[o + 1] = sg / cnt; trans[o + 2] = sb / cnt;
+              }
+          }
+      } else if (style == 1) {
+        const int rad = std::max(2, 2 + static_cast<int>(std::lround(fs * (0.06F + 0.10F * bs))));
+        const int win = rad * 2 + 1;
+        for (int y = t; y < b; ++y)
+          for (int x = l; x < r; ++x) {
+            std::uint64_t sr = 0, sg = 0, sb = 0;
+            for (int dx = -rad; dx <= rad; ++dx) { const auto o = off(std::clamp(x + dx, l, r - 1), y); sr += src[o]; sg += src[o + 1]; sb += src[o + 2]; }
+            const auto o = off(x, y); horiz[o] = sr / win; horiz[o + 1] = sg / win; horiz[o + 2] = sb / win;
+          }
+        for (int y = t; y < b; ++y)
+          for (int x = l; x < r; ++x) {
+            std::uint64_t sr = 0, sg = 0, sb = 0;
+            for (int dy = -rad; dy <= rad; ++dy) { const auto o = off(x, std::clamp(y + dy, t, b - 1)); sr += horiz[o]; sg += horiz[o + 1]; sb += horiz[o + 2]; }
+            const auto o = off(x, y); trans[o] = sr / win; trans[o + 1] = sg / win; trans[o + 2] = sb / win;
+          }
+      }
+      for (int y = t; y < b; ++y)
+        for (int x = l; x < r; ++x) {
+          const float a = refOpacity(core, outer, x, y);
+          const auto o = off(x, y);
+          for (std::size_t c = 0; c < 3; ++c) {
+            const std::uint8_t rep = style == 2 ? 0U : trans[o + c];
+            img[o + c] = static_cast<std::uint8_t>(std::lround((1.0F - a) * img[o + c] + a * rep));
+          }
+        }
+    }
+    return img;
+  };
+  int verified = 0;
+  for (const auto [w, h] : std::vector<std::pair<int, int>>{{1, 1}, {5, 4}, {11, 9}, {17, 13}, {23, 19}, {31, 29}, {48, 36}, {64, 48}}) {
+    const auto base = changingFrame(w, h, w + h);
+    const std::vector<std::vector<Box>> sets{
+      {},
+      {{-2.0F, -1.0F, w * 0.6F, h * 0.7F}},
+      {{w * 0.2F, h * 0.2F, w * 0.8F, h * 0.8F}},
+      {{0.0F, 0.0F, w * 0.7F, h * 0.7F}, {w * 0.3F, h * 0.25F, static_cast<float>(w) + 3.0F, static_cast<float>(h) + 2.0F}}
+    };
+    for (const auto& boxes : sets) {
+      for (const int style : {0, 1, 2}) {
+        for (const float strength : {0.0F, 0.72F, 1.0F}) {
+          auto actual = base;
+          otc::face::renderEffects(actual, w, h, boxes, style, strength);
+          require(actual == renderRef(base, w, h, boxes, style, strength), "renderEffects 288-case mismatch");
+          ++verified;
+        }
+      }
+    }
+  }
+  require(verified == 288, "expected 288 effect parity checks");
   return 0;
 }

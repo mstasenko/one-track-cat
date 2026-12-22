@@ -38,7 +38,8 @@ constexpr std::size_t kProjectedWords = 32640U * 1536U;
 constexpr std::size_t kConditionWords = 4U * kProjectedWords;
 constexpr std::size_t kLatentWords = 16U * 4U * 272U * 480U;
 constexpr std::size_t kDecoderPackedWords = 784U * 272U * 480U;
-constexpr std::size_t kMaxReadyFrames = 4U;
+constexpr std::size_t kMaxParentBatchLimit = 2U;
+constexpr std::size_t kMaxReadyFramesLimit = kMaxParentBatchLimit * 4U;
 constexpr std::uint64_t kNoiseSeed = UINT64_C(0);
 
 static_assert(kRgbFrameBytes == 24883200U, "fixed RGB frame extent changed");
@@ -111,9 +112,13 @@ class FlashVideoController::Impl final {
   Impl(ov::Core& core, ov::RemoteContext context,
        std::filesystem::path assets, std::filesystem::path scratch,
        FlashMode mode, std::size_t sourceFrames, Reader reader,
-       BeforeGpu beforeGpu, Progress progress, bool useHostTileHistory)
+       BeforeGpu beforeGpu, Progress progress, bool useHostTileHistory,
+       bool keepDecoderAliveWithinCall, std::size_t maxParentBatch)
       : core_(core), context_(std::move(context)), assets_(std::move(assets)),
         scratch_(std::move(scratch)), mode_(mode), useHostTileHistory_(useHostTileHistory),
+        keepDecoderAliveWithinCall_(keepDecoderAliveWithinCall),
+        maxParentBatch_(std::clamp<std::size_t>(maxParentBatch, 1U, kMaxParentBatchLimit)),
+        maxReadyFrames_(std::min(kMaxReadyFramesLimit, maxParentBatch_ * 4U)),
         geometry_(makeFlashGeometry(kVisibleHeight, kVisibleWidth)),
         plan_(sourceFrames, 4), source_(plan_, std::move(reader)),
         beforeGpu_(std::move(beforeGpu)), progress_(std::move(progress)) {
@@ -121,7 +126,9 @@ class FlashVideoController::Impl final {
     validateDiscreteGpu(core_, context_);
   }
 
-  ~Impl() = default;
+  ~Impl() {
+    if (decoder_) decoder_->suspend();
+  }
 
   std::optional<SourceFrame> next() {
     if (failed_) throw std::logic_error("FlashVSR+ video controller has failed");
@@ -144,8 +151,15 @@ class FlashVideoController::Impl final {
           prepareCall(batch);
         }
 
-        if (nextParent_ < std::min(active_->latentStop, plan_.requestedLatents())) {
-          runDecoderParent(nextParent_++);
+        const auto decoderStop = active_ ? std::min(active_->latentStop, plan_.requestedLatents()) : 0U;
+        if (nextParent_ < decoderStop) {
+          const std::size_t remaining = decoderStop - nextParent_;
+          const std::size_t batchCount = keepDecoderAliveWithinCall_ ? 1U : std::min(maxParentBatch_, remaining);
+          callBeforeGpu();
+          for (std::size_t step = 0U; step < batchCount; ++step) {
+            const bool keepAlive = keepDecoderAliveWithinCall_ || (step + 1U < batchCount);
+            runDecoderParent(nextParent_++, keepAlive, step == 0U);
+          }
           if (!ready_.empty()) return popReady();
           continue;
         }
@@ -301,11 +315,10 @@ class FlashVideoController::Impl final {
     return noise;
   }
 
-  void runDecoderParent(std::size_t parent) {
+  void runDecoderParent(std::size_t parent, bool keepAlive, bool alreadySignaledGpu) {
     require(active_.has_value(), "decoder parent has no active source call");
-    // The first parent follows LQ/denoising in this same call. Later parents
-    // follow a returned frame, so only those handoffs need the callback.
-    if (parent != active_->latentStart) callBeforeGpu();
+    // The first parent of a call/batch already signaled GPU handoff.
+    if (!alreadySignaledGpu && parent != active_->latentStart) callBeforeGpu();
     std::array<const std::uint8_t*, 4> rgb{};
     for (std::size_t slot = 0U; slot < 4U; ++slot) {
       const auto raw = 4U * parent + slot;
@@ -321,27 +334,31 @@ class FlashVideoController::Impl final {
     copyHostToRemote(decoderPacked, decoderPackedHost.data());
 
     const auto localParent = parent - active_->latentStart;
-    const auto parentCount = std::min(active_->latentStop, plan_.requestedLatents()) - active_->latentStart;
-    decoder_->run(decoderPacked,
-                  [&](std::size_t index, const float* planar, std::size_t elements) {
-                    publish(index, planar, elements);
-                  },
-                  [&](std::size_t completed, std::size_t total) {
-                    const double fraction = total == 0U ? 1.0 :
-                        (static_cast<double>(localParent) +
-                         static_cast<double>(completed) / static_cast<double>(total)) /
-                        static_cast<double>(parentCount);
-                    report(active_->index, 0.75 + 0.25 * fraction);
-                  });
-    decoder_->suspend();
+    const auto decoderStop = std::min(active_->latentStop, plan_.requestedLatents());
+    const auto parentCount = decoderStop - active_->latentStart;
+    decoder_->runRgb8(decoderPacked,
+                      [&](std::size_t index, std::vector<std::uint8_t>&& rgbFrame, std::size_t elements) {
+                        publishRgb8(index, std::move(rgbFrame), elements);
+                      },
+                      [&](std::size_t completed, std::size_t total) {
+                        const double fraction = total == 0U ? 1.0 :
+                            (static_cast<double>(localParent) +
+                             static_cast<double>(completed) / static_cast<double>(total)) /
+                            static_cast<double>(parentCount);
+                        report(active_->index, 0.75 + 0.25 * fraction);
+                      });
+    // Keep the decoder request alive across consecutive parents when Flash-only
+    // or inside a bounded 2-parent mixed Flash+RIFE batch; always retire at handoff/EOS.
+    if (!keepAlive || parent + 1U >= decoderStop)
+      decoder_->suspend();
   }
 
-  void publish(std::size_t index, const float* planar, std::size_t elements) {
-    require(planar != nullptr && elements == kRgbFrameBytes,
+  void publishRgb8(std::size_t index, std::vector<std::uint8_t>&& rgbFrame, std::size_t elements) {
+    require(elements == kRgbFrameBytes && rgbFrame.size() == kRgbFrameBytes,
             "decoder frame extent differs from the visible RGB contract");
     require(active_.has_value() && index == publishedCount_,
             "decoder published frames out of order");
-    require(ready_.size() < kMaxReadyFrames, "decoder output queue exceeded four frames");
+    require(ready_.size() < maxReadyFrames_, "decoder output queue exceeded bounded frame batch");
 
     const auto& source = source_.frame(index);
     require(source.index == publishedCount_,
@@ -352,19 +369,7 @@ class FlashVideoController::Impl final {
     output.duplicateBefore = source.duplicateBefore;
     output.frame.width = static_cast<int>(kVisibleWidth);
     output.frame.height = static_cast<int>(kVisibleHeight);
-    output.frame.pixels.resize(kRgbFrameBytes);
-    const auto plane = kVisibleHeight * kVisibleWidth;
-    for (std::size_t pixel = 0U; pixel < plane; ++pixel) {
-      for (std::size_t channel = 0U; channel < kRgbChannels; ++channel) {
-        const float value = planar[channel * plane + pixel];
-        require(std::isfinite(value), "decoder produced a non-finite frame");
-        const float clipped = std::clamp(value, -1.0F, 1.0F);
-        output.frame.pixels[pixel * kRgbChannels + channel] =
-            // Preserve the original F32 scaling, then round the bounded
-            // nonnegative value without a libm call for each UHD channel.
-            static_cast<std::uint8_t>(static_cast<double>((clipped + 1.0F) * 127.5F) + 0.5);
-      }
-    }
+    output.frame.pixels = std::move(rgbFrame);
     ready_.push_back(std::move(output));
     ++publishedCount_;
   }
@@ -387,6 +392,9 @@ class FlashVideoController::Impl final {
   std::filesystem::path assets_, scratch_;
   FlashMode mode_;
   const bool useHostTileHistory_;
+  const bool keepDecoderAliveWithinCall_;
+  const std::size_t maxParentBatch_;
+  const std::size_t maxReadyFrames_;
   FlashGeometry geometry_;
   flash::StreamPlan plan_;
   FlashSourceWindow source_;
@@ -410,11 +418,13 @@ class FlashVideoController::Impl final {
 FlashVideoController::FlashVideoController(
     ov::Core& core, ov::RemoteContext context, std::filesystem::path assets,
     std::filesystem::path scratch, FlashMode mode, std::size_t sourceFrames,
-    Reader reader, BeforeGpu beforeGpu, Progress progress, bool useHostTileHistory)
+    Reader reader, BeforeGpu beforeGpu, Progress progress, bool useHostTileHistory,
+    bool keepDecoderAliveWithinCall, std::size_t maxParentBatch)
     : impl_(std::make_unique<Impl>(core, std::move(context), std::move(assets),
                                    std::move(scratch), mode, sourceFrames,
                                    std::move(reader), std::move(beforeGpu),
-                                   std::move(progress), useHostTileHistory)) {}
+                                   std::move(progress), useHostTileHistory,
+                                   keepDecoderAliveWithinCall, maxParentBatch)) {}
 FlashVideoController::~FlashVideoController() = default;
 FlashVideoController::FlashVideoController(FlashVideoController&&) noexcept = default;
 FlashVideoController& FlashVideoController::operator=(FlashVideoController&&) noexcept = default;

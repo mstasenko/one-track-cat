@@ -120,6 +120,7 @@ struct FlashHistoryOwner::Mapping final {
   std::string name;
   std::uintmax_t device = 0U;
   std::uintmax_t inode = 0U;
+  bool anonymous = false;
 
   ~Mapping() noexcept {
     if (data != MAP_FAILED) ::munmap(data, bytes);
@@ -240,10 +241,28 @@ std::shared_ptr<FlashHistoryOwner::Mapping> FlashHistoryOwner::create_mapping(
     throw std::logic_error("Flash history private leaf is not open");
   const std::size_t mapped_bytes = checked_mul(bytes, 2U,
                                                "history double mapping bytes");
-  const int fd = ::openat(leaf_fd_, name,
-                          O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
-                          S_IRUSR | S_IWUSR);
-  if (fd < 0) throw_errno("open history file", directory_ / name);
+  int fd = -1;
+  bool anonymous = false;
+  bool unlinked = false;
+  if (backing_ == FlashHistoryBacking::anonymous) {
+#if defined(__linux__) && defined(O_TMPFILE)
+    fd = ::openat(leaf_fd_, ".", O_TMPFILE | O_EXCL | O_RDWR | O_CLOEXEC,
+                  S_IRUSR | S_IWUSR);
+    if (fd >= 0) {
+      anonymous = true;
+      unlinked = true;
+    } else if (errno != EOPNOTSUPP && errno != EINVAL && errno != EISDIR
+               && errno != ENOSYS) {
+      throw_errno("open anonymous history file", directory_ / name);
+    }
+#endif
+  }
+  if (fd < 0) {
+    fd = ::openat(leaf_fd_, name,
+                  O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
+                  S_IRUSR | S_IWUSR);
+    if (fd < 0) throw_errno("open history file", directory_ / name);
+  }
   struct stat owned_info {};
   bool have_identity = ::fstat(fd, &owned_info) == 0;
   const auto owned_device = have_identity
@@ -251,7 +270,7 @@ std::shared_ptr<FlashHistoryOwner::Mapping> FlashHistoryOwner::create_mapping(
   const auto owned_inode = have_identity
       ? static_cast<std::uintmax_t>(owned_info.st_ino) : 0U;
   auto fail = [&]() noexcept {
-    if (have_identity) {
+    if (have_identity && !unlinked) {
       struct stat at {};
       if (::fstatat(leaf_fd_, name, &at, AT_SYMLINK_NOFOLLOW) == 0
           && S_ISREG(at.st_mode) && same_identity(at, owned_device, owned_inode))
@@ -259,6 +278,27 @@ std::shared_ptr<FlashHistoryOwner::Mapping> FlashHistoryOwner::create_mapping(
     }
     ::close(fd);
   };
+  if (backing_ == FlashHistoryBacking::anonymous && !anonymous) {
+    struct stat at {};
+    if (!have_identity || !S_ISREG(owned_info.st_mode)
+        || ::fstatat(leaf_fd_, name, &at, AT_SYMLINK_NOFOLLOW) != 0
+        || !S_ISREG(at.st_mode) || !same_identity(at, owned_device, owned_inode)) {
+      fail();
+      throw std::runtime_error("history file identity changed before unlink");
+    }
+    if (::unlinkat(leaf_fd_, name, 0) != 0) {
+      const int error = errno;
+      fail();
+      errno = error;
+      throw_errno("unlink anonymous history file", directory_ / name);
+    }
+    unlinked = true;
+    anonymous = true;
+    if (::fstat(fd, &owned_info) != 0 || owned_info.st_nlink != 0) {
+      fail();
+      throw std::runtime_error("anonymous history file retained a directory link");
+    }
+  }
   int allocation_error = 0;
   do {
     allocation_error = ::posix_fallocate(fd, 0, static_cast<off_t>(bytes));
@@ -268,13 +308,15 @@ std::shared_ptr<FlashHistoryOwner::Mapping> FlashHistoryOwner::create_mapping(
     errno = allocation_error;
     throw_errno("posix_fallocate history file", directory_ / name);
   }
+  const bool link_ok = anonymous ? (owned_info.st_nlink == 0) : (owned_info.st_nlink != 0);
   if (::fstat(fd, &owned_info) != 0 || !S_ISREG(owned_info.st_mode)
       || owned_info.st_size < 0
       || static_cast<std::uintmax_t>(owned_info.st_size) != bytes
       || static_cast<std::uintmax_t>(owned_info.st_uid) != file_owner_uid_
       || static_cast<std::uintmax_t>(owned_info.st_gid) != file_owner_gid_
       || (owned_info.st_mode & 0077) != 0
-      || owned_info.st_nlink == 0) {
+      || !(anonymous ? (owned_info.st_nlink == 0) : (owned_info.st_nlink != 0))
+      || !link_ok) {
     fail();
     throw std::runtime_error("history file extent or type changed during creation");
   }
@@ -320,16 +362,20 @@ std::shared_ptr<FlashHistoryOwner::Mapping> FlashHistoryOwner::create_mapping(
   mapping->name = name;
   mapping->device = device;
   mapping->inode = inode;
+  mapping->anonymous = anonymous;
   return mapping;
 }
 
 FlashHistoryOwner::FlashHistoryOwner(const std::filesystem::path& scratch_parent,
                                      FlashHistoryPolicy policy,
                                      std::size_t spatial_windows,
-                                     std::uint64_t disk_reserve_bytes)
-    : policy_(policy), spatial_windows_(spatial_windows),
-      capacity_windows_(checked_mul(policy.retainedGroups, spatial_windows,
-                                    "history capacity")),
+                                     std::uint64_t disk_reserve_bytes,
+                                     std::size_t max_retained_groups,
+                                     FlashHistoryBacking backing)
+    : policy_(policy), backing_(backing), spatial_windows_(spatial_windows),
+      capacity_windows_(checked_mul(
+          max_retained_groups == 0U ? policy.retainedGroups : max_retained_groups,
+          spatial_windows, "history capacity")),
       window_bytes_(checked_mul(
           checked_mul(kFlashHistoryWindowRows, kFlashHistoryChannels,
                       "history window elements"), kFlashHistoryElementBytes,
@@ -341,8 +387,11 @@ FlashHistoryOwner::FlashHistoryOwner(const std::filesystem::path& scratch_parent
   if (policy.retainedGroups != expected.retainedGroups
       || policy.localRange != expected.localRange)
     throw std::invalid_argument("Flash history policy does not match its mode/layer");
+  const std::size_t effective_groups =
+      max_retained_groups == 0U ? policy.retainedGroups : max_retained_groups;
   if (policy.layer >= kLayerCount || policy.retainedGroups == 0U
-      || policy.retainedGroups > 3U || spatial_windows == 0U
+      || policy.retainedGroups > 3U || effective_groups == 0U
+      || effective_groups > policy.retainedGroups || spatial_windows == 0U
       || spatial_windows > kFlashHistoryMaxSpatialWindows)
     throw std::invalid_argument("invalid Flash history policy or spatial window count");
   if (policy.localRange == 0U)
@@ -407,22 +456,28 @@ void FlashHistoryOwner::validate_directory() const {
 void FlashHistoryOwner::validate_files() const {
   validate_directory();
   for (const auto& mapping : {k_mapping_, v_mapping_}) {
-    struct stat at {};
     struct stat opened {};
-    if (::fstatat(leaf_fd_, mapping->name.c_str(), &at,
-                  AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(at.st_mode)
+    if (::fstat(mapping->fd, &opened) != 0 || !S_ISREG(opened.st_mode)
+        || static_cast<std::uintmax_t>(opened.st_uid) != file_owner_uid_
+        || static_cast<std::uintmax_t>(opened.st_gid) != file_owner_gid_
+        || (opened.st_mode & 0077) != 0
+        || !same_identity(opened, mapping->device, mapping->inode)
+        || static_cast<std::uintmax_t>(opened.st_size) != mapping_bytes_)
+      throw std::runtime_error("Flash history file extent or type changed");
+    if (mapping->anonymous) {
+      if (opened.st_nlink != 0)
+        throw std::runtime_error("anonymous Flash history file gained a directory link");
+      continue;
+    }
+    struct stat at {};
+    if (opened.st_nlink == 0
+        || ::fstatat(leaf_fd_, mapping->name.c_str(), &at,
+                     AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(at.st_mode)
         || static_cast<std::uintmax_t>(at.st_uid) != file_owner_uid_
         || static_cast<std::uintmax_t>(at.st_gid) != file_owner_gid_
         || (at.st_mode & 0077) != 0
         || at.st_nlink == 0 || !same_identity(at, mapping->device, mapping->inode)
-        || static_cast<std::uintmax_t>(at.st_size) != mapping_bytes_
-        || ::fstat(mapping->fd, &opened) != 0 || !S_ISREG(opened.st_mode)
-        || static_cast<std::uintmax_t>(opened.st_uid) != file_owner_uid_
-        || static_cast<std::uintmax_t>(opened.st_gid) != file_owner_gid_
-        || (opened.st_mode & 0077) != 0
-        || opened.st_nlink == 0 || !same_identity(opened, mapping->device,
-                                                   mapping->inode)
-        || static_cast<std::uintmax_t>(opened.st_size) != mapping_bytes_)
+        || static_cast<std::uintmax_t>(at.st_size) != mapping_bytes_)
       throw std::runtime_error("Flash history file extent or type changed");
   }
 }
@@ -714,10 +769,14 @@ FlashHistoryMetadata FlashHistoryOwner::metadata() const noexcept {
   return {policy_, spatial_windows_, capacity_windows_, valid_windows_, released_};
 }
 
+bool FlashHistoryOwner::is_anonymous() const noexcept {
+  return k_mapping_ && v_mapping_ && k_mapping_->anonymous && v_mapping_->anonymous;
+}
+
 void FlashHistoryOwner::remove_owned_entries_noexcept() noexcept {
   if (leaf_fd_ >= 0) {
     for (const auto& mapping : {k_mapping_, v_mapping_}) {
-      if (!mapping || mapping->name.empty()) continue;
+      if (!mapping || mapping->anonymous || mapping->name.empty()) continue;
       struct stat at {};
       if (::fstatat(leaf_fd_, mapping->name.c_str(), &at,
                     AT_SYMLINK_NOFOLLOW) == 0

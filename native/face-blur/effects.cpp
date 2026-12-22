@@ -119,16 +119,18 @@ void blurRegion(const std::vector<std::uint8_t>& source,
   const int top = std::clamp(static_cast<int>(std::floor(region.y1)), 0, height - 1);
   const int bottom = std::clamp(static_cast<int>(std::ceil(region.y2)), top + 1, height);
   const int window = radius * 2 + 1;
+  const std::uint32_t windowU32 = static_cast<std::uint32_t>(window);
   for (int y = top; y < bottom; ++y) {
-    std::uint64_t red = 0U;
-    std::uint64_t green = 0U;
-    std::uint64_t blue = 0U;
+    std::uint32_t red = 0U;
+    std::uint32_t green = 0U;
+    std::uint32_t blue = 0U;
     for (int dx = -radius; dx <= radius; ++dx) {
       const Pixel pixel = readPixel(source, std::clamp(left + dx, left, right - 1), y, width);
       red += pixel.red;
       green += pixel.green;
       blue += pixel.blue;
     }
+    const std::size_t rowBase = static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
     for (int x = left; x < right; ++x) {
       if (x != left) {
         const Pixel leaving = readPixel(source, std::clamp(x - radius - 1, left, right - 1), y, width);
@@ -137,34 +139,40 @@ void blurRegion(const std::vector<std::uint8_t>& source,
         green = green - leaving.green + entering.green;
         blue = blue - leaving.blue + entering.blue;
       }
-      const std::size_t offset = pixelOffset(x, y, width);
-      horizontal[offset] = static_cast<std::uint8_t>(red / static_cast<std::uint64_t>(window));
-      horizontal[offset + 1U] = static_cast<std::uint8_t>(green / static_cast<std::uint64_t>(window));
-      horizontal[offset + 2U] = static_cast<std::uint8_t>(blue / static_cast<std::uint64_t>(window));
+      const std::size_t offset = (rowBase + static_cast<std::size_t>(x)) * 3U;
+      horizontal[offset] = static_cast<std::uint8_t>(red / windowU32);
+      horizontal[offset + 1U] = static_cast<std::uint8_t>(green / windowU32);
+      horizontal[offset + 2U] = static_cast<std::uint8_t>(blue / windowU32);
     }
   }
-  for (int x = left; x < right; ++x) {
-    std::uint64_t red = 0U;
-    std::uint64_t green = 0U;
-    std::uint64_t blue = 0U;
-    for (int dy = -radius; dy <= radius; ++dy) {
-      const Pixel pixel = readPixel(horizontal, x, std::clamp(top + dy, top, bottom - 1), width);
-      red += pixel.red;
-      green += pixel.green;
-      blue += pixel.blue;
-    }
-    for (int y = top; y < bottom; ++y) {
-      if (y != top) {
-        const Pixel leaving = readPixel(horizontal, x, std::clamp(y - radius - 1, top, bottom - 1), width);
-        const Pixel entering = readPixel(horizontal, x, std::clamp(y + radius, top, bottom - 1), width);
-        red = red - leaving.red + entering.red;
-        green = green - leaving.green + entering.green;
-        blue = blue - leaving.blue + entering.blue;
+  // Contiguous row-wise rolling vertical sums eliminate column-stride cache misses.
+  // With the 100k dimension bound, max window is 32,005 and 255*32,005 < 2^23 << 2^32.
+  const std::size_t span = static_cast<std::size_t>(right - left) * 3U;
+  thread_local std::vector<std::uint32_t> columnSums;
+  columnSums.assign(span, 0U);
+  for (int dy = -radius; dy <= radius; ++dy) {
+    const std::size_t rowOffset = (static_cast<std::size_t>(std::clamp(top + dy, top, bottom - 1)) *
+                                   static_cast<std::size_t>(width) + static_cast<std::size_t>(left)) * 3U;
+    const std::uint8_t* row = horizontal.data() + rowOffset;
+    for (std::size_t i = 0U; i < span; ++i) columnSums[i] += row[i];
+  }
+  for (int y = top; y < bottom; ++y) {
+    const std::size_t destOffset = (static_cast<std::size_t>(y) * static_cast<std::size_t>(width) +
+                                    static_cast<std::size_t>(left)) * 3U;
+    if (y != top) {
+      const std::size_t leaveOffset = (static_cast<std::size_t>(std::clamp(y - radius - 1, top, bottom - 1)) *
+                                       static_cast<std::size_t>(width) + static_cast<std::size_t>(left)) * 3U;
+      const std::size_t enterOffset = (static_cast<std::size_t>(std::clamp(y + radius, top, bottom - 1)) *
+                                       static_cast<std::size_t>(width) + static_cast<std::size_t>(left)) * 3U;
+      const std::uint8_t* leaving = horizontal.data() + leaveOffset;
+      const std::uint8_t* entering = horizontal.data() + enterOffset;
+      for (std::size_t i = 0U; i < span; ++i) {
+        columnSums[i] = columnSums[i] - leaving[i] + entering[i];
       }
-      const std::size_t offset = pixelOffset(x, y, width);
-      blurred[offset] = static_cast<std::uint8_t>(red / static_cast<std::uint64_t>(window));
-      blurred[offset + 1U] = static_cast<std::uint8_t>(green / static_cast<std::uint64_t>(window));
-      blurred[offset + 2U] = static_cast<std::uint8_t>(blue / static_cast<std::uint64_t>(window));
+    }
+    std::uint8_t* dst = blurred.data() + destOffset;
+    for (std::size_t i = 0U; i < span; ++i) {
+      dst[i] = static_cast<std::uint8_t>(columnSums[i] / windowU32);
     }
   }
 }
@@ -183,16 +191,16 @@ void renderEffects(std::vector<std::uint8_t>& rgb,
     return;
   }
   const float boundedStrength = std::clamp(strength, 0.0F, 1.0F);
-  // Reuse scratch across frames. Region filters fill every scratch pixel they
-  // read; only source needs a full copy to preserve overlapping-face behavior.
+  // Reuse scratch across frames. Only multi-box frames need a full original
+  // snapshot to preserve overlapping-face behavior; a single box filters before blending.
   thread_local std::vector<std::uint8_t> source;
   thread_local std::vector<std::uint8_t> transformed;
   thread_local std::vector<std::uint8_t> horizontal;
-  if (style == 0 || style == 1) {
-    source = rgb;
-    transformed.resize(rgb.size());
-  }
+  const bool needsSnapshot = boxes.size() > 1U && (style == 0 || style == 1);
+  if (needsSnapshot) source = rgb;
+  if (style == 0 || style == 1) transformed.resize(rgb.size());
   if (style == 1) horizontal.resize(rgb.size());
+  const std::vector<std::uint8_t>& readSource = needsSnapshot ? source : rgb;
   for (const Box& rawBox : boxes) {
     const Box detectorBox = clipBox(rawBox, width, height);
     if (!validBox(detectorBox)) continue;
@@ -206,13 +214,22 @@ void renderEffects(std::vector<std::uint8_t>& rgb,
     const float faceSize = std::min(core.x2 - core.x1, core.y2 - core.y1);
     const int block = std::max(3, 3 + static_cast<int>(std::lround(faceSize * (0.08F + 0.16F * boundedStrength))));
     const int radius = std::max(2, 2 + static_cast<int>(std::lround(faceSize * (0.06F + 0.10F * boundedStrength))));
-    if (style == 0) pixelateRegion(source, transformed, outer, width, height, block);
-    else if (style == 1) blurRegion(source, horizontal, transformed, outer, width, height, radius);
+    if (style == 0) pixelateRegion(readSource, transformed, outer, width, height, block);
+    else if (style == 1) blurRegion(readSource, horizontal, transformed, outer, width, height, radius);
     for (int y = top; y < bottom; ++y) {
       for (int x = left; x < right; ++x) {
+        const float amount = opacity(core, outer, x, y);
+        if (amount <= 0.0F) continue;
         Pixel replacement{0U, 0U, 0U};
         if (style == 0 || style == 1) replacement = readPixel(transformed, x, y, width);
-        writeBlend(rgb, x, y, width, replacement, opacity(core, outer, x, y));
+        if (amount >= 1.0F) {
+          const std::size_t offset = pixelOffset(x, y, width);
+          rgb[offset] = replacement.red;
+          rgb[offset + 1U] = replacement.green;
+          rgb[offset + 2U] = replacement.blue;
+        } else {
+          writeBlend(rgb, x, y, width, replacement, amount);
+        }
       }
     }
   }

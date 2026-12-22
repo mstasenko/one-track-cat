@@ -9,13 +9,14 @@ import { describe, expect, it, vi } from 'vitest'
 vi.mock('electron', () => ({
   app: { isPackaged: false, getPath: () => '/tmp' }
 }))
-import { defaultAvatarSettings } from '../avatar-types'
+import { avatarExpandedBox, defaultAvatarSettings } from '../avatar-types'
 import type { AvatarOverlay, ExportRequest } from '../types'
-import { parseExportRequest } from './validation'
+import { parseExportRequest, parseSavedSession } from './validation'
+import { addVisualFilters } from './visual-filters'
 import { overlayInputArgs } from './export-inputs'
-import { AVATAR_MOTION_HEIGHT, AVATAR_MOTION_WIDTH, analyzeMotionStream, flow } from './avatar-motion'
+import { AVATAR_MOTION_HEIGHT, AVATAR_MOTION_WIDTH, analyzeMotionStream, collectMotionRawFrames, flow, mergeMotionChunks } from './avatar-motion'
 import { analyzeSpeechStream } from './avatar-speech-stream'
-import { analyzeAvatarTimeline, buildAvatarAudioArgs, buildAvatarMotionArgs, clearAvatarAnalysisCache } from './avatar-analysis'
+import { analyzeAvatarTimeline, buildAvatarAudioArgs, buildAvatarMotionArgs, clearAvatarAnalysisCache, motionSplitPlan } from './avatar-analysis'
 import {
   buildAvatarEncodeArgs,
   cancelAvatarEncode,
@@ -101,6 +102,46 @@ describe('avatar main-process validation, motion, and alpha export', () => {
     ]))).toThrow(/sourceIn/)
   })
 
+  it('validates expanded Light Wings geometry strictly for materialized renders and avoids full-screen cover', () => {
+    const base = { x: 0, y: 0.02, width: 0.6, height: 0.9 }
+    const expanded = avatarExpandedBox(base, 'angel-light-wings')
+    expect(expanded.x).toBeLessThan(0)
+    expect(expanded.y).toBeLessThan(0)
+    expect(expanded.width).toBeGreaterThan(1)
+    expect(expanded.height).toBeGreaterThan(1)
+
+    const validWinged = sampleAvatar({
+      ...expanded,
+      renderedVideoPath: '/tmp/wings.webm',
+      avatar: { ...defaultAvatarSettings, neckwear: 'angel-light-wings' }
+    })
+    const parsed = parseExportRequest(sampleRequest([validWinged]))
+    expect(parsed.overlays[0]?.type).toBe('avatar')
+
+    // Reject unmaterialized expanded coordinates, saved sessions, other neckwear, or out-of-frame base boxes.
+    expect(() => parseExportRequest(sampleRequest([
+      { ...validWinged, renderedVideoPath: undefined }
+    ]))).toThrow(/Overlay/)
+    expect(() => parseExportRequest(sampleRequest([
+      { ...validWinged, avatar: { ...defaultAvatarSettings, neckwear: 'angel-wings' } }
+    ]))).toThrow(/Overlay/)
+    expect(() => parseExportRequest(sampleRequest([
+      { ...validWinged, x: expanded.x - 0.1 }
+    ]))).toThrow(/Overlay/)
+    expect(() => parseSavedSession({
+      ...sampleRequest([{ ...validWinged, renderedVideoPath: undefined }]),
+      selectedOverlayId: null,
+      playhead: 0,
+      marks: []
+    })).toThrow(/Overlay/)
+
+    // Expanded Light Wings exceeding 1.0 in width and height must keep contain scaling, never cover crop.
+    const filters: string[] = []
+    addVisualFilters(filters, [{ overlay: validWinged, index: 1 }], sampleRequest([validWinged]))
+    expect(filters.join(';')).not.toContain('force_original_aspect_ratio=increase')
+    expect(filters.join(';')).toContain('force_original_aspect_ratio=decrease')
+  })
+
   it('prepends libvpx-vp9 before -i for rendered avatar overlays and requires pre-render', async () => {
     const args = await overlayInputArgs(sampleAvatar({ renderedVideoPath: '/tmp/avatar.webm' }), '/tmp')
     expect(args).toEqual(['-c:v', 'libvpx-vp9', '-threads', '2', '-i', '/tmp/avatar.webm'])
@@ -139,15 +180,50 @@ describe('avatar main-process validation, motion, and alpha export', () => {
     expect(cutTrack.frames[1]?.cut).toBe(true)
     expect(cutTrack.frames[1]?.action).toBe(0)
 
-    // Streaming speech feature extraction produces compact 100 Hz frames.
+    // Streaming speech feature extraction produces compact 100 Hz frames and isolates concurrent reusable FFT buffers.
     const pcm = new Float32Array(16000)
     for (let i = 0; i < pcm.length; i += 1) pcm[i] = 0.4 * Math.sin((2 * Math.PI * 220 * i) / 16000)
-    const speechFrames = await analyzeSpeechStream(Readable.from([Buffer.from(pcm.buffer)]), 16000)
+    const rawPcm = Buffer.from(pcm.buffer)
+    const [speechFrames, oddChunkFrames] = await Promise.all([
+      analyzeSpeechStream(Readable.from([rawPcm]), 16000),
+      analyzeSpeechStream(Readable.from([rawPcm.subarray(0, 1001), rawPcm.subarray(1001, 4003), rawPcm.subarray(4003)]), 16000)
+    ])
     expect(speechFrames.length).toBeGreaterThan(90)
     expect(speechFrames[50]?.f0 ?? 0).toBeGreaterThan(150)
+    expect(oddChunkFrames).toEqual(speechFrames)
+    const silenceFrames = await analyzeSpeechStream(Readable.from([Buffer.alloc(16000 * 4)]), 16000)
+    expect(silenceFrames.every((frame) => frame.energy === 0 && frame.f0 === 0)).toBe(true)
   })
 
-  it('resamples before downscaling only for a single moving clip', () => {
+  it('merges parallel motion chunks identically to single-stream analysis and gates splitting to dGPU >= 60s', async () => {
+    const makeFrame = (shiftX: number): Buffer => {
+      const frame = Buffer.alloc(AVATAR_MOTION_WIDTH * AVATAR_MOTION_HEIGHT)
+      for (let y = 0; y < AVATAR_MOTION_HEIGHT; y += 1) {
+        for (let x = 0; x < AVATAR_MOTION_WIDTH; x += 1) {
+          const val = Math.round(128 + 80 * Math.sin((x - shiftX) * 0.25) * Math.cos(y * 0.21))
+          frame[y * AVATAR_MOTION_WIDTH + x] = Math.max(0, Math.min(255, val))
+        }
+      }
+      return frame
+    }
+    const frames = [0, 1, 2, 4, 6, 7, 9].map(makeFrame)
+    const single = await analyzeMotionStream(Readable.from(frames), 10)
+    const first = await collectMotionRawFrames(Readable.from(frames.slice(0, 3)), 3)
+    const second = await collectMotionRawFrames(Readable.from(frames.slice(3)), 4)
+    const merged = mergeMotionChunks(first, second, 10)
+    expect(merged).toEqual(single)
+    expect(mergeMotionChunks(first, { rawFrames: [], firstGray: null, lastGray: null }, 10).frames).toHaveLength(3)
+    expect(mergeMotionChunks({ rawFrames: [], firstGray: null, lastGray: null }, second, 10).frames).toHaveLength(4)
+
+    expect(motionSplitPlan([0, 60], 10, 'dGPU')).toEqual({ mid: 30, firstFrames: 300, secondFrames: 300 })
+    expect(motionSplitPlan([5, 65.5], 10, 'dGPU')).toEqual({ mid: 35.2, firstFrames: 302, secondFrames: 303 })
+    expect(motionSplitPlan([0, 59.9], 10, 'dGPU')).toBeNull()
+    expect(motionSplitPlan([0, 120], 10, 'iGPU')).toBeNull()
+    expect(motionSplitPlan([0, 120], 10, 'CPU')).toBeNull()
+    expect(motionSplitPlan([0, 120], 10, undefined)).toBeNull()
+  })
+
+  it('resamples before downscaling for single or homogeneous ordinary moving clips', () => {
     const request = sampleRequest()
     const graph = (): string => buildAvatarMotionArgs(request, [0, 6], 10).join(' ')
     expect(graph()).toContain('fps=10.0000,trim=end_frame=60,scale=96:54')
@@ -155,8 +231,8 @@ describe('avatar main-process validation, motion, and alpha export', () => {
       { id: 'a', sourceId: 'source-1', sourceStart: 0, sourceEnd: 2 },
       { id: 'b', sourceId: 'source-1', sourceStart: 4, sourceEnd: 8 }
     ]
-    expect(graph().match(/scale=96:54/g)).toHaveLength(2)
-    expect(graph()).toContain('concat=n=2:v=1:a=0,fps=10.0000,trim=end_frame=60[vout]')
+    expect(graph().match(/scale=96:54/g)).toHaveLength(1)
+    expect(graph()).toContain('concat=n=2:v=1:a=0,fps=10.0000,trim=end_frame=60,scale=96:54')
     request.segments = [{ kind: 'freeze', id: 'f', sourceId: 'source-1', sourceTime: 1, duration: 6 }]
     expect(graph()).toContain("select='eq(n,0)',scale=96:54")
     expect(graph()).toContain('trim=end_frame=60[vout]')
@@ -179,10 +255,40 @@ describe('avatar main-process validation, motion, and alpha export', () => {
     expect(motionArgs).toContain('gray')
     expect(motionArgs.join(' ')).toContain('96:54')
 
+    // Homogeneous ordinary multi-cut sequences scale after fps/concat (lateScale);
+    // mixed resolutions or freeze segments scale per segment before concat.
+    const multiCutReq = sampleRequest()
+    const baseSrc = multiCutReq.sources[0]
+    if (!baseSrc) throw new Error('expected source')
+    multiCutReq.sources.push({
+      id: 'source-2',
+      metadata: { ...baseSrc.metadata, path: '/tmp/game2.mp4' }
+    })
+    multiCutReq.segments = [
+      { id: 'seg-1', sourceId: 'source-1', sourceStart: 0, sourceEnd: 3 },
+      { id: 'seg-2', sourceId: 'source-2', sourceStart: 0, sourceEnd: 3 }
+    ]
+    const homogeneousFilter = buildAvatarMotionArgs(multiCutReq, [0, 6], 10).join(' ')
+    expect(homogeneousFilter).toMatch(/concat=n=2:v=1:a=0,fps=10\.0000,trim=end_frame=60,scale=96:54/)
+    const mixedReq: ExportRequest = {
+      ...multiCutReq,
+      sources: [
+        baseSrc,
+        { id: 'source-2', metadata: { ...baseSrc.metadata, path: '/tmp/game2.mp4', width: 1920, height: 1080 } }
+      ]
+    }
+    const mixedFilter = buildAvatarMotionArgs(mixedReq, [0, 6], 10).join(' ')
+    expect(mixedFilter).not.toMatch(/trim=end_frame=60,scale=96:54/)
+
+    // Speech stream honors maxFrames while draining surplus PCM chunks cleanly.
+    const pcm = Buffer.alloc(16000 * 4)
+    const capped = await analyzeSpeechStream(Readable.from([pcm.subarray(0, 32000), pcm.subarray(32000)]), 16000, 12)
+    expect(capped).toHaveLength(12)
+
     const encodeArgs = buildAvatarEncodeArgs(512, 512, 30, '/tmp/out.webm')
     expect(encodeArgs).toContain('libvpx-vp9')
     expect(encodeArgs).toContain('yuva420p')
-    expect(encodeArgs.join(' ')).toContain('alphamerge')
+    expect(encodeArgs).toContain('format=yuva420p')
 
     clearAvatarAnalysisCache()
     const empty = await analyzeAvatarTimeline(req, [2, 2])
@@ -210,6 +316,23 @@ describe('avatar main-process validation, motion, and alpha export', () => {
       const analyzed = await analyzeAvatarTimeline(realReq, [0, 0.3], 'ai')
       expect(analyzed.speechFrames.length).toBeGreaterThan(10)
       expect(analyzed.motion.frames.length).toBeGreaterThan(2)
+
+      // Changing speechMode or narration overlays reuses the cached motion track instead of re-decoding video.
+      const standardAnalyzed = await analyzeAvatarTimeline(realReq, [0, 0.3], 'standard')
+      expect(standardAnalyzed.motion).toBe(analyzed.motion)
+
+      const noNarrationReq: ExportRequest = { ...realReq, overlays: [] }
+      const noNarrationAnalyzed = await analyzeAvatarTimeline(noNarrationReq, [0, 0.3], 'standard')
+      expect(noNarrationAnalyzed.motion).toBe(analyzed.motion)
+
+      // Changing the requested range misses the motion cache.
+      const shorterAnalyzed = await analyzeAvatarTimeline(noNarrationReq, [0, 0.2], 'standard')
+      expect(shorterAnalyzed.motion).not.toBe(analyzed.motion)
+
+      // Clearing the cache drops the memoized motion track.
+      clearAvatarAnalysisCache()
+      const freshAnalyzed = await analyzeAvatarTimeline(noNarrationReq, [0, 0.3], 'standard')
+      expect(freshAnalyzed.motion).not.toBe(analyzed.motion)
     } finally {
       await rm(tmpDir, { recursive: true, force: true })
     }

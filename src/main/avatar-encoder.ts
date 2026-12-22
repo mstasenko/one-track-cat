@@ -45,7 +45,7 @@ export function buildAvatarEncodeArgs(width: number, height: number, fps: number
     '-hide_banner', '-loglevel', 'error', '-y',
     '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${width}x${height}`, '-r', String(fps),
     '-i', 'pipe:0',
-    '-vf', 'split[c][a];[a]alphaextract[m];[c]format=yuv420p[y];[y][m]alphamerge',
+    '-vf', 'format=yuva420p',
     '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p',
     // Row multithreading keeps realtime VP9 fast (~370 fps) without 4x lossless tmpfs bloat.
     '-b:v', '0', '-crf', '24', '-threads', '4', '-row-mt', '1',

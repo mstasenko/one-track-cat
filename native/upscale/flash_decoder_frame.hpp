@@ -76,4 +76,16 @@ void normalizeAndScatterFlashDecoderTile(const std::uint16_t* raw_bf16,
                                           float* destination,
                                           std::size_t destination_elements);
 
+// Validate one complete raw BF16 [3,184,3840] tile (including halo/discarded
+// rows) and scatter only the top-left visible crop directly into caller-owned
+// interleaved RGB8 [visible_height, visible_width, 3] using the exact 64 KiB
+// BF16->u8 LUT derived from normalizationLut().
+void normalizeAndScatterFlashDecoderTileRgb8(const std::uint16_t* raw_bf16,
+                                              std::size_t raw_elements,
+                                              std::size_t lane,
+                                              std::size_t visible_height,
+                                              std::size_t visible_width,
+                                              std::uint8_t* destination,
+                                              std::size_t destination_elements);
+
 }  // namespace otc::upscale

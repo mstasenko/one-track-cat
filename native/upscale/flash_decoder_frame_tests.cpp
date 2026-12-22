@@ -340,6 +340,108 @@ void checkRgbPackingRejectsBeforeWrite() {
   invoke(rgb, frame.size(), bad, latents.data(), latents.size(), 0, packed.data(), packed.size());
 }
 
+void checkFusedRgb8AllBf16AndLanes() {
+  constexpr auto rawElements = otc::upscale::kFlashDecoderFrameChannels *
+                               otc::upscale::kFlashDecoderFrameTileRows *
+                               otc::upscale::kFlashDecoderFrameWorkingWidth;
+  auto publish8 = [](float value) -> std::uint8_t {
+    require(std::isfinite(value), "reference value is non-finite");
+    const float clipped = std::clamp(value, -1.0f, 1.0f);
+    return static_cast<std::uint8_t>(static_cast<double>((clipped + 1.0f) * 127.5f) + 0.5);
+  };
+
+  // Exhaustively verify all 65,024 valid BF16 bit patterns across R/G/B and
+  // verify all 512 invalid patterns (0x7f00..0x7fff, 0xff00..0xffff) reject
+  // without touching destination memory.
+  constexpr std::size_t visibleHeight = 2160;
+  constexpr std::size_t visibleWidth = 3840;
+  constexpr std::size_t plane = visibleHeight * visibleWidth;
+  constexpr std::size_t rawPlane = otc::upscale::kFlashDecoderFrameTileRows *
+                                   otc::upscale::kFlashDecoderFrameWorkingWidth;
+  std::vector<std::uint16_t> raw(rawElements, 0);
+  std::size_t validCount = 0;
+  for (std::size_t bits = 0; bits <= 0xffff; ++bits) {
+    if ((bits & 0x7fffU) < 0x7f00U) {
+      const auto word = static_cast<std::uint16_t>(bits);
+      raw[validCount] = word;
+      raw[rawPlane + validCount] = word;
+      raw[2 * rawPlane + validCount] = word;
+      ++validCount;
+    }
+  }
+  require(validCount == 65024, "expected 65024 valid BF16 words");
+
+  std::vector<float> refPlanar(3 * plane, 0.0f);
+  std::vector<std::uint8_t> actualRgb(3 * plane, 0x5a);
+  otc::upscale::normalizeAndScatterFlashDecoderTile(
+      raw.data(), raw.size(), 0, visibleHeight, visibleWidth,
+      refPlanar.data(), refPlanar.size());
+  otc::upscale::normalizeAndScatterFlashDecoderTileRgb8(
+      raw.data(), raw.size(), 0, visibleHeight, visibleWidth,
+      actualRgb.data(), actualRgb.size());
+  for (std::size_t i = 0; i < validCount; ++i) {
+    for (std::size_t c = 0; c < 3; ++c) {
+      const auto expected = publish8(refPlanar[c * plane + i]);
+      require(actualRgb[i * 3 + c] == expected,
+              "fused RGB8 LUT differs from reference normalization+publish8");
+    }
+  }
+
+  // Test all 512 invalid BF16 bit patterns in the discarded halo row.
+  std::vector<std::uint8_t> tiny(3, 0x77);
+  raw.assign(rawElements, 0);
+  std::size_t invalidCount = 0;
+  for (std::size_t bits = 0; bits <= 0xffff; ++bits) {
+    if ((bits & 0x7fffU) >= 0x7f00U) {
+      raw.back() = static_cast<std::uint16_t>(bits);
+      expectRejected([&] {
+        otc::upscale::normalizeAndScatterFlashDecoderTileRgb8(
+            raw.data(), raw.size(), 0, 1, 1, tiny.data(), tiny.size());
+      }, "invalid BF16 word was accepted by fused RGB8 scatter");
+      require(tiny[0] == 0x77 && tiny[1] == 0x77 && tiny[2] == 0x77,
+              "fused RGB8 scatter wrote before full halo validation");
+      ++invalidCount;
+    }
+  }
+  require(invalidCount == 512, "expected 512 invalid BF16 words");
+
+  // Full 16-lane UHD byte parity including halo and bottom-crop exclusion.
+  for (std::size_t i = 0; i < raw.size(); ++i)
+    raw[i] = static_cast<std::uint16_t>(((i * 193U) % 0x7f00U) | (((i / 0x7f00U) % 2U) << 15U));
+  std::fill(refPlanar.begin(), refPlanar.end(), 0.0f);
+  std::fill(actualRgb.begin(), actualRgb.end(), 0x33);
+  for (std::size_t lane = 0; lane < 16; ++lane) {
+    raw[0] = static_cast<std::uint16_t>(0x3f00U + lane);
+    otc::upscale::normalizeAndScatterFlashDecoderTile(
+        raw.data(), raw.size(), lane, visibleHeight, visibleWidth,
+        refPlanar.data(), refPlanar.size());
+    otc::upscale::normalizeAndScatterFlashDecoderTileRgb8(
+        raw.data(), raw.size(), lane, visibleHeight, visibleWidth,
+        actualRgb.data(), actualRgb.size());
+  }
+  for (std::size_t i = 0; i < plane; ++i) {
+    for (std::size_t c = 0; c < 3; ++c) {
+      require(actualRgb[i * 3 + c] == publish8(refPlanar[c * plane + i]),
+              "16-lane fused RGB8 frame differs from planar reference");
+    }
+  }
+
+  // Overlap and extent rejection.
+  expectRejected([&] {
+    otc::upscale::normalizeAndScatterFlashDecoderTileRgb8(
+        raw.data(), raw.size(), 0, 1, 1,
+        reinterpret_cast<std::uint8_t*>(raw.data()), 3);
+  }, "overlapping RGB8 buffer was accepted");
+  expectRejected([&] {
+    otc::upscale::normalizeAndScatterFlashDecoderTileRgb8(
+        raw.data(), raw.size() - 1, 0, 1, 1, tiny.data(), tiny.size());
+  }, "short raw buffer was accepted by fused RGB8 scatter");
+  expectRejected([&] {
+    otc::upscale::normalizeAndScatterFlashDecoderTileRgb8(
+        raw.data(), raw.size(), 0, 1, 1, tiny.data(), 2);
+  }, "short destination was accepted by fused RGB8 scatter");
+}
+
 }  // namespace
 
 int main() {
@@ -351,9 +453,10 @@ int main() {
     checkLqRgbPacking();
     checkRgbPacking();
     checkRgbPackingRejectsBeforeWrite();
+    checkFusedRgb8AllBf16AndLanes();
     std::cout << "flash_decoder_frame=pass descriptors=16 all_finite_bf16_words=65024 "
-                 "core_only=pass bottom_crop=pass malformed=pass rgb_pack=pass core_calls=0 "
-                 "device_calls=0\n";
+                 "core_only=pass bottom_crop=pass malformed=pass rgb_pack=pass fused_rgb8=pass "
+                 "core_calls=0 device_calls=0\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << "flash_decoder_frame=fail: " << error.what() << '\n';

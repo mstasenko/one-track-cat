@@ -207,6 +207,77 @@ void testAliasAndNonfiniteRejectionBeforeMutation() {
   assert(slab == before);
 }
 
+void testCombineIntoStagingSinglePass() {
+  const auto geometry = otc::upscale::makeFlashTokenGeometry(4U, 8U, 160U);
+  const auto words = geometry.tokenCount() * 1536U;
+  std::vector<std::uint16_t> canonical(words, 0x3f80U);
+  std::vector<std::uint16_t> condition(words, 0x3b80U);
+  canonical[0U] = 0x4000U;
+  condition[words - 1U] = 0x4040U;
+
+  // Full 32-window slab and short 8-window terminal slab must match two-pass
+  // combine identically and zero the padded tail of the private staging slab.
+  std::vector<std::uint16_t> reference(otc::upscale::flashTokenSlabWords(32U));
+  std::vector<std::uint16_t> staging(otc::upscale::flashTokenSlabWords(32U));
+  for (std::size_t start = 0U; start < geometry.windowCount(); start += 32U) {
+    const auto count = std::min<std::size_t>(32U, geometry.windowCount() - start);
+    std::fill(reference.begin(), reference.end(), 0U);
+    std::fill(staging.begin(), staging.end(), 0xffffU);
+    otc::upscale::flashCombineTokenSlab(geometry, {canonical.data(), canonical.size()},
+                                        {condition.data(), condition.size()}, start,
+                                        count, {reference.data(), reference.size()});
+    otc::upscale::flashCombineTokenSlabIntoStaging(
+        geometry, {canonical.data(), canonical.size()},
+        {condition.data(), condition.size()}, start, count,
+        {staging.data(), staging.size()});
+    assert(staging == reference);
+    const auto valid = otc::upscale::flashTokenSlabWords(count);
+    for (std::size_t i = valid; i < staging.size(); ++i) assert(staging[i] == 0U);
+  }
+
+  // Non-finite words at first and last positions, signaling/quiet NaN, and
+  // BF16 overflow (both sum=inf and rounded overflow) must all be rejected.
+  const auto tiny = otc::upscale::makeFlashTokenGeometry(4U, 8U, 8U);
+  const auto tinyWords = tiny.tokenCount() * 1536U;
+  std::vector<std::uint16_t> left(tinyWords, 0x3f80U);
+  std::vector<std::uint16_t> right(tinyWords, 0x3f80U);
+  std::vector<std::uint16_t> out(otc::upscale::flashTokenSlabWords(2U), 0x1234U);
+  for (const auto bad : {std::uint16_t{0x7f80U}, std::uint16_t{0xff80U},
+                         std::uint16_t{0x7fc1U}, std::uint16_t{0xffffU}}) {
+    left[0U] = bad;
+    rejects([&] {
+      otc::upscale::flashCombineTokenSlabIntoStaging(
+          tiny, {left.data(), left.size()}, {right.data(), right.size()}, 0U, 2U,
+          {out.data(), out.size()});
+    });
+    left[0U] = 0x3f80U;
+    right[tinyWords - 1U] = bad;
+    rejects([&] {
+      otc::upscale::flashCombineTokenSlabIntoStaging(
+          tiny, {left.data(), left.size()}, {right.data(), right.size()}, 0U, 2U,
+          {out.data(), out.size()});
+    });
+    right[tinyWords - 1U] = 0x3f80U;
+  }
+  std::fill(left.begin(), left.end(), 0x7f7fU);
+  std::fill(right.begin(), right.end(), 0x7f7fU);
+  rejects([&] {
+    otc::upscale::flashCombineTokenSlabIntoStaging(
+        tiny, {left.data(), left.size()}, {right.data(), right.size()}, 0U, 2U,
+        {out.data(), out.size()});
+  });
+  // Alias rejection must fire before writing any word.
+  std::fill(left.begin(), left.end(), 0x3f80U);
+  std::fill(right.begin(), right.end(), 0x3f80U);
+  const auto snapshot = right;
+  rejects([&] {
+    otc::upscale::flashCombineTokenSlabIntoStaging(
+        tiny, {left.data(), left.size()}, {left.data(), left.size()}, 0U, 2U,
+        {right.data(), right.size()});
+  });
+  assert(right == snapshot);
+}
+
 }  // namespace
 
 int main() {
@@ -216,6 +287,7 @@ int main() {
     testSlabIndicesMatchSourceWindowPartition();
     testCombineRneAndFailureAtomicity();
     testAliasAndNonfiniteRejectionBeforeMutation();
+    testCombineIntoStagingSinglePass();
     std::cout << "flash tokens: PASS\n";
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

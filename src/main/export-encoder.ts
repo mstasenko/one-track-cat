@@ -21,6 +21,7 @@ export type VaapiCodec = VaapiVideoCodec
 
 export interface ExportEncoder {
   executable: string
+  devicePath?: string
   input: string[]
   filterSuffix: string
   /** Filter needed after raw RGB input has been read by a hardware encoder. */
@@ -85,7 +86,9 @@ function vaapiEncoder(executable: string, device: RenderDevice, codec: VaapiCode
   const hardwareLabel = renderDeviceHardwareLabel(device)
   return {
     executable,
-    input: ['-vaapi_device', device.path],
+    devicePath: device.path,
+    // Bind hwupload explicitly to the encoder device so an iGPU decode input never steals upload affinity.
+    input: ['-init_hw_device', `vaapi=enc:${device.path}`, '-filter_hw_device', 'enc'],
     filterSuffix: 'format=nv12,hwupload[hardwarev]',
     rawVideoFilter: 'format=nv12,hwupload',
     videoLabel: () => 'hardwarev',
@@ -133,27 +136,69 @@ export async function accessibleIntelDecodeDevice(): Promise<string | undefined>
   return undefined
 }
 
-/** Returns an accessible Intel iGPU for decode while leaving a dGPU to inference/encoding. */
-export async function integratedDecodeDevice(sources: readonly { path: string }[] = []): Promise<string | undefined> {
+const decodeProbeCache = new Map<string, boolean>()
+const MAX_DECODE_PROBE_CACHE = 64
+
+async function probeDecodeSource(
+  executable: string,
+  devicePath: string,
+  source: { path: string; modifiedAt?: number; size?: number }
+): Promise<boolean> {
+  const cacheKey = source.modifiedAt !== undefined
+    ? `${executable}|${devicePath}|${source.path}|${source.modifiedAt}|${source.size ?? ''}`
+    : null
+  if (cacheKey) {
+    const cached = decodeProbeCache.get(cacheKey)
+    if (cached !== undefined) return cached
+  }
+  let ok: boolean
+  try {
+    await execFileAsync(executable, [
+      '-hide_banner', '-loglevel', 'error', '-hwaccel', 'vaapi',
+      '-hwaccel_device', devicePath, '-i', source.path,
+      '-frames:v', '1', '-an', '-sn', '-f', 'null', '-'
+    ], { timeout: 5_000 })
+    ok = true
+  } catch {
+    ok = false
+  }
+  if (cacheKey) {
+    if (decodeProbeCache.size >= MAX_DECODE_PROBE_CACHE) decodeProbeCache.clear()
+    decodeProbeCache.set(cacheKey, ok)
+  }
+  return ok
+}
+
+/** Probes whether all distinct sources decode cleanly via VAAPI on `devicePath`, reusing the memo cache. */
+export async function probeVaapiSurfaceDecode(
+  executable: string,
+  devicePath: string,
+  sources: readonly { path: string; modifiedAt?: number; size?: number }[]
+): Promise<boolean> {
+  if (process.env.otc_CPU_ONLY === '1') return false
+  try {
+    await access(devicePath, constants.R_OK | constants.W_OK)
+    const seen = new Set<string>()
+    for (const source of sources) {
+      if (seen.has(source.path)) continue
+      seen.add(source.path)
+      if (!(await probeDecodeSource(executable, devicePath, source))) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Returns an accessible Intel iGPU for CPU-filter decode, avoiding round-tripping through the encoding dGPU. */
+export async function integratedDecodeDevice(
+  sources: readonly { path: string; modifiedAt?: number; size?: number }[] = []
+): Promise<string | undefined> {
   if (process.env.otc_CPU_ONLY === '1') return undefined
   const device = (await renderDevices()).find((candidate) => renderDeviceHardwareLabel(candidate) === 'iGPU')
   if (!device) return undefined
-  try {
-    await access(device.path, constants.R_OK | constants.W_OK)
-    // Pin VAAPI rather than FFmpeg's auto selection, which can initialize CUDA
-    // even with an Intel render-node argument. Unsupported inputs retain CPU
-    // decoding instead of making an otherwise valid export fail.
-    for (const path of new Set(sources.map((source) => source.path))) {
-      await execFileAsync(ffmpegPath(), [
-        '-hide_banner', '-loglevel', 'error', '-hwaccel', 'vaapi',
-        '-hwaccel_device', device.path, '-i', path,
-        '-frames:v', '1', '-an', '-sn', '-f', 'null', '-'
-      ], { timeout: 5_000 })
-    }
-    return device.path
-  } catch {
-    return undefined
-  }
+  const ok = await probeVaapiSurfaceDecode(ffmpegPath(), device.path, sources)
+  return ok ? device.path : undefined
 }
 
 export function vaapiProbeArgs(renderDevice: string, codec: VaapiCodec): string[] {

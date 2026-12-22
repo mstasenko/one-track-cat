@@ -11,24 +11,39 @@ const HALF_PITCH = PITCH_SPAN >> 1
 const LOOKAHEAD = Math.max(HALF_FFT, HALF_PITCH + MAX_LAG) + 2
 
 const hann = new Float64Array(FFT_SIZE)
-for (let i = 0; i < FFT_SIZE; i += 1) hann[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / FFT_SIZE)
+const bitReverse = new Uint16Array(FFT_SIZE)
+const twiddleCos = new Float64Array(FFT_SIZE)
+const twiddleSin = new Float64Array(FFT_SIZE)
+for (let i = 0, j = 0; i < FFT_SIZE; i += 1) {
+  hann[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / FFT_SIZE)
+  bitReverse[i] = j
+  let b = FFT_SIZE >> 1
+  for (; j & b; b >>= 1) j ^= b
+  j |= b
+}
+for (let w = 2; w <= FFT_SIZE; w *= 2) {
+  const half = w >> 1
+  for (let k = 0; k < half; k += 1) {
+    twiddleCos[half + k] = Math.cos((2 * Math.PI * k) / w)
+    twiddleSin[half + k] = -Math.sin((2 * Math.PI * k) / w)
+  }
+}
 
-function computeSpectrum(ring: Float32Array, center: number, rate: number): [number, number, number, number, number, number] {
-  const re = new Float64Array(FFT_SIZE)
-  const im = new Float64Array(FFT_SIZE)
+function computeSpectrum(
+  ring: Float32Array, center: number, rate: number, re: Float64Array, im: Float64Array
+): [number, number, number, number, number, number] {
+  im.fill(0)
   const start = center - HALF_FFT
-  for (let i = 0, j = 0; i < FFT_SIZE; i += 1) {
-    re[j] = (ring[start + i] ?? 0) * (hann[i] ?? 0)
-    let b = FFT_SIZE >> 1
-    for (; j & b; b >>= 1) j ^= b
-    j |= b
+  for (let i = 0; i < FFT_SIZE; i += 1) {
+    re[bitReverse[i] ?? 0] = (ring[start + i] ?? 0) * (hann[i] ?? 0)
   }
   for (let w = 2; w <= FFT_SIZE; w *= 2) {
-    for (let k = 0; k < w / 2; k += 1) {
-      const a = Math.cos((2 * Math.PI * k) / w)
-      const b = -Math.sin((2 * Math.PI * k) / w)
+    const half = w >> 1
+    for (let k = 0; k < half; k += 1) {
+      const a = twiddleCos[half + k] ?? 0
+      const b = twiddleSin[half + k] ?? 0
       for (let i = k; i < FFT_SIZE; i += w) {
-        const j = i + w / 2
+        const j = i + half
         const r = a * (re[j] ?? 0) - b * (im[j] ?? 0)
         const s = b * (re[j] ?? 0) + a * (im[j] ?? 0)
         re[j] = (re[i] ?? 0) - r
@@ -54,15 +69,18 @@ function computeSpectrum(ring: Float32Array, center: number, rate: number): [num
 
 function computePitch(ring: Float32Array, center: number, rate: number): number {
   const start = center - HALF_PITCH
+  let xx = 0
+  for (let i = start; i < start + PITCH_SPAN; i += 4) {
+    const x = ring[i] ?? 0
+    xx += x * x
+  }
   const scoreLag = (k: number): number => {
     let xy = 0
-    let xx = 0
     let yy = 0
     for (let i = start; i < start + PITCH_SPAN; i += 4) {
       const x = ring[i] ?? 0
       const y = ring[i + k] ?? 0
       xy += x * y
-      xx += x * x
       yy += y * y
     }
     return xy / Math.sqrt(xx * yy + 1e-10)
@@ -92,8 +110,10 @@ function computePitch(ring: Float32Array, center: number, rate: number): number 
   return best > 0.29 && lag > 0 ? rate / lag : 0
 }
 
-function extractFrame(ring: Float32Array, center: number, index: number, rate: number): AvatarSpeechRawFrame {
-  const bands = computeSpectrum(ring, center, rate)
+function extractFrame(
+  ring: Float32Array, center: number, index: number, rate: number, re: Float64Array, im: Float64Array
+): AvatarSpeechRawFrame {
+  const bands = computeSpectrum(ring, center, rate, re, im)
   const energy = Math.hypot(bands[0], bands[1], bands[2], bands[3], bands[4], bands[5])
   const norm = bands[0] + bands[1] + bands[2] + bands[3] + bands[4] + bands[5] + 0.0001
   const f0 = energy > 0.012 ? computePitch(ring, center, rate) : 0
@@ -112,6 +132,8 @@ export async function analyzeSpeechStream(
   maxFrames = 180_000
 ): Promise<AvatarSpeechRawFrame[]> {
   const frames: AvatarSpeechRawFrame[] = []
+  const re = new Float64Array(FFT_SIZE)
+  const im = new Float64Array(FFT_SIZE)
   let ring = new Float32Array(8192)
   // Leading zeros match negative sample indices at t = 0.
   let writePos = HALF_FFT
@@ -138,6 +160,11 @@ export async function analyzeSpeechStream(
   }
 
   for await (const chunk of stream as AsyncIterable<Buffer>) {
+    // Once the frame cap is reached, drain remaining PCM without growing the ring.
+    if (frames.length >= maxFrames) {
+      leftover = Buffer.alloc(0)
+      continue
+    }
     const merged = leftover.length > 0 ? Buffer.concat([leftover, chunk]) : chunk
     const usable = merged.length - (merged.length % 4)
     leftover = usable < merged.length ? Buffer.from(merged.subarray(usable)) : Buffer.alloc(0)
@@ -146,7 +173,7 @@ export async function analyzeSpeechStream(
     new Uint8Array(floats.buffer).set(merged.subarray(0, usable))
     appendSamples(floats)
     while (nextCenter + LOOKAHEAD <= writePos && frames.length < maxFrames) {
-      frames.push(extractFrame(ring, nextCenter, frames.length, rate))
+      frames.push(extractFrame(ring, nextCenter, frames.length, rate, re, im))
       nextCenter += HOP
     }
   }
@@ -156,7 +183,7 @@ export async function analyzeSpeechStream(
     appendSamples(new Float32Array(LOOKAHEAD))
     const finalLimit = writePos - LOOKAHEAD
     while (nextCenter < finalLimit && frames.length < maxFrames) {
-      frames.push(extractFrame(ring, nextCenter, frames.length, rate))
+      frames.push(extractFrame(ring, nextCenter, frames.length, rate, re, im))
       nextCenter += HOP
     }
   }

@@ -35,6 +35,7 @@ export interface FacePipelineOptions {
 }
 
 export type FacePipelineCommands =
+  | [FaceCommand, FaceCommand]
   | [FaceCommand, FaceCommand, FaceCommand]
   | [FaceCommand, FaceCommand, FaceCommand, FaceCommand]
 
@@ -142,6 +143,7 @@ export async function runFacePipeline(
   const upscaling = options.phase === 'upscaling'
   const directDecoderInput = process.platform === 'linux'
   const encodingContext = !upscaling && (options.phase === 'encoding' || options.encodingHardwareLabel !== undefined)
+  const directWriterInput = process.platform === 'linux' && (upscaling || encodingContext)
   const encodingProcessingLabel = encodingContext
     ? options.encodingHardwareLabel ? `Encoding video using ${options.encodingHardwareLabel}`
       : label === 'Masking faces' ? 'Encoding video' : label
@@ -401,9 +403,9 @@ export async function runFacePipeline(
       if (failure) break
       let child: FaceProcess
       try {
-        const directInput = directDecoderInput && index === 1
-          ? children[0]?.stdout
-          : undefined
+        const useDirect = (directDecoderInput && index === 1) ||
+          (directWriterInput && index === commands.length - 1 && index > 1 && !hasElevated)
+        const directInput = useDirect ? children[index - 1]?.stdout : undefined
         child = spawnFaceProcess(command.executable, command.args,
           ffmpegEnvironment(command.executable, directDecoderInput && index === 0), directInput)
       } catch (error) {
@@ -421,16 +423,10 @@ export async function runFacePipeline(
       })
       if (index === 0) child.stderr.once('end', flushPreparationStderr)
       if (index === 1 && options.onWorkerStderr) {
-        stderrCapture = Promise.resolve()
-          .then(() => {
-            const capture = options.onWorkerStderr?.(child.stderr)
-            return capture
-          })
-          .then(() => undefined)
-          .catch(() => {
-            child.stderr.on('error', () => undefined)
-            child.stderr.resume()
-          })
+        stderrCapture = Promise.resolve().then(() => options.onWorkerStderr?.(child.stderr)).then(() => undefined).catch(() => {
+          child.stderr.on('error', () => undefined)
+          child.stderr.resume()
+        })
       }
       child.once('error', (error) => fail(authorizationError(command, error) ?? error))
       // A downstream error closes its input; the child exit remains the authoritative failure.

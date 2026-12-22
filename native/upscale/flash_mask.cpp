@@ -53,23 +53,28 @@ void validatePooled(const float* values,
   }
 }
 
-bool inWindow(std::size_t coordinate,
-              std::size_t extent,
-              std::size_t center,
-              std::size_t localRange) {
-  // This is the source's signed interval expressed without unsigned
-  // subtraction.  In particular, a large local range cannot wrap at zero.
+// Inclusive overflow-free interval matching the source's signed window math.
+std::pair<std::size_t, std::size_t> windowBounds(std::size_t center,
+                                                 std::size_t extent,
+                                                 std::size_t localRange) {
   const std::size_t half = localRange / 2U;
   if (half > center) {
     const std::size_t delta = half - center;
-    if (delta >= localRange) return false;
     const std::size_t upper = localRange - 1U - delta;
-    return coordinate <= std::min(upper, extent - 1U);
+    return {0U, std::min(upper, extent - 1U)};
   }
   const std::size_t start = center - half;
   const std::size_t width = localRange - 1U;
   const std::size_t available = (extent - 1U) - start;
   const std::size_t upper = width >= available ? extent - 1U : start + width;
+  return {start, upper};
+}
+
+bool inWindow(std::size_t coordinate,
+              std::size_t extent,
+              std::size_t center,
+              std::size_t localRange) {
+  const auto [start, upper] = windowBounds(center, extent, localRange);
   return coordinate >= start && coordinate <= upper;
 }
 
@@ -276,15 +281,24 @@ void strictGroupedTopk(std::vector<std::uint8_t>& mask,
   }
 }
 
-}  // namespace
+struct ValidatedMaskInputs final {
+  std::size_t spatialBlocks = 0U;
+  std::size_t groups = 0U;
+  std::size_t topk = 0U;
+  std::size_t groupedTemporal = 0U;
+  std::size_t groupRows = 0U;
+  std::size_t groupWidth = 0U;
+  std::size_t qElements = 0U;
+  std::size_t kElements = 0U;
+};
 
-FlashMaskLayout buildFlashMaskLayout(const float* q,
-                                     std::size_t qHeads,
-                                     std::size_t qBlocks,
-                                     const float* k,
-                                     std::size_t kHeads,
-                                     std::size_t kBlocks,
-                                     const FlashMaskConfig& config) {
+ValidatedMaskInputs validateMaskInputs(const float* q,
+                                       std::size_t qHeads,
+                                       std::size_t qBlocks,
+                                       const float* k,
+                                       std::size_t kHeads,
+                                       std::size_t kBlocks,
+                                       const FlashMaskConfig& config) {
   require(qHeads == kHeads, "Q/K head counts differ");
   require(kBlocks <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()),
           "key block count exceeds int32 index capacity");
@@ -311,6 +325,24 @@ FlashMaskLayout buildFlashMaskLayout(const float* q,
   const std::size_t groupRows = qBlocks / groupedTemporal;
   const std::size_t groupWidth = checkedMultiply(groupRows, kBlocks, "group");
   require(groupWidth > 0U, "group width must be positive");
+  return {spatialBlocks, kBlocks / spatialBlocks, topk, groupedTemporal, groupRows,
+          groupWidth, checkedTensorElements(qHeads, qBlocks, "Q pooled input"),
+          checkedTensorElements(kHeads, kBlocks, "K pooled input")};
+}
+
+}  // namespace
+
+FlashMaskLayout buildFlashMaskLayout(const float* q,
+                                     std::size_t qHeads,
+                                     std::size_t qBlocks,
+                                     const float* k,
+                                     std::size_t kHeads,
+                                     std::size_t kBlocks,
+                                     const FlashMaskConfig& config) {
+  const auto info = validateMaskInputs(q, qHeads, qBlocks, k, kHeads, kBlocks, config);
+  const std::size_t spatialBlocks = info.spatialBlocks;
+  const std::size_t topk = info.topk;
+  const std::size_t groupedTemporal = info.groupedTemporal;
 
   const auto candidates = candidateMask(
       qBlocks, kBlocks, config.spatialRows, config.spatialCols,
@@ -328,9 +360,7 @@ FlashMaskLayout buildFlashMaskLayout(const float* q,
       std::copy(candidates.begin(), candidates.end(),
                 result.blockMask.begin() + head * qBlocks * kBlocks);
   } else {
-    const auto qElements = checkedTensorElements(qHeads, qBlocks, "Q pooled input");
-    const auto kElements = checkedTensorElements(kHeads, kBlocks, "K pooled input");
-    const double bound = scoreBound(q, qElements, k, kElements);
+    const double bound = scoreBound(q, info.qElements, k, info.kElements);
     const bool shortcut = shortcutSafe(
         candidates, qBlocks, kBlocks, groupedTemporal, topk, bound);
     if (shortcut) {
@@ -353,7 +383,7 @@ FlashMaskLayout buildFlashMaskLayout(const float* q,
 
   std::size_t keep = spatialBlocks;
   if (config.cacheTemporalGroups != 0U) {
-    if (config.cacheTemporalGroups > kBlocks / spatialBlocks)
+    if (config.cacheTemporalGroups > info.groups)
       keep = kBlocks;
     else
       keep = config.cacheTemporalGroups * spatialBlocks;
@@ -371,6 +401,107 @@ FlashMaskLayout buildFlashMaskLayout(const float* q,
     }
   }
   return result;
+}
+
+std::optional<FlashDirectMask> tryPrepareFlashDirectIds(
+    const float* q,
+    std::size_t qHeads,
+    std::size_t qBlocks,
+    const float* k,
+    std::size_t kHeads,
+    std::size_t kBlocks,
+    const FlashMaskConfig& config) {
+  const auto info = validateMaskInputs(q, qHeads, qBlocks, k, kHeads, kBlocks, config);
+  if (!config.localRange.has_value() || kBlocks > 2550U || info.groups == 0U)
+    return std::nullopt;
+  const std::size_t localRange = *config.localRange;
+  std::size_t rowSum = 0U;
+  std::size_t maxRowSpan = 0U;
+  for (std::size_t row = 0U; row < config.spatialRows; ++row) {
+    const auto [lo, hi] = windowBounds(row, config.spatialRows, localRange);
+    const std::size_t span = hi - lo + 1U;
+    rowSum += span;
+    maxRowSpan = std::max(maxRowSpan, span);
+  }
+  std::size_t colSum = 0U;
+  std::size_t maxColSpan = 0U;
+  for (std::size_t col = 0U; col < config.spatialCols; ++col) {
+    const auto [lo, hi] = windowBounds(col, config.spatialCols, localRange);
+    const std::size_t span = hi - lo + 1U;
+    colSum += span;
+    maxColSpan = std::max(maxColSpan, span);
+  }
+  // Exact group candidate count matches shortcutSafe without building the dense mask.
+  const std::size_t spatialPairs = checkedMultiply(rowSum, colSum, "direct candidates");
+  const std::size_t groupCandidates = checkedMultiply(
+      checkedMultiply(spatialPairs, info.groups, "direct candidates"),
+      config.temporalBlockSize, "direct candidates");
+  const std::size_t perQueryMax = checkedMultiply(
+      checkedMultiply(maxRowSpan, maxColSpan, "direct row"), info.groups, "direct row");
+  if (config.isSparse) {
+    const double bound = scoreBound(q, info.qElements, k, info.kElements);
+    const std::size_t count = std::min(info.groupWidth - 1U, info.topk);
+    if (!(std::isfinite(bound) &&
+          bound <= static_cast<double>(std::numeric_limits<float>::max()) / 4.0 &&
+          groupCandidates < info.groupWidth && count >= groupCandidates))
+      return std::nullopt;
+  }
+  return FlashDirectMask{qHeads, qBlocks, kBlocks, config.spatialRows,
+                         config.spatialCols, info.groups, localRange, perQueryMax};
+}
+
+void fillFlashDirectOrderedIds(const FlashDirectMask& plan,
+                               std::size_t queryStart,
+                               std::size_t queryCount,
+                               std::size_t queryBatch,
+                               std::size_t capacity,
+                               std::int32_t* out) {
+  requirePositive(plan.heads, "direct-ID heads");
+  requirePositive(plan.queryBlocks, "direct-ID query blocks");
+  requirePositive(plan.keyBlocks, "direct-ID key blocks");
+  requirePositive(plan.spatialRows, "direct-ID spatial rows");
+  requirePositive(plan.spatialCols, "direct-ID spatial cols");
+  requirePositive(plan.groups, "direct-ID groups");
+  requirePositive(plan.localRange, "direct-ID local range");
+  requirePositive(queryBatch, "direct-ID batch");
+  requirePositive(capacity, "direct-ID capacity");
+  require(plan.keyBlocks <= 2550U, "direct-ID key blocks exceed split-key limit");
+  require(capacity <= 2550U, "direct-ID capacity exceeds split-key limit");
+  const std::size_t spatialBlocks =
+      checkedMultiply(plan.spatialRows, plan.spatialCols, "direct-ID spatial grid");
+  require(checkedMultiply(spatialBlocks, plan.groups, "direct-ID key blocks") == plan.keyBlocks,
+          "direct-ID key count mismatch");
+  require(plan.perQueryMax <= capacity, "direct-ID row exceeds capacity");
+  require(queryStart < plan.queryBlocks && queryCount <= plan.queryBlocks - queryStart &&
+              queryCount <= queryBatch, "direct-ID query slice is out of range");
+  require(out != nullptr, "direct-ID output pointer is null");
+  const std::size_t headStride = checkedMultiply(queryBatch, capacity, "direct-ID head stride");
+  (void)checkedMultiply(plan.heads, headStride, "direct-ID output");
+
+  std::fill_n(out, headStride, std::int32_t{-1});
+  for (std::size_t i = 0U; i < queryBatch; ++i) {
+    auto* dst = out + i * capacity;
+    if (i >= queryCount) {
+      dst[0] = 0;
+      continue;
+    }
+    const std::size_t s = (queryStart + i) % spatialBlocks;
+    const auto [yLo, yHi] = windowBounds(s / plan.spatialCols, plan.spatialRows, plan.localRange);
+    const auto [xLo, xHi] = windowBounds(s % plan.spatialCols, plan.spatialCols, plan.localRange);
+    std::size_t written = 0U;
+    for (std::size_t g = 0U; g < plan.groups; ++g) {
+      const std::size_t gBase = g * spatialBlocks;
+      for (std::size_t a = yLo; a <= yHi; ++a) {
+        const std::size_t rowBase = gBase + a * plan.spatialCols;
+        for (std::size_t b = xLo; b <= xHi; ++b) {
+          require(written < capacity, "direct-ID row exceeds capacity");
+          dst[written++] = static_cast<std::int32_t>(rowBase + b);
+        }
+      }
+    }
+  }
+  for (std::size_t h = 1U; h < plan.heads; ++h)
+    std::copy_n(out, headStride, out + h * headStride);
 }
 
 std::vector<std::int32_t> packFlashOrderedIds(

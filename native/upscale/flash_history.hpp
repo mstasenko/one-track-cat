@@ -101,6 +101,11 @@ class FlashHistoryView final {
   std::shared_ptr<const void> keep_alive_;
 };
 
+enum class FlashHistoryBacking {
+  anonymous,
+  named
+};
+
 // One layer's bounded disk-backed BF16 K/V owner.  It deliberately does not
 // own a 30-layer map: the controller keeps one persistent owner per layer
 // across calls and touches only the currently active pair.  flush() writes
@@ -113,7 +118,9 @@ class FlashHistoryOwner final {
  public:
   FlashHistoryOwner(const std::filesystem::path& scratch_parent,
                     FlashHistoryPolicy policy, std::size_t spatial_windows,
-                    std::uint64_t disk_reserve_bytes = kFlashHistoryDiskReserveBytes);
+                    std::uint64_t disk_reserve_bytes = kFlashHistoryDiskReserveBytes,
+                    std::size_t max_retained_groups = 0U,
+                    FlashHistoryBacking backing = FlashHistoryBacking::anonymous);
   FlashHistoryOwner(const FlashHistoryOwner&) = delete;
   FlashHistoryOwner& operator=(const FlashHistoryOwner&) = delete;
   FlashHistoryOwner(FlashHistoryOwner&&) = delete;
@@ -142,6 +149,7 @@ class FlashHistoryOwner final {
   void retire();
 
   FlashHistoryMetadata metadata() const noexcept;
+  bool is_anonymous() const noexcept;
   const std::filesystem::path& directory() const noexcept { return directory_; }
   const std::filesystem::path& k_path() const noexcept { return k_path_; }
   const std::filesystem::path& v_path() const noexcept { return v_path_; }
@@ -162,6 +170,7 @@ class FlashHistoryOwner final {
   void cleanup_noexcept() noexcept;
 
   FlashHistoryPolicy policy_;
+  FlashHistoryBacking backing_;
   std::size_t spatial_windows_;
   std::size_t capacity_windows_;
   std::size_t valid_windows_ = 0U;

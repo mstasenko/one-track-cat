@@ -12,9 +12,11 @@
 
 namespace {
 
+using otc::upscale::fillFlashDirectOrderedIds;
 using otc::upscale::FlashMaskConfig;
 using otc::upscale::FlashMaskLayout;
 using otc::upscale::packFlashOrderedIds;
+using otc::upscale::tryPrepareFlashDirectIds;
 
 void expectFailure(const std::function<void()>& action) {
   bool failed = false;
@@ -229,6 +231,104 @@ void testOrderedIds() {
   expectOrderedFailure(mask, 2U, 3U, 2551U, 6U);
 }
 
+void testDirectOrderedIdsParityAndFallback() {
+  constexpr std::size_t heads = 12U, queries = 1020U, batch = 16U, cap = 2550U, spatial = 510U;
+  std::vector<float> q(heads * queries * 128U);
+  for (std::size_t i = 0U; i < q.size(); ++i)
+    q[i] = static_cast<float>(static_cast<int>(i % 17U) - 8) / 16.0F;
+
+  for (const std::size_t r : {std::size_t{3U}, std::size_t{11U}}) {
+    for (const std::size_t groups : {std::size_t{2U}, std::size_t{3U}, std::size_t{4U}, std::size_t{5U}}) {
+      if (r == 3U && groups > 3U) continue;
+      const std::size_t keys = groups * spatial;
+      std::vector<float> k(heads * keys * 128U);
+      for (std::size_t i = 0U; i < k.size(); ++i)
+        k[i] = static_cast<float>(static_cast<int>(i % 37U) - 18) / 8.0F;
+      FlashMaskConfig cfg;
+      cfg.temporalWindows = 2U;
+      cfg.spatialRows = 17U;
+      cfg.spatialCols = 30U;
+      cfg.localRange = r;
+      cfg.cacheTemporalGroups = r == 3U ? 1U : 3U;
+
+      const auto plan = tryPrepareFlashDirectIds(q.data(), heads, queries, k.data(), heads, keys, cfg);
+      assert(plan.has_value());
+      const auto layout = otc::upscale::buildFlashMaskLayout(q.data(), heads, queries, k.data(), heads, keys, cfg);
+      std::vector<std::uint8_t> selected(heads * batch * keys);
+      std::vector<std::int32_t> actual(heads * batch * cap);
+      for (std::size_t start = 0U; start < queries; start += batch) {
+        const auto n = std::min(batch, queries - start);
+        std::fill(selected.begin(), selected.end(), 0U);
+        for (std::size_t h = 0U; h < heads; ++h) {
+          for (std::size_t i = 0U; i < n; ++i)
+            std::copy_n(layout.blockMask.data() + (h * queries + start + i) * keys, keys,
+                        selected.data() + (h * batch + i) * keys);
+          for (std::size_t i = n; i < batch; ++i)
+            selected[(h * batch + i) * keys] = 1U;
+        }
+        const auto expected = packFlashOrderedIds(selected, heads, batch, keys, cap);
+        fillFlashDirectOrderedIds(*plan, start, n, batch, cap, actual.data());
+        assert(actual == expected);
+      }
+    }
+  }
+
+  // Fallback triggers & non-sparse / invalid parity.
+  auto smallQ = pooled(2U, 8U, 0.25F);
+  auto smallK = pooled(2U, 8U, -0.5F);
+  auto cfg = baseConfig();
+  cfg.localRange.reset();
+  assert(!tryPrepareFlashDirectIds(smallQ.data(), 2U, 8U, smallK.data(), 2U, 8U, cfg).has_value());
+
+  cfg.localRange = 1U;
+  cfg.topk = 1U;
+  assert(!tryPrepareFlashDirectIds(smallQ.data(), 2U, 8U, smallK.data(), 2U, 8U, cfg).has_value());
+
+  cfg.topk = 16U;
+  auto hugeQ = pooled(2U, 8U, 1.0e20F);
+  auto hugeK = pooled(2U, 8U, -1.0e20F);
+  assert(!tryPrepareFlashDirectIds(hugeQ.data(), 2U, 8U, hugeK.data(), 2U, 8U, cfg).has_value());
+
+  // candidateCount == groupWidth must fall back (strictly < required).
+  cfg.localRange = 10U;
+  assert(!tryPrepareFlashDirectIds(smallQ.data(), 2U, 8U, smallK.data(), 2U, 8U, cfg).has_value());
+
+  // Non-sparse with localRange still emits direct IDs matching buildFlashMaskLayout.
+  cfg.isSparse = false;
+  cfg.localRange = 1U;
+  const auto densePlan = tryPrepareFlashDirectIds(smallQ.data(), 2U, 8U, smallK.data(), 2U, 8U, cfg);
+  assert(densePlan.has_value());
+  const auto denseLayout = otc::upscale::buildFlashMaskLayout(smallQ.data(), 2U, 8U, smallK.data(), 2U, 8U, cfg);
+  std::vector<std::int32_t> denseActual(2U * 8U * 8U);
+  fillFlashDirectOrderedIds(*densePlan, 0U, 8U, 8U, 8U, denseActual.data());
+  assert(denseActual == packFlashOrderedIds(denseLayout.blockMask, 2U, 8U, 8U, 8U));
+
+  // Invalid inputs throw just like buildFlashMaskLayout.
+  cfg.isSparse = true;
+  cfg.localRange = 0U;
+  expectFailure([&] {
+    (void)tryPrepareFlashDirectIds(smallQ.data(), 2U, 8U, smallK.data(), 2U, 8U, cfg);
+  });
+  smallQ[0] = std::numeric_limits<float>::quiet_NaN();
+  cfg.localRange = 1U;
+  expectFailure([&] {
+    (void)tryPrepareFlashDirectIds(smallQ.data(), 2U, 8U, smallK.data(), 2U, 8U, cfg);
+  });
+
+  // Malformed direct-fill bounds fail before corrupting output.
+  std::vector<std::int32_t> sentinel(denseActual.size(), 77);
+  expectFailure([&] {
+    fillFlashDirectOrderedIds(*densePlan, 0U, 8U, 8U, 1U, sentinel.data());
+  });
+  assert(std::all_of(sentinel.begin(), sentinel.end(), [](std::int32_t v) { return v == 77; }));
+  expectFailure([&] {
+    fillFlashDirectOrderedIds(*densePlan, 8U, 1U, 8U, 8U, sentinel.data());
+  });
+  expectFailure([&] {
+    fillFlashDirectOrderedIds(*densePlan, 0U, 8U, 8U, 8U, nullptr);
+  });
+}
+
 }  // namespace
 
 int main() {
@@ -238,5 +338,6 @@ int main() {
   testRetentionAndHeadBroadcast();
   testInvalidInputs();
   testOrderedIds();
+  testDirectOrderedIdsParityAndFallback();
   return 0;
 }

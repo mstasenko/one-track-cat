@@ -57,21 +57,56 @@ function duckExpression(
   return `if(between(t,${decimal(attackStart)},${decimal(releaseEnd)}),${withAttack},1)`
 }
 
+const EDGE_LEAD = 0.03
+const EDGE_TRAIL = 0.01
+const MIN_GATED_SPAN = EDGE_LEAD + EDGE_TRAIL
+
 function combinedDuckExpression(
   inputs: AudioPreparedInput[],
   timelineDuration: number
-): string | null {
-  const expressions = narrationReplacementRanges(inputs.map(({ overlay }) => overlay)).map(([start, end]) =>
+): { expression: string | null; hasNonNarrationDucker: boolean; narrationRanges: [number, number][] } {
+  const narrationRanges = narrationReplacementRanges(inputs.map(({ overlay }) => overlay))
+  const expressions = narrationRanges.map(([start, end]) =>
     `1-(${narrationGain(end - start, `(t-${decimal(start)})`)})`)
-  expressions.push(...inputs.flatMap(({ overlay }) => {
+  const duckerExpressions = inputs.flatMap(({ overlay }) => {
     if (!isAudioEnabledOverlay(overlay)) return []
     const expression = duckExpression(overlay, timelineDuration)
     return expression ? [expression] : []
-  }))
-  return expressions.reduce<string | null>(
-    (combined, expression) => combined ? `min(${combined},${expression})` : expression,
-    null
-  )
+  })
+  expressions.push(...duckerExpressions)
+  return {
+    expression: expressions.reduce<string | null>(
+      (combined, expression) => combined ? `min(${combined},${expression})` : expression,
+      null
+    ),
+    hasNonNarrationDucker: duckerExpressions.length > 0,
+    narrationRanges
+  }
+}
+
+function edgeGatedBaseFilter(duck: string, ranges: readonly [number, number][]): string {
+  // At 48 kHz, 1024 samples span 21.33 ms. Keep double aeval on any block crossing
+  // a replacement endpoint, zero wholly muted interior plateaus, and bypass the rest.
+  const edges = ranges.flatMap(([start, end]) => [start, end])
+    .map((edge) => `between(t,${decimal(edge - EDGE_LEAD)},${decimal(edge + EDGE_TRAIL)})`)
+    .join('+')
+  const plateaus = ranges
+    .filter(([start, end]) => end - start > MIN_GATED_SPAN)
+    .map(([start, end]) => `between(t,${decimal(start + EDGE_TRAIL)},${decimal(end - EDGE_LEAD)})`)
+    .join('+')
+  const mutePlateau = plateaus
+    ? `,volume=0:precision=double:enable='gt(${plateaus},0)*eq(${edges},0)'`
+    : ''
+  return `[basea]asetnsamples=n=1024:p=0,aformat=sample_fmts=dblp,` +
+    `aeval=exprs='val(0)*(${duck})|val(1)*(${duck})':c=stereo:enable='gt(${edges},0)'${mutePlateau}[duckedbase]`
+}
+
+function narrationOverlayGainFilter(duration: number, volume: string): string {
+  const gate = duration > MIN_GATED_SPAN
+    ? `:enable='lte(t,${decimal(EDGE_TRAIL)})+gte(t,${decimal(duration - EDGE_LEAD)})'`
+    : ''
+  return `aresample=48000,aformat=sample_fmts=dblp:channel_layouts=stereo,asetnsamples=n=1024:p=0,` +
+    `aeval=exprs='val(0)*(${volume})|val(1)*(${volume})':c=stereo${gate}`
 }
 
 export function addAudioOverlayFilters(
@@ -80,19 +115,25 @@ export function addAudioOverlayFilters(
   timelineDuration: number
 ): void {
   const audibleInputs = inputs.filter(isAudioInput)
-  const duck = combinedDuckExpression(audibleInputs, timelineDuration)
+  const { expression: duck, hasNonNarrationDucker, narrationRanges } = combinedDuckExpression(audibleInputs, timelineDuration)
   const baseLabel = duck ? 'duckedbase' : 'basea'
   const replacement = audibleInputs.some(({ overlay }) => overlay.type === 'audio' && overlay.narration)
-  if (duck) filters.push(replacement
-    ? `[basea]aeval=exprs='val(0)*(${duck})|val(1)*(${duck})':c=stereo[duckedbase]`
-    : `[basea]volume='${duck}':eval=frame[duckedbase]`)
+  if (duck) {
+    if (replacement && narrationRanges.length > 0 && !hasNonNarrationDucker) {
+      filters.push(edgeGatedBaseFilter(duck, narrationRanges))
+    } else if (replacement) {
+      filters.push(`[basea]aeval=exprs='val(0)*(${duck})|val(1)*(${duck})':c=stereo[duckedbase]`)
+    } else {
+      filters.push(`[basea]volume='${duck}':eval=frame[duckedbase]`)
+    }
+  }
   const audioLabels = [`[${baseLabel}]`]
   audibleInputs.forEach(({ overlay, index }, order) => {
     const delay = Math.round(overlay.start * 1000)
     const volume = overlayVolumeExpression(overlay)
     const evalOption = volume === decimal(overlay.volume) ? '' : ':eval=frame'
     const gain = overlay.type === 'audio' && overlay.narration
-      ? `aformat=channel_layouts=stereo,aeval=exprs='val(0)*(${volume})|val(1)*(${volume})':c=stereo`
+      ? narrationOverlayGainFilter(overlay.duration, volume)
       : `volume='${volume}'${evalOption}`
     filters.push(
       `[${index}:a:0]atrim=start=${decimal(overlay.sourceIn)}:end=${decimal(overlay.sourceIn + overlay.duration)},` +

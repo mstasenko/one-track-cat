@@ -9,7 +9,8 @@ const fsMocks = vi.hoisted(() => ({
 const encoderMocks = vi.hoisted(() => ({
   exportEncoders: vi.fn(),
   softwareEncoder: vi.fn(),
-  integratedDecodeDevice: vi.fn()
+  integratedDecodeDevice: vi.fn(),
+  probeVaapiSurfaceDecode: vi.fn()
 }))
 const faceMocks = vi.hoisted(() => ({ encodeWithFaces: vi.fn() }))
 const workerMocks = vi.hoisted(() => ({ restrictedIntelRenderNode: vi.fn() }))
@@ -81,7 +82,7 @@ beforeEach(() => {
 describe('restricted GPU export authorization', () => {
   it.each([undefined, 'encoding failed', 'Job cancelled'])('uses a job-owned script for large graphs (%s)', async (failure) => {
     if (failure) jobMocks.run.mockRejectedValue(new Error(failure))
-    const large: ExportRequest = { ...request, focusZooms: Array.from({ length: 64 }, (_, index) => ({
+    const large: ExportRequest = { ...request, focusZooms: Array.from({ length: 72 }, (_, index) => ({
       id: `circle-${index}`, start: index / 8, duration: 0.125, mode: 'circle',
       zoom: 3, focusX: 0.5, focusY: 0.5
     })) }

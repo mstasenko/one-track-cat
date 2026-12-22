@@ -93,13 +93,13 @@ describe('completed face preview cache', () => {
     expect(sidecar.version).toBe(1)
     expect(sidecar.key).toBe(key)
     expect(sidecar.range).toEqual([1, 2])
-    expect(sidecar.encodingPolicy).toBe(3)
+    expect(sidecar.encodingPolicy).toBe(4)
     clearFacePreview()
 
     vi.resetModules()
     const freshCache = await import('./face-preview-cache')
     await expect(freshCache.loadFacePreview(key, output)).resolves.toEqual(expect.objectContaining({
-      key, range: [1, 2], encodingPolicy: 3
+      key, range: [1, 2], encodingPolicy: 4
     }))
   })
 
@@ -136,12 +136,20 @@ describe('completed face preview cache', () => {
     const disjointKey = await snapshotFacePreviewRange(fullRequest, [0, 1])
     if (!key || !disjointKey) throw new Error('expected range preview keys')
     expect(disjointKey).toBe(key)
+    const withDisjointOverlay = {
+      ...firstOnly,
+      overlays: [
+        ...firstOnly.overlays,
+        { id: 'off-range', type: 'image', path: overlay, start: 5, duration: 2 }
+      ]
+    } as ExportRequest
+    expect(await snapshotFacePreviewRange(withDisjointOverlay, [0, 1])).toBe(key)
     await rememberFacePreviewRange(key, output, [0, 1])
 
     vi.resetModules()
     const freshCache = await import('./face-preview-cache')
     await expect(freshCache.loadFacePreviewRange(key, output)).resolves.toEqual(expect.objectContaining({
-      key, range: [0, 1], encodingPolicy: 3
+      key, range: [0, 1], encodingPolicy: 4
     }))
   })
 
@@ -166,7 +174,7 @@ describe('completed face preview cache', () => {
     expect(mocks.jobsRun).toHaveBeenCalledTimes(1)
   })
 
-  it.each([undefined, 1] as const)('loads an old persisted preview for restore but does not reuse it for export (%s)', async (legacyPolicy) => {
+  it.each([undefined, 1, 3] as const)('loads an old persisted preview for restore but does not reuse it for export (%s)', async (legacyPolicy) => {
     const output = join(directory, 'face-preview', 'preview.mp4')
     const metadata = join(directory, 'face-preview', 'preview.json')
     await mkdir(join(directory, 'face-preview'), { recursive: true })

@@ -156,7 +156,8 @@ class FlashAttentionSession::Impl final {
   }
 
   void beginLayer(const std::uint16_t* k, const std::uint16_t* v,
-                  std::size_t keys, std::size_t elements) {
+                  std::size_t keys, std::size_t elements,
+                  bool prevalidated) {
     require(!failed_ && (!begun_ || nextPost_ == windows_), "previous layer is incomplete or failed");
     require(keys <= capacity_ - windows_ && keys % spatial_ == 0U &&
                 elements == keys * kWindow * kChannels,
@@ -164,8 +165,10 @@ class FlashAttentionSession::Impl final {
     if (keys == 0U) require(!k && !v, "empty history must have null pointers");
     else {
       requireDisjoint(k, v, elements);
-      validateFlashBf16Output(k, elements);
-      validateFlashBf16Output(v, elements);
+      if (!prevalidated) {
+        validateFlashBf16Output(k, elements);
+        validateFlashBf16Output(v, elements);
+      }
     }
     try {
       if (keys) {
@@ -232,37 +235,42 @@ class FlashAttentionSession::Impl final {
             "mask shape or boolean storage differs");
     // Scan only live keys; the packer adds the fixed device ABI's -1 padding.
     std::vector<std::uint8_t> selected(kHeads * kQueries * keys);
-    try {
-      if (packing_)
-        packing_->run({{"K", k_}, {"V", v_}}, {{"Kpacked", packedK_}, {"Vpacked", packedV_}});
-      const auto batches = (windows_ + kQueries - 1U) / kQueries;
-      if (progress) progress(0U, batches);
-      for (std::size_t start = 0U; start < windows_; start += kQueries) {
-        const auto count = std::min(kQueries, windows_ - start);
-        std::fill(selected.begin(), selected.end(), 0U);
-        for (std::size_t h = 0U; h < kHeads; ++h) {
-          for (std::size_t q = 0U; q < count; ++q)
-            std::copy_n(mask.data() + (h * windows_ + start + q) * keys, keys,
-                        selected.data() + (h * kQueries + q) * keys);
-          // Padded queries are discarded by POST, but cannot select stale K/V.
-          for (std::size_t q = count; q < kQueries; ++q)
-            selected[(h * kQueries + q) * keys] = 1U;
-        }
-        auto packed = packFlashOrderedIds(selected, kHeads, kQueries, keys, capacity_);
-        auto qView = rawView(context_, queries_.at(start / kQueries), ov::element::f16);
-        qView.copy_to(q_);
-        auto ids = ids_.as<ov::RemoteTensor>();
-        ids.copy_from(ov::Tensor(ov::element::i32, ids_.get_shape(), packed.data()));
-        attention_.run({{"Q", q_}, {"K", packedKv_ ? packedK_ : k_},
-                        {"V", packedKv_ ? packedV_ : v_}, {"blocks", ids_}}, {{"attention", result_}});
-        auto resultView = rawView(context_, result_, ov::element::bf16);
-        auto& destination = queries_.at(start / kQueries);
-        resultView.copy_to(destination);
-        finite_.run({{"data", destination}}, {});
-        if (progress) progress(start / kQueries + 1U, batches);
+    runBatches([&](std::size_t start, std::size_t count) -> const ov::Tensor& {
+      std::fill(selected.begin(), selected.end(), 0U);
+      for (std::size_t h = 0U; h < kHeads; ++h) {
+        for (std::size_t q = 0U; q < count; ++q)
+          std::copy_n(mask.data() + (h * windows_ + start + q) * keys, keys,
+                      selected.data() + (h * kQueries + q) * keys);
+        // Padded queries are discarded by POST, but cannot select stale K/V.
+        for (std::size_t q = count; q < kQueries; ++q)
+          selected[(h * kQueries + q) * keys] = 1U;
       }
-      consumed_ = true;
-    } catch (...) { failed_ = true; throw; }
+      packedIds_ = packFlashOrderedIds(selected, kHeads, kQueries, keys, capacity_);
+      auto ids = ids_.as<ov::RemoteTensor>();
+      ids.copy_from(ov::Tensor(ov::element::i32, ids_.get_shape(), packedIds_.data()));
+      return ids_;
+    }, progress);
+  }
+
+  void inferDirect(const FlashDirectMask& plan,
+                   const std::function<void(std::size_t, std::size_t)>& progress) {
+    require(begun_ && !failed_ && !pending_ && !consumed_ && nextPre_ == windows_,
+            "attention requires complete unconsumed PRE");
+    const auto keys = prefix_ + windows_;
+    require(plan.heads == kHeads && plan.queryBlocks == windows_ && plan.keyBlocks == keys &&
+                plan.spatialRows * plan.spatialCols == spatial_ &&
+                plan.groups > 0U && plan.groups * spatial_ == keys && plan.localRange > 0U,
+            "direct mask plan differs from active attention geometry");
+    const auto slabElements = kHeads * kQueries * capacity_;
+    if (packedIds_.size() != slabElements) packedIds_.resize(slabElements);
+    const std::vector<ov::Tensor>* cached = lookupOrBuildDirectTables(plan);
+    runBatches([&](std::size_t start, std::size_t count) -> const ov::Tensor& {
+      if (cached) return cached->at(start / kQueries);
+      fillFlashDirectOrderedIds(plan, start, count, kQueries, capacity_, packedIds_.data());
+      auto ids = ids_.as<ov::RemoteTensor>();
+      ids.copy_from(ov::Tensor(ov::element::i32, ids_.get_shape(), packedIds_.data()));
+      return ids_;
+    }, progress);
   }
 
   std::pair<ov::Tensor, ov::Tensor> postTargets(std::size_t start, std::size_t count) {
@@ -274,6 +282,80 @@ class FlashAttentionSession::Impl final {
   }
 
  private:
+  struct DirectTableKey final {
+    std::size_t spatialRows = 0U;
+    std::size_t spatialCols = 0U;
+    std::size_t groups = 0U;
+    std::size_t localRange = 0U;
+    std::size_t queryBlocks = 0U;
+    bool operator==(const DirectTableKey& other) const noexcept {
+      return spatialRows == other.spatialRows && spatialCols == other.spatialCols &&
+             groups == other.groups && localRange == other.localRange &&
+             queryBlocks == other.queryBlocks;
+    }
+  };
+
+  const std::vector<ov::Tensor>* lookupOrBuildDirectTables(const FlashDirectMask& plan) {
+    const DirectTableKey key{plan.spatialRows, plan.spatialCols, plan.groups,
+                             plan.localRange, plan.queryBlocks};
+    for (auto it = directTables_.begin(); it != directTables_.end(); ++it) {
+      if (!(it->first == key)) continue;
+      auto entry = std::move(*it);
+      directTables_.erase(it);
+      directTables_.push_back(std::move(entry));
+      return &directTables_.back().second;
+    }
+    try {
+      const auto batches = (windows_ + kQueries - 1U) / kQueries;
+      std::vector<ov::Tensor> table;
+      table.reserve(batches);
+      for (std::size_t start = 0U; start < windows_; start += kQueries) {
+        const auto count = std::min(kQueries, windows_ - start);
+        fillFlashDirectOrderedIds(plan, start, count, kQueries, capacity_, packedIds_.data());
+        auto device = flashDeviceTensor(context_, ov::element::i32, ids_.get_shape());
+        device.as<ov::RemoteTensor>().copy_from(
+            ov::Tensor(ov::element::i32, ids_.get_shape(), packedIds_.data()));
+        table.push_back(std::move(device));
+      }
+      if (directTables_.size() >= 2U) directTables_.erase(directTables_.begin());
+      directTables_.emplace_back(key, std::move(table));
+      return &directTables_.back().second;
+    } catch (const std::exception&) {
+      // Fall back cleanly to the single reusable ids_ buffer under VRAM pressure.
+      directTables_.clear();
+      return nullptr;
+    }
+  }
+
+  template <class BatchIds>
+  void runBatches(BatchIds&& batchIds,
+                  const std::function<void(std::size_t, std::size_t)>& progress) {
+    try {
+      if (packing_)
+        packing_->run({{"K", k_}, {"V", v_}}, {{"Kpacked", packedK_}, {"Vpacked", packedV_}});
+      const auto batches = (windows_ + kQueries - 1U) / kQueries;
+      if (progress) progress(0U, batches);
+      for (std::size_t start = 0U; start < windows_; start += kQueries) {
+        const auto count = std::min(kQueries, windows_ - start);
+        const auto& ids = batchIds(start, count);
+        auto qView = rawView(context_, queries_.at(start / kQueries), ov::element::f16);
+        qView.copy_to(q_);
+        attention_.run({{"Q", q_}, {"K", packedKv_ ? packedK_ : k_},
+                        {"V", packedKv_ ? packedV_ : v_}, {"blocks", ids}}, {{"attention", result_}});
+        auto resultView = rawView(context_, result_, ov::element::bf16);
+        auto& destination = queries_.at(start / kQueries);
+        resultView.copy_to(destination);
+        finite_.run({{"data", destination}}, {});
+        if (progress) progress(start / kQueries + 1U, batches);
+      }
+      consumed_ = true;
+    } catch (...) {
+      directTables_.clear();
+      failed_ = true;
+      throw;
+    }
+  }
+
   std::size_t spatial_, windows_, capacity_;
   ov::RemoteContext context_;
   bool packedKv_;
@@ -282,6 +364,8 @@ class FlashAttentionSession::Impl final {
   std::unique_ptr<FlashGpuStage> packing_;
   ov::Tensor k_, v_, packedK_, packedV_, q_, result_, ids_, kSlab_, vSlab_;
   std::vector<ov::Tensor> queries_;
+  std::vector<std::int32_t> packedIds_;
+  std::vector<std::pair<DirectTableKey, std::vector<ov::Tensor>>> directTables_;
   std::size_t prefix_ = 0U, nextPre_ = 0U, nextPost_ = 0U, pending_ = 0U;
   bool begun_ = false, consumed_ = false, failed_ = false;
 };
@@ -293,7 +377,9 @@ FlashAttentionSession::~FlashAttentionSession() = default;
 FlashAttentionSession::FlashAttentionSession(FlashAttentionSession&&) noexcept = default;
 FlashAttentionSession& FlashAttentionSession::operator=(FlashAttentionSession&&) noexcept = default;
 void FlashAttentionSession::beginLayer(const std::uint16_t* k, const std::uint16_t* v,
-    std::size_t keys, std::size_t elements) { impl_->beginLayer(k, v, keys, elements); }
+    std::size_t keys, std::size_t elements, bool prevalidated) {
+  impl_->beginLayer(k, v, keys, elements, prevalidated);
+}
 FlashAttentionPreTargets FlashAttentionSession::preTargets(std::size_t start, std::size_t count) {
   return impl_->preTargets(start, count);
 }
@@ -302,6 +388,8 @@ void FlashAttentionSession::readRetained(std::uint16_t* k, std::uint16_t* v,
     std::size_t start, std::size_t count, std::size_t elements) { impl_->readRetained(k, v, start, count, elements); }
 void FlashAttentionSession::infer(const std::vector<std::uint8_t>& mask,
     const std::function<void(std::size_t, std::size_t)>& progress) { impl_->infer(mask, progress); }
+void FlashAttentionSession::inferDirect(const FlashDirectMask& plan,
+    const std::function<void(std::size_t, std::size_t)>& progress) { impl_->inferDirect(plan, progress); }
 std::pair<ov::Tensor, ov::Tensor> FlashAttentionSession::postTargets(std::size_t start, std::size_t count) {
   return impl_->postTargets(start, count);
 }

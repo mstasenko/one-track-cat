@@ -463,7 +463,8 @@ describe('Upscale export fallback and cleanup behavior', () => {
     })
     const encoderArg = mocks.rawVideoEncoderCommand.mock.calls[0]?.[0] as { output: string[] } | undefined
     expect(encoderArg?.output).toEqual([
-      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '39000k', '-maxrate', '48750k', '-bufsize', '78000k'
+      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '39000k', '-maxrate', '48750k', '-bufsize', '78000k',
+      '-async_depth', '8', '-compression_level', '6'
     ])
   })
 })

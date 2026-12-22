@@ -4,16 +4,21 @@ import { addAudioOverlayFilters } from './audio-filters'
 import { STRIP_METADATA_ARGS } from './export-bitrate'
 
 /** Audio-only narration changes need no video decoder/encoder, and no new frames. */
-export function narrationCopyArgs(request: ExportRequest, output: string): string[] | null {
+export function narrationCopyArgs(
+  request: ExportRequest,
+  output: string,
+  options: { requireAv1?: boolean } = {}
+): string[] | null {
   const segment = request.segments[0]
   if (request.segments.length !== 1 || !segment || segment.kind === 'freeze' || segment.sourceStart !== 0 ||
     (segment.playbackRate ?? 1) !== 1 || segment.transition || request.upscale || request.faceBlurs?.length ||
     request.focusZooms?.length || request.videoTransitions?.length || request.overlays.some((item) => item.type !== 'audio') ||
     !request.overlays.some((item) => item.type === 'audio' && item.narration?.enabled)) return null
   const source = request.sources.find((item) => item.id === segment.sourceId)?.metadata
+  const allowedCodecs = options.requireAv1 ? ['av1'] : ['h264', 'hevc', 'av1']
   if (!source || Math.abs(segment.sourceEnd - source.duration) > 0.000001 || source.width !== request.canvas.width ||
     source.height !== request.canvas.height || Math.abs(source.fps - request.canvas.fps) > 0.000001 ||
-    !['h264', 'hevc', 'av1'].includes(source.videoCodec)) return null
+    !allowedCodecs.includes(source.videoCodec)) return null
   const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-n', '-i', source.path]
   const inputs = request.overlays.filter(isAudioEnabledOverlay).map((overlay, index) => {
     args.push('-i', overlay.path)

@@ -77,19 +77,23 @@ describe('media waveform extraction', () => {
     expect(displayDimensions(1920, 1080, 180)).toEqual({ width: 1920, height: 1080 })
   })
 
-  it('bounds proxy storage while preserving the newly generated proxy', async () => {
+  it('bounds proxy storage while preserving the newly generated proxy and unrelated videos', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'otc-proxies-'))
     directories.push(directory)
-    const oldProxy = join(directory, 'old.mp4')
-    const newestProxy = join(directory, 'new.mp4')
-    const activeProxy = join(directory, '.key.job.partial.mp4')
+    const oldProxy = join(directory, '000000000000000000000001.mp4')
+    const newestProxy = join(directory, '000000000000000000000002.mp4')
+    const activeProxy = join(directory, '.000000000000000000000003.job.partial.mp4')
+    const unrelated = join(directory, 'other.mp4')
     await writeFile(oldProxy, Buffer.alloc(20))
     await new Promise((resolve) => setTimeout(resolve, 5))
     await writeFile(newestProxy, Buffer.alloc(20))
     await writeFile(activeProxy, Buffer.alloc(20))
+    await writeFile(unrelated, Buffer.alloc(20))
     await pruneProxyCache(directory, 20, newestProxy)
-    expect(await readdir(directory)).toEqual(expect.arrayContaining(['new.mp4', '.key.job.partial.mp4']))
-    expect(await readdir(directory)).toHaveLength(2)
+    expect(await readdir(directory)).toEqual(expect.arrayContaining([
+      '000000000000000000000002.mp4', '.000000000000000000000003.job.partial.mp4', 'other.mp4'
+    ]))
+    expect(await readdir(directory)).toHaveLength(3)
   })
 
   it('bounds proxy decoder, filter, and encoder threads', () => {

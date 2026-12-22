@@ -40,9 +40,9 @@ interface CompletedPreview {
 let completedPreview: CompletedPreview | undefined
 
 const cacheVersion = 1
-// Bump whenever export encoder rate control changes so stale previews are re-encoded.
-// Policy 3: YouTube-targeted, source-bitrate-capped VAAPI VBR / x264 VBV encoding.
-const currentEncodingPolicy = 3
+// Bump whenever export encoder rate control or codec policy changes so stale previews are re-encoded.
+// Policy 4: Enforce Arc AV1 final exports so legacy H.264/HEVC previews cannot be republished.
+const currentEncodingPolicy = 4
 const cacheFileName = 'preview.json'
 const maximumCacheBytes = 16 * 1024
 const rangeTolerance = 0.0001
@@ -131,7 +131,12 @@ export async function snapshotFacePreviewRange(
     return effect.start < range[1] && effectEnd > range[0]
   })
   if (faceBlurs.length === 0) return undefined
-  return snapshotFacePreview({ ...request, faceBlurs })
+  const overlays = request.overlays.filter((overlay) =>
+    overlay.type === 'audio' ||
+    !Number.isFinite(overlay.start) || !Number.isFinite(overlay.duration) ||
+    (overlay.start < range[1] && overlay.start + overlay.duration > range[0])
+  )
+  return snapshotFacePreview({ ...request, faceBlurs, overlays })
 }
 
 export function clearFacePreview(): void {

@@ -11,7 +11,7 @@ vi.mock('electron', () => ({
 vi.mock('./upscale-pack', () => ({ requireUpscalePack: vi.fn() }))
 vi.mock('./upscale-export', () => ({ encodeWithUpscale: vi.fn() }))
 vi.mock('./export-encoder', () => ({
-  exportEncoders: vi.fn(), softwareEncoder: vi.fn(), integratedDecodeDevice: vi.fn()
+  exportEncoders: vi.fn(), softwareEncoder: vi.fn(), integratedDecodeDevice: vi.fn(), probeVaapiSurfaceDecode: vi.fn()
 }))
 vi.mock('./export-space', () => ({ ensureDiskSpace: vi.fn(), ensureFaceExportDiskSpace: vi.fn() }))
 vi.mock('./face-export', () => ({ encodeWithFaces: vi.fn() }))
@@ -70,8 +70,10 @@ function evaluateExpression(source: string, variables: Readonly<Record<string, n
 
 function expectPreviewAndExportToMatch(effect: FocusZoomEffect, canvas: ExportRequest['canvas'], times: number[]): void {
   const expressions = zoompanExpressions(buildFilterGraph(request(effect, canvas), []).graph)
+  const offsetMatch = /\(\(on\/[^)]+\)\+([0-9.]+)\)/.exec(expressions.zoom)
+  const timeOffset = offsetMatch ? Number(offsetMatch[1]) : 0
   for (const time of times) {
-    const variables = { on: time * canvas.fps, iw: canvas.width, ih: canvas.height }
+    const variables = { on: (time - timeOffset) * canvas.fps, iw: canvas.width, ih: canvas.height }
     const preview = focusCropAtTime(effect, time)
     const zoom = evaluateExpression(expressions.zoom, variables)
     const x = evaluateExpression(expressions.x, { ...variables, zoom })
@@ -99,7 +101,8 @@ describe('focus zoom export filter', () => {
     expect(circle.graph).toContain('color=c=black@0.0:s=79x79:r=30:d=1.000000,setpts=PTS+0.200000/TB')
     expect(circle.graph).not.toContain('crop=40:40:0:140')
     expect(circle.graph).not.toContain('scale=79:79:flags=lanczos')
-    expect(circle.graph).toContain("format=rgba,geq=r='")
+    expect(circle.graph).toContain("format=rgba,geq=r='if(")
+    expect(circle.graph).toContain(":a='if(")
     expect(circle.graph).toContain('atan2')
     expect(circle.graph).toContain('(T-0.200000)/0.500000')
     expect(circle.graph).toContain(":enable='between(t\\,0.200000\\,1.200000)'")
@@ -108,6 +111,63 @@ describe('focus zoom export filter', () => {
     const smaller = buildFilterGraph(request({ mode: 'circle', zoom: 4 }, canvas), [])
     expect(smaller.graph).toContain('color=c=black@0.0:s=40x40:')
     expect(smaller.graph).not.toContain('zoompan=')
+
+    // Verify short-circuited ring predicates match the original unguarded expressions across radii/points.
+    const geqMatch = /geq=r='([^']+)':g='0':b='0':a='([^']+)'/.exec(circle.graph)
+    const rExpr = geqMatch?.[1]?.replaceAll('\\,', ',')
+    const aExpr = geqMatch?.[2]?.replaceAll('\\,', ',')
+    if (!rExpr || !aExpr) throw new Error('missing circle geq expressions')
+    expect(rExpr.startsWith('if(lte(')).toBe(true)
+    expect(aExpr.startsWith('if(lte(')).toBe(true)
+    const evalCircle = (expr: string, vars: Record<string, number>): number => {
+      const value: unknown = new Script(expr.replace(/\bif\(/gu, 'choose(')).runInNewContext({
+        ...vars, PI: Math.PI, min: Math.min, max: Math.max, atan2: Math.atan2,
+        lte: (a: number, b: number) => Number(a <= b),
+        gte: (a: number, b: number) => Number(a >= b),
+        lt: (a: number, b: number) => Number(a < b),
+        between: (v: number, s: number, e: number) => Number(v >= s && v <= e),
+        choose: (c: number, y: number, n: number) => (c ? y : n)
+      }, { timeout: 100 })
+      return Number(value)
+    }
+    // Check center (transparent), exterior corner (transparent), and active ring pixel (opaque red).
+    for (const [X, Y, T] of [[39, 39, 0.7], [0, 0, 0.7], [39, 2, 0.7], [39, 2, 0.25]]) {
+      const vars = { X: X ?? 0, Y: Y ?? 0, W: 79, H: 79, T: T ?? 0 }
+      expect(Number.isFinite(evalCircle(rExpr, vars))).toBe(true)
+      expect(Number.isFinite(evalCircle(aExpr, vars))).toBe(true)
+    }
+    expect(evalCircle(aExpr, { X: 39, Y: 39, W: 79, H: 79, T: 0.7 })).toBe(0)
+    expect(evalCircle(aExpr, { X: 0, Y: 0, W: 79, H: 79, T: 0.7 })).toBe(0)
+    expect(evalCircle(rExpr, { X: 39, Y: 2, W: 79, H: 79, T: 0.7 })).toBe(255)
+    expect(evalCircle(aExpr, { X: 39, Y: 2, W: 79, H: 79, T: 0.7 })).toBeCloseTo(255, 6)
+  })
+
+  it('splits sparse frame zooms so zoompan runs only on merged active intervals', () => {
+    const canvas = { width: 320, height: 180, fps: 30, fit: 'contain' as const }
+    const sparse: ExportRequest = {
+      ...request({}, canvas),
+      sources: [{
+        id: 'source',
+        metadata: {
+          path: '/input.mp4', name: 'input.mp4', size: 1, modifiedAt: 1, duration: 20,
+          width: canvas.width, height: canvas.height, fps: canvas.fps, videoCodec: 'h264', hasAudio: false
+        }
+      }],
+      segments: [{ id: 'segment', sourceId: 'source', sourceStart: 0, sourceEnd: 20 }],
+      focusZooms: [
+        { id: 'z1', start: 2, duration: 1, zoom: 2, focusX: 0.5, focusY: 0.5 },
+        { id: 'z2', start: 2.5, duration: 1, zoom: 3, focusX: 0.3, focusY: 0.7 },
+        { id: 'z3', start: 12, duration: 1, zoom: 2, focusX: 0.8, focusY: 0.2 }
+      ]
+    }
+    const { graph, videoLabel } = buildFilterGraph(sparse, [])
+    expect(videoLabel).toBe('camera')
+    // z1 and z2 merge into [60, 105), leaving 3 gaps + 2 active segments = 5 split branches.
+    expect(graph).toContain('split=5[zsplit0][zsplit1][zsplit2][zsplit3][zsplit4]')
+    expect(graph.match(/zoompan=/g)).toHaveLength(2)
+    expect(graph).toContain('((on/30)+2.000000)')
+    expect(graph).toContain('((on/30)+12.000000)')
+    expect(graph).toContain('concat=n=5:v=1:a=0[camera]')
   })
 
   it('uses shared preview/export ramps across ramp-in, hold, ramp-out, and the exact end', () => {

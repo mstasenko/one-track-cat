@@ -64,4 +64,77 @@ bool exactRgbEqual(int width, int height,
   return first.size() == expected && second.size() == expected && first == second;
 }
 
+std::vector<std::uint8_t> resizeRgbExact(int sourceWidth, int sourceHeight,
+                                         const std::vector<std::uint8_t>& sourcePixels,
+                                         int outputWidth, int outputHeight) {
+  if (sourceWidth <= 0 || sourceHeight <= 0 || outputWidth <= 0 || outputHeight <= 0) {
+    throw std::invalid_argument("resize dimensions must be positive");
+  }
+  const auto maxSize = std::numeric_limits<std::size_t>::max();
+  const auto sw = static_cast<std::size_t>(sourceWidth);
+  const auto sh = static_cast<std::size_t>(sourceHeight);
+  const auto dw = static_cast<std::size_t>(outputWidth);
+  const auto dh = static_cast<std::size_t>(outputHeight);
+  if (sh > maxSize / sw || (sw * sh) > maxSize / 3U || sourcePixels.size() != sw * sh * 3U) {
+    throw std::invalid_argument("resize source buffer does not match dimensions");
+  }
+  if (dh > maxSize / dw || (dw * dh) > maxSize / 3U) {
+    throw std::invalid_argument("resize output dimensions overflow");
+  }
+  if (sourceWidth == outputWidth && sourceHeight == outputHeight) return sourcePixels;
+
+  struct Coord final {
+    int first;
+    int second;
+    double fraction;
+  };
+  const auto coord = [](int pos, int src, int dst) noexcept {
+    const double t = (static_cast<double>(pos) + 0.5) * src / static_cast<double>(dst) - 0.5;
+    const int a = std::clamp(static_cast<int>(std::floor(t)), 0, src - 1);
+    return Coord{a, std::min(a + 1, src - 1), std::clamp(t - a, 0.0, 1.0)};
+  };
+
+  std::vector<Coord> columns(dw);
+  for (int x = 0; x < outputWidth; ++x) columns[static_cast<std::size_t>(x)] = coord(x, sourceWidth, outputWidth);
+
+  const std::size_t rowValues = dw * 3U;
+  std::vector<double> cache[2] = {std::vector<double>(rowValues), std::vector<double>(rowValues)};
+  int tags[2] = {-1, -1};
+  const auto row = [&](int y) -> const double* {
+    const int slot = y & 1;
+    double* target = cache[slot].data();
+    if (tags[slot] != y) {
+      tags[slot] = y;
+      const std::uint8_t* base = sourcePixels.data() + static_cast<std::size_t>(y) * sw * 3U;
+      for (int x = 0; x < outputWidth; ++x) {
+        const auto col = columns[static_cast<std::size_t>(x)];
+        const std::size_t a = static_cast<std::size_t>(col.first) * 3U;
+        const std::size_t b = static_cast<std::size_t>(col.second) * 3U;
+        const std::size_t out = static_cast<std::size_t>(x) * 3U;
+        const double inv = 1.0 - col.fraction;
+        for (std::size_t c = 0U; c < 3U; ++c) {
+          target[out + c] = base[a + c] * inv + base[b + c] * col.fraction;
+        }
+      }
+    }
+    return target;
+  };
+
+  std::vector<std::uint8_t> result(dw * dh * 3U);
+  for (int y = 0; y < outputHeight; ++y) {
+    const auto yCoord = coord(y, sourceHeight, outputHeight);
+    const double* top = row(yCoord.first);
+    const double* bottom = row(yCoord.second);
+    const double inv = 1.0 - yCoord.fraction;
+    std::uint8_t* dst = result.data() + static_cast<std::size_t>(y) * rowValues;
+    for (std::size_t i = 0U; i < rowValues; ++i) {
+      const double value = top[i] * inv + bottom[i] * yCoord.fraction;
+      const int truncated = static_cast<int>(value);
+      dst[i] = static_cast<std::uint8_t>(
+          std::clamp(truncated + (value - truncated >= 0.5 ? 1 : 0), 0, 255));
+    }
+  }
+  return result;
+}
+
 }  // namespace otc::upscale

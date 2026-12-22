@@ -182,9 +182,11 @@ export function bitrateProfileForCodec(codec: string, h264TargetBps: number): Bi
  */
 export function vaapiBitrateArgs(codec: VaapiVideoCodec, h264TargetBps = DEFAULT_PROBE_H264_BPS): string[] {
   const { targetKbps, maxrateKbps, bufsizeKbps } = bitrateProfileForCodec(codec, h264TargetBps)
+  const tuning = codec === 'av1_vaapi' ? ['-async_depth', '8', '-compression_level', '6'] : []
   return [
     '-c:v', codec, '-rc_mode', 'VBR',
-    '-b:v', `${targetKbps}k`, '-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`
+    '-b:v', `${targetKbps}k`, '-maxrate', `${maxrateKbps}k`, '-bufsize', `${bufsizeKbps}k`,
+    ...tuning
   ]
 }
 

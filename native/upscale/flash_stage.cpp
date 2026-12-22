@@ -398,7 +398,7 @@ FlashGpuStage::FlashGpuStage(ov::Core& core, ov::RemoteContext context,
               std::all_of(device.begin() + 4, device.end(), [](char c) { return c >= '0' && c <= '9'; }),
           "an explicitly resolved GPU context is required");
   require(std::string(ov::get_openvino_version().buildNumber) ==
-              "2026.5.0-23457-7d81aad55a5", "unqualified OpenVINO build");
+              "2026.5.1-23908-ab249a03430", "unqualified OpenVINO build");
 #if OTC_FLASH_EXECUTABLE_CACHE
   requireCacheRuntime();
 #endif

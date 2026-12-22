@@ -2,50 +2,24 @@ import { dirname, join, resolve } from 'node:path'
 import { stat } from 'node:fs/promises'
 import { app, BrowserWindow, dialog, ipcMain, Menu, protocol, shell } from 'electron'
 import packageMetadata from '../../package.json'
-import type {
-  ExportRequest,
-  GpuDiagnostics,
-  MediaMetadata,
-  Overlay,
-  SavedSession,
-  SavedSessionSnapshot
-} from '../types'
+import type { ExportRequest, GpuDiagnostics, MediaMetadata, Overlay, SavedSession, SavedSessionSnapshot } from '../types'
 import { categoryFor, scanAssets } from './assets'
 import { registerFileDialogs } from './file-dialogs'
 import { exportVideo } from './exporter'
 import { hasActiveJobs, jobs } from './jobs'
-import {
-  clearProxyCache,
-  createProxy,
-  probeAsset,
-  probeMedia,
-  shutdownProxyJobs,
-  waveformFor
-} from './media'
+import { clearProxyCache, createProxy, probeAsset, probeMedia, shutdownProxyJobs, waveformFor } from './media'
 import { mediaResponse, mediaUrl } from './media-protocol'
 import { installDesktopIntegration } from './desktop'
 import { loadSessionFile, resetSessionFile, saveSessionFile } from './session-state'
 import { SessionPathRegistry } from './path-registry'
 import { svgDataUrl } from './svg'
-import {
-  parseExportRequest,
-  parseUpscaleMode,
-  parseJobId,
-  parseMediaMetadata,
-  parsePath,
-  parseSavedSession
-} from './validation'
+import { parseExportRequest, parseUpscaleMode, parseJobId, parseMediaMetadata, parsePath, parseSavedSession } from './validation'
 import { referencedExportSources } from '../export-sources'
 import { facePackStatus } from './face-pack'
 import { isFacePreviewRendering, previewFaces, restoreFaces } from './face-preview'
-import {
-  upscalePackStatus,
-  cancelUpscaleModelDownload,
-  shutdownUpscaleModelDownload,
-  startUpscaleModelDownload,
-  subscribeUpscaleModelDownload
-} from './upscale-pack'
+import { upscalePackStatus, cancelUpscaleModelDownload, shutdownUpscaleModelDownload, startUpscaleModelDownload, subscribeUpscaleModelDownload } from './upscale-pack'
 import { clearFaceCache } from './face-cache-cleanup'
+import { scheduleDiskHygiene } from './disk-hygiene'
 import { cancelFaceExport, hasActiveFaceExports, shutdownFaceExports } from './face-process'
 import { initialVideoDirectory, listVideoDirectory } from './video-picker'
 import { clearOnlineTemplateCache, importTemplate, searchTemplates, templatePage } from './online-templates'
@@ -399,13 +373,16 @@ function registerIpc(
   ipcMain.handle('upscale:model-download:cancel', () => cancelUpscaleModelDownload())
   ipcMain.handle('faces:preview', (_event, value: unknown) => previewFaces(value, paths, trustedExport))
   ipcMain.handle('faces:restore', (_event, value: unknown) => restoreFaces(value, paths, trustedExport))
+  const isIdle = (): boolean => !hasActiveJobs() && !hasActiveFaceExports() && !isFacePreviewRendering() && !hasActiveAvatarEncoders()
   const clearProjectCaches = async (): Promise<void> => {
-    // A running export may still read downloaded media from the previous project.
-    if (hasActiveJobs() || hasActiveFaceExports() || isFacePreviewRendering() || hasActiveAvatarEncoders()) return
+    if (!isIdle()) return
     clearAvatarAnalysisCache()
-    await Promise.all([clearFaceCache(), clearNarrationCache(), clearProxyCache(), clearOnlineTemplateCache(app.getPath('userData')), clearAvatarTempDirectories()])
+    await Promise.allSettled([clearFaceCache(), clearNarrationCache(), clearProxyCache(), clearOnlineTemplateCache(app.getPath('userData')), clearAvatarTempDirectories()])
   }
-  ipcMain.handle('face-cache:clear', clearProjectCaches)
+  ipcMain.handle('face-cache:clear', async () => {
+    await clearProjectCaches()
+    scheduleDiskHygiene(app.getPath('userData'), () => !isIdle())
+  })
   ipcMain.handle('session:load', () => requestedPath ? null : loadSession(paths))
   ipcMain.handle('session:save', (_event, value: unknown) => saveSession(value, paths))
   ipcMain.handle('session:reset', async () => {
@@ -466,6 +443,7 @@ async function startApplication(): Promise<void> {
   })
   app.once('will-quit', removeModelDownloadProgress)
   createWindow(paths, requestedPath)
+  scheduleDiskHygiene(app.getPath('userData'), () => hasActiveJobs() || hasActiveFaceExports() || isFacePreviewRendering() || hasActiveAvatarEncoders())
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow(paths, requestedPath)
@@ -487,9 +465,11 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (shutdownStarted) return
   shutdownStarted = true
-  void Promise.all([shutdownProxyJobs(), jobs.shutdown(), shutdownFaceExports(), shutdownUpscaleModelDownload(), shutdownNarration(), shutdownAvatarEncoders()]).then(
-    () => { shutdownComplete = true; app.quit() },
-    (error: unknown) => { console.error('OneTrackCat shutdown failed:', error); shutdownComplete = true; app.quit() }
+  void Promise.allSettled([shutdownProxyJobs(), jobs.shutdown(), shutdownFaceExports(), shutdownUpscaleModelDownload(), shutdownNarration(), shutdownAvatarEncoders()]).then(
+    (results) => {
+      for (const result of results) if (result.status === 'rejected') console.error('OneTrackCat shutdown step failed:', result.reason)
+      shutdownComplete = true; app.quit()
+    }
   )
 })
 

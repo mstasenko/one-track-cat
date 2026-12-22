@@ -18,8 +18,10 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -100,10 +102,16 @@ class FlashDenoiserSession::Impl final {
     // Reserve the complete bounded history before expensive GPU work. These
     // mappings have no resident K/V pages until a layer writes its valid
     // prefix; hard allocation prevents a later disk-full mapping fault.
-    if (plan_.callCount() > 1U)
-      for (std::size_t layer = 0U; layer < kLayers; ++layer)
+    if (plan_.callCount() > 1U) {
+      const std::size_t maxHistoryGroups = 2U * (plan_.callCount() - 1U);
+      for (std::size_t layer = 0U; layer < kLayers; ++layer) {
+        const auto policy = flashHistoryPolicy(mode_, layer);
         histories_[layer] = std::make_unique<FlashHistoryOwner>(
-            scratch_, flashHistoryPolicy(mode_, layer), geometry_.spatialWindows);
+            scratch_, policy, geometry_.spatialWindows,
+            kFlashHistoryDiskReserveBytes,
+            std::min(policy.retainedGroups, maxHistoryGroups));
+      }
+    }
     checkRoom(core, context_);
     prepareCross(core, assets);
     // POST registers the shared custom-operation ABI before attention compiles.
@@ -141,16 +149,35 @@ class FlashDenoiserSession::Impl final {
       prefix_->run({noise_, t_, tMod_}, {canonical_, tOut_, tModOut_, embedding_});
       read(canonical_, canonicalHost_.data());
       tokens_->load({canonicalHost_.data(), canonicalHost_.size()}, condition);
+      std::future<void> historyPrefetch;
+      std::optional<std::size_t> prefetchedLayer;
+      const auto joinHistoryPrefetch = [&]() noexcept {
+        if (historyPrefetch.valid()) historyPrefetch.wait();
+      };
+      struct PrefetchGuard final {
+        std::future<void>& task;
+        ~PrefetchGuard() noexcept {
+          if (task.valid()) task.wait();
+        }
+      } prefetchGuard{historyPrefetch};
       for (std::size_t layer = 0U; layer < kLayers; ++layer) {
         tick(layer, 0.0);
         pre_->bindLayer(layer);
-        post_->bindLayer(layer);
+        // Overlap POST layer read + SHA-256 verification with PRE and attention.
+        post_->prefetchLayer(layer);
         const auto policy = flashHistoryPolicy(mode_, layer);
         auto& history = histories_.at(layer);
         require(history || call.last, "missing active layer history");
+        bool prevalidated = false;
+        if (prefetchedLayer == layer && historyPrefetch.valid()) {
+          historyPrefetch.get();
+          prefetchedLayer.reset();
+          prevalidated = true;
+        }
         if (history) {
           const auto old = history->view();
-          attention_->beginLayer(old.k(), old.v(), old.windows(), old.windows() * kHeadDim * kFlashTokenChannels);
+          attention_->beginLayer(old.k(), old.v(), old.windows(),
+                                 old.windows() * kHeadDim * kFlashTokenChannels, prevalidated);
         } else {
           // A one-call clip has no future consumer: do not allocate disk K/V
           // capacity merely to retire it at the end of this same layer.
@@ -185,11 +212,34 @@ class FlashDenoiserSession::Impl final {
         config.spatialCols = geometry_.tokenWidth / 8U;
         config.cacheTemporalGroups = policy.retainedGroups;
         config.localRange = policy.localRange;
-        auto mask = buildFlashMaskLayout(qHost_.data(), kHeads, windows,
-                                         merged.data(), kHeads, keys, config);
-        attention_->infer(mask.blockMask, [&](auto done, auto total) {
+        const auto attentionProgress = [&](auto done, auto total) {
           tick(layer, 0.25 + 0.5 * static_cast<double>(done) / static_cast<double>(total));
-        });
+        };
+        if (const auto direct = tryPrepareFlashDirectIds(qHost_.data(), kHeads, windows,
+                                                         merged.data(), kHeads, keys, config)) {
+          attention_->inferDirect(*direct, attentionProgress);
+        } else {
+          auto mask = buildFlashMaskLayout(qHost_.data(), kHeads, windows,
+                                           merged.data(), kHeads, keys, config);
+          attention_->infer(mask.blockMask, attentionProgress);
+        }
+        post_->bindLayer(layer);
+        // Bounded 1-slot prefault/validation of the next layer's K/V history during POST.
+        joinHistoryPrefetch();
+        prefetchedLayer.reset();
+        if (layer + 1U < kLayers && histories_.at(layer + 1U)
+            && histories_.at(layer + 1U)->metadata().validWindows > 0U) {
+          const auto* nextHistory = histories_.at(layer + 1U).get();
+          prefetchedLayer = layer + 1U;
+          historyPrefetch = std::async(std::launch::async, [nextHistory] {
+            auto nextView = nextHistory->view();
+            const auto words = nextView.windows() * kHeadDim * kFlashTokenChannels;
+            if (words > 0U) {
+              validateFlashBf16Output(nextView.k(), words);
+              validateFlashBf16Output(nextView.v(), words);
+            }
+          });
+        }
         for (std::size_t start = 0U; start < windows; start += kFlashTokenSlabWindows) {
           const auto count = std::min(kFlashTokenSlabWindows, windows - start);
           tick(layer, 0.75 + 0.25 * static_cast<double>(start) / static_cast<double>(windows));

@@ -86,4 +86,15 @@ void flashCombineTokenSlab(const FlashTokenGeometry& geometry,
                            std::size_t windowCount,
                            FlashBf16Buffer slab);
 
+// Single-pass combine for a private staging slab owned by the caller.
+// Validates geometry, extents, and aliasing before writing, zeros the padded
+// tail [required, slab.words) on success, and throws on any non-finite input
+// or BF16 overflow (the caller must discard/invalidate the slab on failure).
+void flashCombineTokenSlabIntoStaging(const FlashTokenGeometry& geometry,
+                                      FlashBf16ConstBuffer canonical,
+                                      FlashBf16ConstBuffer condition,
+                                      std::size_t windowStart,
+                                      std::size_t windowCount,
+                                      FlashBf16Buffer slab);
+
 }  // namespace otc::upscale

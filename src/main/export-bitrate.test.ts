@@ -182,7 +182,8 @@ describe('source-bitrate equivalence capping', () => {
 describe('encoder bitrate argument builders', () => {
   it('builds VAAPI VBR and CPU VBV flags and leaves uncoded mock encoders untouched', () => {
     expect(vaapiBitrateArgs('av1_vaapi', 24_000_000)).toEqual([
-      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '15600k', '-maxrate', '19500k', '-bufsize', '31200k'
+      '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '15600k', '-maxrate', '19500k', '-bufsize', '31200k',
+      '-async_depth', '8', '-compression_level', '6'
     ])
     expect(softwareBitrateArgs()).toEqual([
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-threads', '4', '-pix_fmt', 'yuv420p'

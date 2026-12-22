@@ -150,6 +150,18 @@ export async function previewFaces(
     if (!request.faceBlurs?.length) throw new Error('Apply a Blur faces effect before previewing')
     const key = await snapshotFacePreview(request)
     const rangeKey = await snapshotFacePreviewRange(request, storedRange)
+    if (rangeKey && (!range || hasFaceEffectInRange(request, range))) {
+      const existing = await loadFacePreviewRange(rangeKey, outputPath)
+      const cachedRange = existing ? validStoredRange(existing.range, request) : undefined
+      if (cachedRange && rangeMatchesFrames(cachedRange, Math.round(storedRange[0] * request.canvas.fps),
+        Math.round(storedRange[1] * request.canvas.fps), request.canvas.fps) &&
+        outputPathForRange(directory, request, cachedRange) === outputPath) {
+        if (key && await publishLatestPreview(outputPath, latestPath)) {
+          await rememberFacePreview(key, latestPath, cachedRange)
+        }
+        return `${mediaUrl(await paths.allowRead(outputPath))}?preview=${randomUUID()}`
+      }
+    }
     await invalidateFacePreview(latestPath)
     if (range) await exportVideo(request, range)
     else await exportVideo(request)
