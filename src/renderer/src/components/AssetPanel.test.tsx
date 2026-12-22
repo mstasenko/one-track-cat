@@ -228,10 +228,26 @@ describe('asset panel', () => {
     const joinSelect = selects[0]
     const durSelect = selects[1]
     if (!joinSelect || !durSelect) throw new Error('remove controls missing')
+    expect(joinSelect.value).not.toBe('none')
     selectValue(joinSelect, 'matrix')
     selectValue(durSelect, '1.5')
     act(() => { button(app, 'Remove marked').click() })
     expect(onRemoveMarked).toHaveBeenCalledWith({ effect: 'matrix', duration: 1.5 })
+  })
+
+  it('picks a random non-none join transition by default in Effects -> Remove', () => {
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.25)
+    try {
+      const session = { ...createSession(metadata), marks: [2, 6] as [number, number], playhead: 3 }
+      const onRemoveMarked = vi.fn()
+      const app = mount({ session, onRemoveMarked })
+      act(() => { button(app, 'Remove').click() })
+      const joinSelect = app.querySelector('select')
+      expect(joinSelect?.value).not.toBe('none')
+      expect(joinSelect?.value).not.toBe('fade')
+      act(() => { button(app, 'Remove marked').click() })
+      expect(onRemoveMarked).toHaveBeenCalledWith({ effect: joinSelect?.value, duration: 0.5 })
+    } finally { randomSpy.mockRestore() }
   })
 
   it('configures an Outro transition and removes existing transitions with None', () => {

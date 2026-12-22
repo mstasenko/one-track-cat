@@ -446,4 +446,31 @@ describe('3D Cat Avatar engine', () => {
     const applied = applyAvatarSettings(swearPose, defaultAvatarSettings, 1.15)
     expect(applied.coverMouth).toBeCloseTo(1, 3)
   })
+
+  it('matches exact peak-bell and event masks across dense multi-second speech', async () => {
+    const { maxBell, detectEvents } = await import('./speech-events')
+    const centers = [10, 42, 95, 180, 310]
+    for (const target of [-5, 10, 26, 42, 68, 95, 140, 309, 360]) {
+      const expected = Math.max(...centers.map((c) => Math.exp(-(((target - c) / (target < c ? 5 : 12)) ** 2))))
+      expect(maxBell(centers, target, 5, 12)).toBeCloseTo(expected, 12)
+    }
+    expect(maxBell([], 10, 5)).toBe(0)
+    const rate = 16000
+    const samples = new Float32Array(rate * 8)
+    for (let i = 0; i < samples.length; i += 1) {
+      const t = i / rate
+      const burst = (t % 0.8) < 0.35 ? 1 : 0
+      samples[i] = burst * 0.35 * Math.sin(2 * Math.PI * (160 + 140 * Math.sin(t * 2.1)) * t)
+    }
+    const analysis = analyzeSpeech(samples, rate)
+    const events = detectEvents(analysis.frames, analysis.median, analysis.high)
+    expect(events.beats.length).toBeGreaterThan(2)
+    expect(events.rests.length).toBeGreaterThan(2)
+    expect(events.blinks.length).toBeGreaterThan(0)
+    for (let a = 0; a < events.cheers.length; a += 1) {
+      for (let b = a + 1; b < events.cheers.length; b += 1) {
+        expect(Math.abs((events.cheers[a] ?? 0) - (events.cheers[b] ?? 0))).toBeGreaterThan(86)
+      }
+    }
+  })
 })

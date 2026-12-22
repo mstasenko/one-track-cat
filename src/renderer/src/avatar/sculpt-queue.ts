@@ -40,7 +40,7 @@ export function createSculptQueue(
   const cores = typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
     ? navigator.hardwareConcurrency
     : 2
-  const width = Math.min(total, 4, Math.max(1, Math.floor(cores / 2)))
+  const width = Math.min(total, cores >= 16 ? Math.min(8, Math.floor(cores / 2)) : cores >= 12 ? 6 : Math.min(4, Math.max(1, Math.floor(cores / 2))))
   const workers: Worker[] = []
   const pending: Pending[] = []
   let next = 0

@@ -1,5 +1,6 @@
 import type { PreparedMesh } from './sculpt-worker'
-import type { AvatarLighting } from '@shared/types'
+import { avatarCanvasExpansion } from '@shared/avatar-types'
+import type { AvatarLighting, AvatarNeckwear } from '@shared/types'
 import { Mesh } from './mesh'
 import { sculpt } from './character'
 import { atlas, shells, vertex, fragment } from './shaders'
@@ -48,6 +49,7 @@ export interface AvatarRenderer {
   drawPrepared: (mesh: PreparedMesh, pose: Partial<AvatarPose>) => void
   relight: (lighting?: AvatarLighting, time?: number) => void
   readPixelsRgba: (target: Uint8Array, width?: number, height?: number) => void
+  readPixelsRgbaView: (width?: number, height?: number) => Uint8Array
   dispose: () => void
 }
 
@@ -72,6 +74,8 @@ export async function createAvatarRenderer(
   let disposed = false
   let readbackCanvas: HTMLCanvasElement | null = null
   let readbackCtx: CanvasRenderingContext2D | null = null
+  let rawReadback: Uint8Array | null = null
+  let readbackOut: Uint8Array | null = null
 
   function dispose(): void {
     if (disposed) return
@@ -82,6 +86,8 @@ export async function createAvatarRenderer(
     if (vao) gl.deleteVertexArray(vao)
     gl.deleteProgram(program)
     if (backdrop) gl.deleteProgram(backdrop)
+    rawReadback = null
+    readbackOut = null
     if (readbackCanvas) {
       readbackCanvas.width = 0
       readbackCanvas.height = 0
@@ -94,6 +100,9 @@ export async function createAvatarRenderer(
   let glow: WebGLUniformLocation | null = null
   let firstLayer: WebGLUniformLocation | null = null
   let frameLoc: WebGLUniformLocation | null = null
+  let viewScaleLoc: WebGLUniformLocation | null = null
+  let backdropViewScaleLoc: WebGLUniformLocation | null = null
+  const viewScale = new Float32Array([1, 1, 0, 0])
   let coat: ImageData
   try {
     backdrop = compileProgram(gl, backdropVertex, backdropFragment)
@@ -101,6 +110,8 @@ export async function createAvatarRenderer(
     glow = gl.getUniformLocation(backdrop, 'cue[0]')
     frameLoc = gl.getUniformLocation(program, 'frame[0]')
     firstLayer = gl.getUniformLocation(program, 'firstLayer')
+    viewScaleLoc = gl.getUniformLocation(program, 'viewScale')
+    backdropViewScaleLoc = gl.getUniformLocation(backdrop, 'viewScale')
     vao = gl.createVertexArray()
     vbo = gl.createBuffer()
     ibo = gl.createBuffer()
@@ -149,6 +160,14 @@ export async function createAvatarRenderer(
   gl.enable(gl.DEPTH_TEST)
   gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
 
+  function updateViewScale(neckwear?: AvatarNeckwear): void {
+    const { xPad, topPad } = avatarCanvasExpansion(neckwear ?? 'none')
+    viewScale[0] = 1 / (1 + 2 * xPad)
+    viewScale[1] = 1 / (1 + topPad)
+    viewScale[2] = 0
+    viewScale[3] = -topPad / (1 + topPad)
+  }
+
   function relight(lighting?: AvatarLighting, time?: number): void {
     if (disposed || !uploaded?.count || gl.isContextLost()) return
     const { count, opaque, fur } = uploaded
@@ -158,6 +177,7 @@ export async function createAvatarRenderer(
     if (cue[0]) {
       gl.useProgram(backdrop)
       gl.uniform4fv(glow, cue)
+      gl.uniform4fv(backdropViewScaleLoc, viewScale)
       gl.enable(gl.BLEND)
       gl.depthMask(false)
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, sprites)
@@ -170,6 +190,7 @@ export async function createAvatarRenderer(
     gl.bindTexture(gl.TEXTURE_2D, map)
     gl.uniform4fv(lamps, cue)
     gl.uniform4fv(frameLoc, uploaded.frame)
+    gl.uniform4fv(viewScaleLoc, viewScale)
     gl.drawElements(gl.TRIANGLES, opaque, gl.UNSIGNED_INT, 0)
     gl.enable(gl.BLEND)
     gl.depthMask(false)
@@ -193,6 +214,7 @@ export async function createAvatarRenderer(
     if (disposed || gl.isContextLost()) throw new Error('WebGL2 context was lost during avatar render')
     const { vertices, indices, n, count, opaque, fur, frame } = prepared
     uploaded = { count, opaque, fur, frame }
+    updateViewScale(pose.soloDrone ? 'none' : pose.neckwear)
     gl.bindVertexArray(vao)
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo)
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo)
@@ -201,8 +223,43 @@ export async function createAvatarRenderer(
     relight(pose.lighting, pose.time)
   }
 
-  function readPixelsRgba(target: Uint8Array, width = canvas.width, height = canvas.height): void {
+  function readPixelsRgbaView(width = canvas.width, height = canvas.height): Uint8Array {
     if (disposed || gl.isContextLost()) throw new Error('WebGL2 context was lost during avatar render')
+    if (typeof gl.readPixels === 'function') {
+      const byteLength = width * height * 4
+      if (rawReadback?.byteLength !== byteLength) rawReadback = new Uint8Array(byteLength)
+      if (readbackOut?.byteLength !== byteLength) readbackOut = new Uint8Array(byteLength)
+      const src = rawReadback
+      const dst = readbackOut
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, src)
+      const rowBytes = width * 4
+      // Flip WebGL bottom-up rows to top-down and unpremultiply semi-transparent edges for straight-RGBA parity.
+      for (let y = 0; y < height; y += 1) {
+        const srcOffset = (height - 1 - y) * rowBytes
+        const dstOffset = y * rowBytes
+        for (let i = 0; i < rowBytes; i += 4) {
+          const a = src[srcOffset + i + 3] ?? 0
+          if (a === 255) {
+            dst[dstOffset + i] = src[srcOffset + i] ?? 0
+            dst[dstOffset + i + 1] = src[srcOffset + i + 1] ?? 0
+            dst[dstOffset + i + 2] = src[srcOffset + i + 2] ?? 0
+            dst[dstOffset + i + 3] = 255
+          } else if (a === 0) {
+            dst[dstOffset + i] = 0
+            dst[dstOffset + i + 1] = 0
+            dst[dstOffset + i + 2] = 0
+            dst[dstOffset + i + 3] = 0
+          } else {
+            const half = a >> 1
+            dst[dstOffset + i] = Math.min(255, (((src[srcOffset + i] ?? 0) * 255 + half) / a) | 0)
+            dst[dstOffset + i + 1] = Math.min(255, (((src[srcOffset + i + 1] ?? 0) * 255 + half) / a) | 0)
+            dst[dstOffset + i + 2] = Math.min(255, (((src[srcOffset + i + 2] ?? 0) * 255 + half) / a) | 0)
+            dst[dstOffset + i + 3] = a
+          }
+        }
+      }
+      return dst
+    }
     if (readbackCanvas?.width !== width || readbackCanvas.height !== height) {
       readbackCanvas = document.createElement('canvas')
       readbackCanvas.width = width
@@ -213,7 +270,11 @@ export async function createAvatarRenderer(
     readbackCtx.clearRect(0, 0, width, height)
     readbackCtx.drawImage(canvas, 0, 0, width, height)
     const imageData = readbackCtx.getImageData(0, 0, width, height)
-    target.set(imageData.data)
+    return new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.byteLength)
+  }
+
+  function readPixelsRgba(target: Uint8Array, width = canvas.width, height = canvas.height): void {
+    target.set(readPixelsRgbaView(width, height))
   }
 
   return {
@@ -224,6 +285,7 @@ export async function createAvatarRenderer(
     drawPrepared,
     relight,
     readPixelsRgba,
+    readPixelsRgbaView,
     dispose
   }
 }

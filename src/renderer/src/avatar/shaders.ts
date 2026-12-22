@@ -1,6 +1,5 @@
-import { num } from './mesh'
 import { projectCoat } from './photo'
-import { finishes } from './finishes'
+import { finishes, housePattern } from './finishes'
 import { bounce } from './illumination'
 import type { CatProfile } from './types'
 
@@ -14,6 +13,7 @@ layout(location=2) in vec2 uv;
 layout(location=3) in vec4 material;
 layout(location=4) in vec4 detail;
 uniform vec4 frame[5];
+uniform vec4 viewScale;
 out vec3 N,local;
 out vec2 st,screen;
 out vec4 M,D;
@@ -23,10 +23,11 @@ void main(){
   local=(position-frame[3].xyz)*mat3(frame[0].xyz,frame[1].xyz,frame[2].xyz)/frame[3].w;
   N=normal;st=uv;M=material;D=detail;
   layer=float(firstLayer+gl_InstanceID)/${shells}.0;
-  vec3 p=position+layer*(normal*length(detail.xyz)*.57+detail.xyz*(.37+.3*layer));
+  float loft=max(0.,frame[0].w);
+  vec3 p=position+layer*(normal*length(detail.xyz)*(.57+.24*loft)+detail.xyz*(.37+.3*layer));
   screen=(p.xy-512.)/512.;
   p.xy=512.+(p.xy-frame[4].xy)*frame[4].z;
-  gl_Position=vec4((p.x-512.)/512.,(512.-p.y)/512.,-p.z/850.,1.);
+  gl_Position=vec4(((p.x-512.)/512.)*viewScale.x+viewScale.z,((512.-p.y)/512.)*viewScale.y+viewScale.w,-p.z/850.,1.);
 }`
 
 export const fragment = `#version 300 es
@@ -74,14 +75,61 @@ float rootMask(){
 float tufts(vec3 p,vec3 w){
   return dot(w,vec3(noise(p.zy),noise(p.xz),noise(p.xy)));
 }
+// The studio has no lamp clock. Carry phase and plume offset in D instead.
+vec4 lightVeil(){
+  // Normalize after interpolation to keep threads smooth across the
+  // diagonals of the tapering strips. D.z is the local half-width.
+  float x=st.x/D.z,t=st.y;
+  float wave=D.x*4.+D.y-11.*t;
+  float pulse=.5+.5*sin(wave+.32*sin(2.*wave));
+  float f=sin(D.x*3.-8.*t+D.y);
+  float g=sin(D.x*5.-13.*t+2.*D.y);
+  // Separate and rejoin the threads, filtering detail below one pixel.
+  float a=x-.24*f-.15;
+  float b=x+.24*g+.18;
+  float aa=clamp(.6*fwidth(x),.012,.035);
+  float threads=exp(-sq(a/aa))+.87*exp(-sq(b/aa))+.56*exp(-sq((a-.11*g-.08)/aa));
+  float silk=.5+.5*sin(108.*x+8.*f+3.*g+3.*sin(17.*x+wave));
+  silk=mix(silk,.5,smoothstep(.019,.035,aa));
+  float halo=exp(-6.5*x*x);
+  float spine=exp(-sq((12.5-3.8*pulse)*x));
+  float ribbons=exp(-sq(13.*a))+.86*exp(-sq(10.*b));
+  // A few glints glide along the edge of each stream.
+  float drift=7.*t-10.*D.x/6.2831853;
+  float h=hash(vec2(mod(floor(drift),10.),round(D.y*10.)));
+  vec2 d=vec2(x-sign(h-.5)*(.35+.8*abs(h-.5)),(fract(drift)-.5)*1.35);
+  float r2=dot(d,d);
+  float glint=(1.2*exp(-1300.*r2)+.37*exp(-117.*r2))*sq(sin(27.*h+wave));
+  float heat=sat(1.22*spine+.87*threads+.20*silk*halo+.32*ribbons+glint);
+  vec3 gold=mix(vec3(1.,.42,.018),vec3(1.,.79,.22),exp(-18.*x*x));
+  vec3 c=mix(gold,M.rgb,heat);
+  float alpha=.43*halo+.35*exp(-35.*x*x)+.69*spine+.68*threads+.22*silk*halo+.26*ribbons;
+  alpha*=.81+.27*pulse;
+  float fade=smoothstep(0.,.075,t)*(1.-smoothstep(.56,1.,abs(x)))*(1.-smoothstep(.71,1.,t));
+  return vec4(c,sat(alpha+glint)*fade);
+}
+
 ${bounce}
+${housePattern}
 void main(){
   vec3 n=normalize(N+vec3(0,0,.00001));
   int id=int(M.w+.5);
   vec3 c=M.rgb;
   float alpha=1.;
+  // Unlit translucent volumes. Keep the scanner hue independent of the scene lights.
+  if(id==29){
+    if(D.w>0.){color=lightVeil();return;}
+    float x=abs(st.x);
+    float core=exp(-5.*x*x);
+    float beam=(.39+.28*core+.24*exp(-110.*sq(x-.76)))*(1.-smoothstep(.76,1.,x));
+    float fade=pow(max(0.,1.-st.y),1.42)*(.94+.06*cos(st.y*22.));
+    color=vec4(c,D.x>0. ? .30*pow(abs(n.z),4.) : beam*fade);
+    return;
+  }
   if(id==0||id==28){
     bool ear=id==28;
+    float plush=max(0.,frame[0].w),skin=max(0.,-frame[0].w);
+    float shag=frame[1].w,sheen=frame[2].w;
     float body=ear?0.:smoothstep(514.,627.,st.y);
     id=0;
     vec3 headNormal=toHead(n);
@@ -92,7 +140,9 @@ void main(){
     if(body<1.){
       vec3 w=headNormal*headNormal;w*=w;w/=dot(w,vec3(1.));
       vec3 p=vec3(local.x,local.y-.0018*local.z*local.z,local.z*.51);
-      seed=tufts(p*.102,w);
+      // Break the long coat into larger overlapping locks in head space.
+      vec3 locks=p-vec3(.31*sign(p.x)*p.y,.46*p.y,0.)*shag;
+      seed=tufts(locks*.102,w);
       grain=tufts(p*.79+seed*.65,w);
       fiber=hash(floor(local.xy*1.47)+floor(local.z*1.47)*vec2(11.,31.));
     }
@@ -103,19 +153,21 @@ void main(){
       fiber=mix(fiber,hash(floor(st*1.47)),body);
     }
     if(layer>0.){
-      float density=.88-layer*.61+.22*(grain-.5);
+      float density=.86-layer*.64+.18*plush+.22*(grain-.5)+shag*.32*(seed-.5);
       if(fiber>density||length(D.xyz)<.5||n.z<-.1)discard;
-      alpha=(.22+.25*(1.-layer))*(.62+.38*grain);
+      alpha=(.22+.25*(1.-layer)+.05*plush)*(.62+.38*grain);
     }
     vec4 dye=texture(coat,st/1024.);
     vec3 sampleColor=dye.rgb;
     float lum=dot(sampleColor,vec3(.26,.62,.12));
     float mark=smoothstep(.19,.63,lum)*smoothstep(560.,618.,st.y);
     float velvet=ear?max(1.-smoothstep(.1,2.,length(D.xyz)),frame[4].w*smoothstep(1.03,1.19,D.w))*(1.-rootMask()):0.;
+    velvet=max(velvet,1.-smoothstep(.01,.5,length(D.xyz)));
     seed=mix(seed,.5,velvet*.92);
     grain=mix(grain,.5,velvet*.83);
     fiber=mix(fiber,.5,velvet);
-    float clump=((seed-.5)*.24+(grain-.5)*.29+(fiber-.5)*.065)*(1.-velvet*.87);
+    float clump=((seed-.5)*(.24+.28*shag)+(grain-.5)*(.29-.12*plush)+(fiber-.5)*.065)*(1.-velvet*.87);
+    clump*=1.-.45*sheen;
     n=normalize(n+clump*vec3(-strand.y,strand.x,.1));
     vec3 t=normalize(groom-n*dot(groom,n)+.08*n);
     float key=sat(dot(n,K)),fill=sat(dot(n,F)),rim=pow(1.-abs(n.z),2.7);
@@ -124,15 +176,19 @@ void main(){
     vec3 pigment=max(vec3(.009),c-.073);
     vec3 albedo=max(vec3(.012),sampleColor*.88+pigment*mix(.78,.028,mark));
     albedo=mix(albedo,albedo*clamp(c*1.59,.085,1.12),mark);
-    albedo=mix(sampleColor*1.18,albedo,dye.a);
+    // Protect highlights in cream and silver coats under the studio key.
+    albedo=mix(sampleColor*mix(1.14,.98,smoothstep(.36,.83,lum)),albedo,dye.a);
     vec3 base=c*(.99+.38*(seed-.5)+.35*(grain-.5));
     albedo=mix(base,albedo,photo);
     c=albedo*(.59+.41*key+.18*fill)*mix(min(1.14,D.w),D.w,dye.a);
     float ruff=smoothstep(465.,542.,st.y)*(1.-smoothstep(610.,674.,st.y));
     ruff+=rootMask()*smoothstep(41.,124.,abs(local.x))*(1.-smoothstep(304.,332.,st.y));
-    c+=vec3(.86,.89,1.)*(.055*spec+.041*shine(n,K,13.)+.017*fill)*(1.-.68*ruff);
+    float gloss=(.031+.062*sheen)*spec+.041*shine(n,K,13.);
+    gloss=mix(gloss,.046*shine(n,K,8.)+.019*shine(n,F,12.),skin);
+    c+=vec3(.86,.89,1.)*(gloss+.017*fill)*(1.-.68*ruff);
     c+=vec3(.97,.87,.8)*silver*(.047+.09*rim)+vec3(.067,.079,.105)*rim;
-    c*=.91+.22*grain+.11*(fiber-.5)+.12*layer;
+    float grainGain=1.-.36*plush-.24*sheen;
+    c*=1.02+(.22*(grain-.5)+.11*(fiber-.5))*grainGain+.12*layer+.13*shag*(seed-.5);
   }else if(id==2){
     vec3 ray=refract(-V,n,1./1.376);
     vec2 p=st-D.xy+ray.xy*.19;
@@ -166,18 +222,32 @@ void main(){
         +vec3(.24,.32,.35)*exp(-sq((n.y+.32)*12.))*edge);
   }else if(id==3){
     c=mix(vec3(.019,.012,.021),vec3(.143,.074,.092),smoothstep(.43,1.,st.y)*sat(1.-st.x*st.x));
+    float gum=exp(-sq((st.y-.064)*14.))+.72*exp(-sq((st.y-.93)*14.));
+    c+=vec3(.21,.083,.088)*gum*(1.-.62*st.x*st.x);
   }else if(id==10){
-    float light=(.42+.54*sat(dot(n,K)))*(1.-.6*st.y)*sat(1.-st.x*st.x);
-    c*=light*(.87+.18*noise(st*56.));
-    c+=.043*shine(n,K,29.);
+    n=faceforward(n,-V,n);
+    float x=abs(st.x),groove=exp(-sq(10.*x)),edge=exp(-sq(9.*(x-.73)));
+    float root=smoothstep(.15,.475,st.y);
+    vec3 rose=mix(c,vec3(.62,.185,.24),sat(1.14*x*x+.71*root));
+    // The nap follows the arch. Filter the papillae as they fall below a pixel.
+    vec2 uv=vec2(st.x*43.,st.y*126.+18.*x*x);
+    float fine=1.-smoothstep(.48,1.35,max(fwidth(uv.x),fwidth(uv.y)));
+    float grain=noise(uv+.62*noise(uv*.63));
+    float nap=(grain-.5)*fine;
+    float light=.66+.32*sat(dot(n,K))+.12*sat(dot(n,F));
+    c=rose*light*(.94+.18*nap-.18*groove)*(1.-.57*root);
+    float wet=.18*shine(n,K,34.)+.11*shine(n,F,24.);
+    float film=.105*edge+.082*exp(-sq(26.*(st.x+.103)))+.053*exp(-sq(x*2.4));
+    float glint=.23*smoothstep(.65,.94,grain)*fine*(.3+.7*edge+.5*groove);
+    c+=vec3(1.,.89,.87)*(wet+film*(1.+1.4*nap)+glint)*(1.-root);
   }else if(id==11){
     float bead=noise(st*vec2(6.,94.));
     c*=.56+.44*sat(dot(n,K));
     c+=(.08+.14*bead)*(shine(n,K,37.)+.51*shine(n,F,45.));
   }else if(id==12){
-    vec3 enamel=mix(vec3(.74,.52,.52),c,smoothstep(.0,.28,st.y));
+    vec3 enamel=mix(vec3(.54,.30,.25),c,smoothstep(.04,.41,st.y));
     float k=sat(dot(n,K)),f=sat(dot(n,F)),rim=sq(1.-abs(n.z));
-    c=enamel*(.52+.42*k+.22*f)+vec3(1.,.98,.94)*(.34*shine(n,K,48.)+.16*shine(n,F,56.))+rim*.06;
+    c=enamel*(.55+.37*k+.19*f)+vec3(1.,.98,.94)*(.20*shine(n,K,37.)+.11*shine(n,F,45.))+rim*.06;
   }else if(id==4){
     alpha=.38*pow(1.-st.y,.64);
   }else if(id==8){
@@ -186,6 +256,16 @@ void main(){
     c=mix(D.rgb,root*.88+vec3(.025,.028,.034),weight)*(.64+.72*M.x)*M.z;
     c+=vec3(.16,.16,.18)*smoothstep(.88,1.,M.x)*(.8-.45*n.z);
     alpha=(.65-.34*abs(n.z))*(1.-.8*M.y);
+  }else if(id==37){
+    if(n.z<0.)n=-n;
+    float shaft=1.-smoothstep(.008,.065,abs(st.x));
+    float barb=cos(390.*st.y-33.*abs(st.x));
+    float fine=1.-smoothstep(.6,2.,fwidth(st.y)*62.);
+    c*=.67+.23*sat(dot(n,K))+.14*sat(dot(n,F))+.022*barb*fine;
+    float gilt=smoothstep(.88,.98,st.y+.06*abs(st.x));
+    c=mix(c,vec3(.97,.69,.26),gilt*.74);
+    c=mix(c,vec3(1.,.78,.38),shaft*(1.-st.y)*.91);
+    c+=.095*shine(n,K,19.);
   }else if(id>=30){
     if(n.z<0.)n=-n;
     float edge=sq(1.-abs(n.z));
@@ -222,35 +302,15 @@ ${finishes}
     if(id==9)c*=.85+.26*noise(st*52.);
   }
   if(cue[0].x>0.)c=illuminate(c,n,id,alpha);
+  if(id==5&&D.w>0.){
+    float mask=D.z>.5?length(vec2((abs(st.x)-.49)*2.,st.y)):length(st);
+    alpha=min(alpha,mix(.24,.84,smoothstep(.46,.92,mask)));
+  }
   color=vec4(c,alpha);
 }`
 
-// Neutralize backdrop spill, reflections in the old sockets, and deep blue
-// edge pixels before generating mipmaps. Only the coat uses this material.
+// Build directly into the upload buffer. Never copy the blue backdrop or
+// the default cat's eyes into an intermediate photo atlas.
 export function atlas({ data }: { data: Uint8ClampedArray | Uint8Array }, cat: CatProfile): Uint8Array {
-  const a = new Uint8Array(data)
-  for (let y = 0; y < 1024; y += 1) {
-    for (let x = 0; x < 1024; x += 1) {
-      const i = (y * 1024 + x) * 4
-      const r = num(a, i)
-      const g = num(a, i + 1)
-      const b = num(a, i + 2)
-      if (b > g + 20 && b > r + 30) {
-        const l = Math.min(44, Math.max(14, r + 5))
-        a[i] = l
-        a[i + 1] = l
-        a[i + 2] = l + 3
-      }
-      if (cat.chest.coverage < 0.006 && x > 456 && x < 642 && y > 571 && y < 781) {
-        const j = (y * 1024 + x - 132) * 4
-        for (let k = 0; k < 3; k += 1) a[i + k] = num(data, j + k)
-      }
-      const t = Math.abs(x - 515) - 82
-      if (y > 319 && y < 408 && Math.hypot(t / 37, (y - 365 + t * 0.135) / 31) < 1.04) {
-        const j = 4 * ((y < 365 ? y - 49 : y + 51) * 1024 + x)
-        for (let k = 0; k < 3; k += 1) a[i + k] = Math.min(62, num(data, j + k) * 0.82)
-      }
-    }
-  }
-  return projectCoat(a, cat)
+  return projectCoat(data, cat)
 }

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { EditSession, InsertTransitions, ProjectCanvas, TransitionEffect, VideoTransition } from '@shared/types'
+import { transitionEffects, type EditSession, type InsertTransitions, type ProjectCanvas, type TransitionEffect, type VideoTransition } from '@shared/types'
 import { deletionRange, isFreezeSegment, positionAtOutputTime, timelineDuration } from '../model/timeline'
 import { effectiveEndTransitionDuration, findVideoEndTransition, type VideoEndPosition } from '../model/video-range-transition'
 import { TransitionEffectPreview } from './TransitionEffectPreview'
@@ -20,6 +20,10 @@ const transitionOptions: TransitionOption[] = [
   { value: 'cyberscan', label: 'Cyber laser scan' },
   { value: 'holowipe', label: 'Hologram dissolve' },
   { value: 'datamosh', label: 'Neon warp' },
+  { value: 'straydigitize', label: 'Stray B-12 Digitize' },
+  { value: 'straydefluxor', label: 'Stray Defluxor UV' },
+  { value: 'strayneon', label: 'Stray Slums Neon' },
+  { value: 'straysentinel', label: 'Stray Sentinel Sweep' },
   { value: 'matrix', label: 'Matrix rain' },
   { value: 'pullout', label: 'Pull out' },
   { value: 'zoomin', label: 'Zoom in' },
@@ -301,6 +305,11 @@ export function VideoTransitionOptions({ session, onBack, onVideoTransition }: {
   )
 }
 
+function randomTransitionEffect(random: () => number = Math.random): TransitionEffect {
+  const index = Math.min(transitionEffects.length - 1, Math.max(0, Math.floor(random() * transitionEffects.length)))
+  return transitionEffects[index] ?? 'fade'
+}
+
 export function RemoveMarkedOptions({ session, onBack, onRemoveMarked }: {
   session: EditSession
   onBack: () => void
@@ -308,7 +317,7 @@ export function RemoveMarkedOptions({ session, onBack, onRemoveMarked }: {
 }): React.JSX.Element {
   const total = timelineDuration(session.segments)
   const range = deletionRange(session)
-  const [effect, setEffect] = useState<TransitionEffect | 'none'>('fade')
+  const [effect, setEffect] = useState<TransitionEffect | 'none'>(() => randomTransitionEffect())
   const [hoveredEffect, setHoveredEffect] = useState<TransitionEffect | 'none' | null>(null)
   const [duration, setDuration] = useState(0.5)
   const removedDuration = range ? Math.max(0, range[1] - range[0]) : 0

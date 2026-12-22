@@ -14,7 +14,7 @@ export const sagittal: readonly (readonly number[])[] = [
   [232, 12, 0.008], [239, 57, 0.005], [256, 109, 0.004], [284, 151, 0.004], [314, 179, 0.004],
   [337, 195, 0.005], [354, 201, 0.005], [375, 201, 0.005], [390, 203, 0.006], [410, 214, 0.006],
   [427, 223, 0.006], [443, 226, 0.006], [457, 225, 0.005], [470, 222, 0.004], [484, 214, 0.005],
-  [496, 206, 0.007], [511, 201, 0.007], [524, 192, 0.007], [537, 174, 0.006], [547, 146, 0.005], [553, 96, 0.002], [555, 4, 0]
+  [496, 208, 0.007], [511, 207, 0.007], [524, 202, 0.007], [537, 180, 0.006], [547, 146, 0.005], [553, 96, 0.002], [555, 4, 0]
 ]
 
 export const chest: readonly (readonly number[])[] = [
@@ -42,6 +42,18 @@ export const muzzle: readonly (readonly number[])[] = [
 
 export const pad = (x: number, y: number): number => bell((abs(x) - 35) / 35) * bell((y - 461) / 33)
 export const lip = (x: number): number => 490 + 4.1 * bell((x - 20) / 15) - 2.6 * bell(x / 9) - 4 * smooth(24, 57, x)
+
+// Keep the light on the paired pads and a narrow shadow in the fold beneath them.
+export function muzzleShade(x: number, y: number): number {
+  const lobe = bell((abs(x) - 36) / 34)
+  return 1 + 1.02 * lobe * bell((y - 469) / 26) - 0.68 * lobe * bell((y - 493) / 9)
+    + 0.67 * bell(x / 39) * bell((y - 513) / 19)
+}
+
+// Limit the short fur along the lip to the opening, leaving full side cheeks.
+export const lipFadeAt = (x: number, offset: number): number => bell(offset / 9) * smooth(54, 28, x)
+
+export const oralSteps = 18
 
 export const neutralPose: AvatarPose = {
   yawn: 0, curious: 0, coverMouth: 0, shy: 0, fluffScale: 1,

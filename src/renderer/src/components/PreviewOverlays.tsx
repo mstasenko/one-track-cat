@@ -9,6 +9,7 @@ import { useMediaUrl } from './useMediaUrl'
 import { overlayAnimationStyle } from './overlay-animation'
 import { isNarrationSubtitle, narrationSubtitleVisible } from '../model/narration-subtitles'
 import { AvatarCanvas } from './AvatarCanvas'
+import { SoloDroneOverlay } from './SoloDroneOverlay'
 
 interface PreviewOverlaysProps {
   session: EditSession
@@ -200,10 +201,15 @@ function VisualItem({ overlay, children, selected, props, interactive = true }: 
 export function PreviewOverlays(props: PreviewOverlaysProps): React.JSX.Element {
   const overlays = props.session.overlays.filter((overlay) => overlayAtTime(overlay, props.outputTime) &&
     narrationSubtitleVisible(overlay, props.session.overlays))
-  return <>{overlays.map((overlay) => overlay.type === 'audio'
-    ? <OverlayContent key={overlay.id} session={props.session} canvas={props.session.canvas} overlay={overlay} outputTime={props.outputTime} playing={props.playing} mixer={props.mixer} />
-    : <VisualItem key={overlay.id} overlay={overlay} interactive={!isNarrationSubtitle(overlay)}
-        selected={props.session.selectedOverlayId === overlay.id} props={props}>
-        <OverlayContent session={props.session} canvas={props.session.canvas} overlay={overlay} outputTime={props.outputTime} playing={props.playing} mixer={props.mixer} />
-      </VisualItem>)}</>
+  return <>
+    {overlays.map((overlay) => overlay.type === 'audio'
+      ? <OverlayContent key={overlay.id} session={props.session} canvas={props.session.canvas} overlay={overlay} outputTime={props.outputTime} playing={props.playing} mixer={props.mixer} />
+      : <VisualItem key={overlay.id} overlay={overlay} interactive={!isNarrationSubtitle(overlay)}
+          selected={props.session.selectedOverlayId === overlay.id} props={props}>
+          <OverlayContent session={props.session} canvas={props.session.canvas} overlay={overlay} outputTime={props.outputTime} playing={props.playing} mixer={props.mixer} />
+        </VisualItem>)}
+    {overlays.map((overlay) => overlay.type === 'avatar'
+      ? <SoloDroneOverlay key={`${overlay.id}-solo-drone`} overlay={overlay} canvas={props.session.canvas} outputTime={props.outputTime} />
+      : null)}
+  </>
 }

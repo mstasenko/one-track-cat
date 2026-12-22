@@ -2,7 +2,8 @@ import type { CSSProperties } from 'react'
 import { smoothstep } from '@shared/focus-zoom'
 import type { EditSession, SourceSegment, TransitionEffect, VideoTransition } from '@shared/types'
 import { spinTransform } from '@shared/spin-transition'
-import { catClawMaskImage, catEyeClipPath, catHeadMaskImage, catPawMaskImage, catPounceTransform, cyberpunkMaskImage, glitchMaskImage, matrixMaskImage, pullOutScale } from '@shared/creative-transitions'
+import { catClawMaskImage, catEyeClipPath, catHeadMaskImage, catPawMaskImage, catPounceTransform, cyberpunkMaskImage, glitchMaskImage, matrixMaskImage, pullOutScale, strayMaskImage } from '@shared/creative-transitions'
+import { strayProgress, type StrayTransitionEffect } from '@shared/stray-transitions'
 import { hexShatterMaskImage } from '@shared/shader-transitions'
 import { clamp, isFreezeSegment, positionAtOutputTime, sourceForSegment } from './timeline'
 import { videoRangeStyleAtTime } from './video-range-transition'
@@ -88,6 +89,19 @@ function diagonalSlashClipPath(progress: number): string {
 
 type StyleBuilder = (progress: number, aspectRatio: number) => TransitionStyles
 
+function strayStyle(effect: StrayTransitionEffect): StyleBuilder {
+  return (p, aspectRatio) => {
+    const q = strayProgress(p)
+    if (q <= 1 / 32) return { current: { opacity: 0 }, previous: {} }
+    if (q >= 31 / 32) return { current: { opacity: 1 }, previous: {} }
+    const mask = strayMaskImage(effect, q, aspectRatio)
+    return {
+      current: { maskImage: mask, WebkitMaskImage: mask, maskSize: '100% 100%', WebkitMaskSize: '100% 100%' },
+      previous: {}
+    }
+  }
+}
+
 /**
  * Exhaustive CSS preview table paired 1:1 with FFmpeg xfade / custom filters.
  * Keeping incoming (`current`) and outgoing (`previous`) styles together avoids
@@ -147,6 +161,10 @@ const transitionStyleBuilders: Record<TransitionEffect, StyleBuilder> = {
       previous: { transform: `scale(${(1 + burst * 0.18).toFixed(4)})`, filter: `blur(${(burst * 4).toFixed(2)}px)` }
     }
   },
+  straydigitize: strayStyle('straydigitize'),
+  straydefluxor: strayStyle('straydefluxor'),
+  strayneon: strayStyle('strayneon'),
+  straysentinel: strayStyle('straysentinel'),
   matrix: (p, aspectRatio) => {
     const mask = matrixMaskImage(p, aspectRatio)
     return { current: { maskImage: mask, WebkitMaskImage: mask }, previous: {} }

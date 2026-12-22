@@ -1,3 +1,5 @@
+import { avatarCanvasExpansion } from '@shared/avatar-types'
+import { DRONE_MIN_SPAN_SECONDS, isDroneCompanion } from '../avatar/drone-event'
 import type { AvatarOverlay, EditSession } from '@shared/types'
 
 export interface AppliedAvatarPreview {
@@ -24,22 +26,29 @@ function emitChange(): void {
 /** Stable render fingerprint excluding placement/opacity/animation so moving/resizing keeps 60 fps video intact. */
 export function avatarRenderKey(
   timelineKey: string,
-  overlay: Pick<AvatarOverlay, 'path' | 'avatar'>
+  overlay: Pick<AvatarOverlay, 'path' | 'avatar'> & Partial<Pick<AvatarOverlay, 'duration' | 'x' | 'y' | 'width' | 'height'>>
 ): string {
   const a = overlay.avatar
+  const exp = avatarCanvasExpansion(a.neckwear)
+  const includeRoamBox = (overlay.duration ?? 0) >= DRONE_MIN_SPAN_SECONDS && isDroneCompanion(a.hat)
   return JSON.stringify({
     timelineKey,
     path: overlay.path,
     hat: a.hat,
     glasses: a.glasses,
     neckwear: a.neckwear,
+    xPad: exp.xPad,
+    topPad: exp.topPad,
     desk: a.desk,
     lighting: a.lighting,
     expressionStrength: a.expressionStrength,
     headMotion: a.headMotion,
     pawReactivity: a.pawReactivity,
     fluffiness: a.fluffiness,
-    speechMode: a.speechMode ?? 'ai'
+    speechMode: a.speechMode ?? 'ai',
+    droneSeed: a.droneSeed,
+    droneFlightVersion: 2,
+    ...(includeRoamBox ? { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height } : {})
   })
 }
 

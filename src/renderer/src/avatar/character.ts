@@ -1,19 +1,21 @@
 import { paws, peripherals } from './desk'
-import { sin, cos, sqrt, abs, max, min, pow, PI, tau, rad, mix, sat, smooth, bell, rgb, add, sub, scale, rotate, profile, num, type Mesh } from './mesh'
+import { sin, cos, sqrt, abs, max, min, pow, PI, tau, rad, mix, sat, smooth, bell, rgb, add, scale, rotate, profile, num, type Mesh } from './mesh'
 import { coverReaction } from './direction'
 import { mandible } from './articulation'
 import { comb } from './groom'
-import { outfit } from './outfit'
+import { outfit, sculptSoloDrone } from './outfit'
+import { isFloating, isPack } from './fit'
+import { sculptMouthAndNose } from './mouth'
 import { coatX, earCollar, earTuft, sampleMarking, sculptEars, sculptWhiskersAndFurnishings } from './furnishings'
-import { chest, lip, muzzle, neutralPose, pad, sagittal, skull } from './profiles'
-import type { AvatarPose, CatProfile, Transform3, Vec2, Vec3, Vec4 } from './types'
+import { chest, lip, lipFadeAt, muzzle, muzzleShade, neutralPose, pad, sagittal, skull } from './profiles'
+import { eyeW, eyeX, lip180, skinRegionRows, skinSteps, skinTablesFor, skinTintsFor, type SkinColumnTable, type SkinInvariant } from './skin-cache'
+import type { AvatarPose, BodyTransform, CatProfile, Transform3, Vec2, Vec3, Vec4 } from './types'
 
 export { neutralPose } from './profiles'
 
 const col = (s: string, type = 1): Vec4 => [...rgb(s), type]
 
 type FurFn = (p: Vec3, u: number, v: number, len: number, dir: Vec3, shade?: number, tint?: Vec3, material?: number) => void
-type BodyFn = (p: Vec3, mount?: number, hover?: boolean) => Vec3
 type LidFn = (s: number, t: number, lower: boolean, rest?: boolean) => number
 type FaceFn = (s: number, a: number, y: number, lower: boolean, l?: number, socket?: number, section?: number[]) => Vec3
 type BreastSample = [Vec3, number, number, number, Vec3, number, Vec3]
@@ -31,7 +33,7 @@ export interface RigContext {
   pitch: number
   spin: Transform3
   head: Transform3
-  body: BodyFn
+  body: BodyTransform
   fur: FurFn
   breast: BreastFn
   jaw: (x: number, y: number, z: number, l: number, lower: boolean) => Vec2
@@ -47,25 +49,18 @@ export interface RigContext {
   hatOn: boolean
 }
 
-const eyeX = 82
-const eyeW = 36
-const oralSteps = 18
-
 function createBreastSampler(
-  cat: CatProfile,
-  q: AvatarPose,
-  body: BodyFn,
-  jaw: RigContext['jaw'],
-  spin: Transform3,
-  coat: Vec3,
-  white: Vec3
+  cat: CatProfile, q: AvatarPose, body: BodyTransform,
+  jaw: RigContext['jaw'], spin: Transform3, coat: Vec3, white: Vec3
 ): BreastFn {
   const patchSize = min(1.5, sqrt(cat.chest.coverage / 0.106))
   const patchX = cat.chest.offset[0] * 140 + 15
   const patchY = 670 + (cat.chest.offset[1] - 2) * 84
+  const mane = (cat.coat?.shagginess ?? 0) * sat(q.fluffScale ?? 1)
+  const lean = sat(2.37 - cat.faceWidth / max(1, cat.eyeSpan))
+  const volume = q.neckwear === 'none' ? 27 * mane - 82 * lean : 0
   let previous = Number.NaN
   let chestSection: number[] = []
-  // Continue the shoulder section up into the nape without pinching its width.
   return (a, y, inset = 0) => {
     const sample = y < 562 ? 514 + max(0, y - 466) ** 2 / 192 : y
     if (sample !== previous) {
@@ -73,6 +68,10 @@ function createBreastSampler(
       previous = sample
     }
     const [w = 0, d = 0, c = 0] = chestSection
+    // Leave the torso, wardrobe mounts and atlas coordinates at their rest sizes.
+    // Folded forelegs begin at 624. Restore the shoulder before their
+    // top rings emerge through a narrow neck.
+    const collar = bell((y - 524) / 151) * (volume < 0 ? smooth(710, 540, y) : 1)
     const x = sin(a) * (w - inset)
     const z = c + (d - inset) * cos(a)
     let X = x + 512
@@ -84,7 +83,7 @@ function createBreastSampler(
     }
     const patch = cos(a) > 0 && patchSize > 0.23 ? smooth(1.57, 0.58, abs((x - patchX) / 65) + abs((y - patchY) / 67)) : 0
     const shade = (0.58 + 0.42 * smooth(480, 589, y)) * (1 - 0.2 * smooth(780, 885, y))
-    const throat = body([x, y, z])
+    const throat = body([x + sin(a) * volume * collar, y, z + 0.28 * cos(a) * volume * collar])
     if (q.open && y < 660 && cos(a) > 0.15) {
       const weight = smooth(660, 504, y) * smooth(0.15, 0.95, cos(a))
       const [jy, jz] = jaw(abs(x), y, z - 53, 50, true)
@@ -94,13 +93,12 @@ function createBreastSampler(
       throat[2] += weight * offset[2]
     }
     const tint: Vec3 = [mix(coat[0], white[0], patch), mix(coat[1], white[1], patch), mix(coat[2], white[2], patch)]
-    return [throat, X, 560 + abs(Y - 560), 9, [sin(a) * 0.48, 1, 0.05], shade, tint]
+    return [throat, X, 560 + abs(Y - 560), 9 + 6 * mane * collar, [sin(a) * (0.48 + 0.08 * mane), 1, 0.05], shade, tint]
   }
 }
 
 function sculptTorsoAndArms(ctx: RigContext): [number, number][] {
   const { m, q, body, fur, head, breast } = ctx
-  // Both grids sample the same shoulder below the ruff; cross radii gradually to prevent gaps.
   m.grid(112, 60, (u, v) => {
     const y = mix(588, 909, v)
     fur(...breast((u - 0.5) * tau, y, 1.1 * smooth(624, 588, y)))
@@ -109,113 +107,187 @@ function sculptTorsoAndArms(ctx: RigContext): [number, number][] {
   return palm ? [palm] : []
 }
 
+interface SkinFrameState {
+  dressed: boolean
+  straps: boolean
+  temple: number
+  lipFadeFactor: number
+  mane: number
+  waistTurn: number
+  droopOpen: number
+  sideTabby: boolean
+}
+
+function emitSkinPoint(
+  ctx: RigContext, st: SkinFrameState, s: number, A: number, sn: number,
+  h: number, start: number, side: number, t: number, blend: number, y: number, V: number,
+  point: Vec3, dir: Vec3, tint: Vec3, X: number, length: number, shade: number
+): void {
+  const { yaw, shoulderYaw, spin, fur, breast, hatOn } = ctx
+  // Both cached and animated patches reach this point in rest coordinates.
+  // Sweep layered locks below the cheekbone, clear of the eyes and lips.
+  const fringe = st.mane * smooth(0.61, 1.28, A) * smooth(2.7, 1.6, A) * bell((h - 438) / 96)
+  if (fringe > 0) {
+    const lock = sin(0.135 * h + 4.8 * A + s) + 0.5 * sin(0.26 * h - 9 * A)
+    const flow = spin([s * (0.57 + 0.17 * lock), 0.87 - 0.17 * lock, -0.47])
+    for (let k = 0; k < 3; k++) dir[k] = mix(num(dir, k), num(flow, k), fringe)
+    length += fringe * (8 + 2 * lock)
+  }
+  if (!hatOn && h < 332) {
+    const cuff = earCollar(A, h, st.temple)
+    if (cuff) {
+      const flow = earTuft(spin, s, A)
+      for (let k = 0; k < 3; k += 1) dir[k] = mix(num(dir, k), num(flow, k), cuff)
+      fur(point, X, V, length + 3.5 * cuff, dir, shade + 0.14 * cuff, tint)
+      return
+    }
+  }
+  if (h <= start) {
+    fur(point, X, V, length, dir, shade, tint)
+    return
+  }
+  const [root, bx, by, len, grow, tone, baseCoat] = breast(
+    s * A + yaw - shoulderYaw, h, 1.1 * smooth(588, 624, h) + (st.straps ? 15 * bell((h - 493) / 47) : 0)
+  )
+  const loose = 4 * blend * (1 - blend)
+  const transition = smooth(0, 1, t)
+  const waist = st.waistTurn * sn * bell((h - 525) / 46) * smooth(0, 0.52, t) * (1 - transition)
+  const droop = spin([-s * waist, (h - y) * side * (1 - blend), -st.droopOpen * loose * (1 - side)])
+  const ruff = smooth(0, 0.44, t) * (st.dressed ? smooth(561, st.straps ? 439 : 494, h) : smooth(609, 526, h))
+  const flow = spin([s * (0.12 + 0.26 * st.mane) * sn, 1, -0.22 - 0.43 * sn])
+  for (let k = 0; k < 3; k += 1) {
+    point[k] = mix(point[k] ?? 0, root[k] ?? 0, blend) + (droop[k] ?? 0)
+    dir[k] = mix(mix(dir[k] ?? 0, grow[k] ?? 0, transition), flow[k] ?? 0, ruff)
+    tint[k] = mix(tint[k] ?? 0, baseCoat[k] ?? 0, transition)
+  }
+  fur(point, mix(X, bx, transition), mix(V, h, transition) + transition * (by - h) * smooth(560, 594, h),
+    mix(length, len, transition) + ruff * (8 + 3 * st.mane), dir, mix(shade, tone, transition) + loose * 0.09, tint)
+}
+
+function emitCachedSkinVertex(
+  ctx: RigContext, st: SkinFrameState, tbl: SkinColumnTable, inv: SkinInvariant,
+  tints: Float64Array, s: number, lower: boolean, i: number, idx: number
+): void {
+  const A = num(tbl.baseA, i)
+  const sn = num(tbl.sinA, i)
+  const cs = num(tbl.cosA, i)
+  const h = num(inv.h, idx)
+  const y = num(inv.y, idx)
+  const t = num(st.dressed ? inv.t0 : inv.t1, idx)
+  const blend = num(st.dressed ? inv.blend0 : inv.blend1, idx)
+  const sweep = num(inv.sweep, idx)
+  const length = num(inv.lenNoLip, idx) * (1 - st.lipFadeFactor * num(inv.lipFadeBase, idx))
+  const dir: Vec3 = ctx.spin([s * sweep * cs, num(inv.dirY, idx), -0.24 - sweep * sn])
+  const tint: Vec3 = [num(tints, idx * 3), num(tints, idx * 3 + 1), num(tints, idx * 3 + 2)]
+  const point = ctx.face(s, A, y, lower, h - num(tbl.seam, i), num(inv.socket, idx), inv.sections[idx] as number[])
+  emitSkinPoint(ctx, st, s, A, sn, h, num(tbl.start, i), num(tbl.side, i), t, blend, y, y, point, dir, tint, 512 + s * num(inv.U, idx) + num(inv.X, idx), length, num(inv.shade, idx))
+}
+
+function sculptDynamicSkinVertex(
+  ctx: RigContext, st: SkinFrameState, tbl: SkinColumnTable, s: number,
+  part: number, region: number, i: number, j: number, rawV: number
+): void {
+  const lower = region === 2
+  const ends = st.dressed ? tbl.endDressed : tbl.endUndressed
+  const v = lower ? j / tbl.jawRows : rawV
+  const back = num(tbl.a, i) > PI / 2
+  const eyeT = num(tbl.eyeT, i)
+  let A = num(tbl.baseA, i)
+  let sn = num(tbl.sinA, i)
+  let cs = num(tbl.cosA, i)
+  let xx = num(tbl.baseX, i)
+  let side = num(tbl.side, i)
+  let start = num(tbl.start, i)
+  let span = num(tbl.span, i)
+  let end = num(ends, i)
+  let seam = num(tbl.seam, i)
+  let rear = num(tbl.rear, i)
+  if (part < 2 && region > 0) {
+    const rMix = tbl.rowMix[region]
+    const edgeX = part === 0 ? ctx.width * num(tbl.mouthSin, i) : xx + (ctx.width - 46) * num(tbl.edgeShift, i)
+    A = Math.asin(mix(xx, edgeX, rMix ? num(rMix, j) : 0) / 180)
+    sn = sin(A)
+    cs = cos(A)
+    xx = 180 * sn
+    side = smooth(0.42, 1.26, A)
+    const nape = smooth(1.03, 2.55, A)
+    start = 541 - 106 * side - 103 * nape
+    span = 12 + 59 * side
+    end = mix(st.dressed ? 589 : 613, st.dressed ? 574 : 604, side)
+    seam = back ? mix(lip180, 479, smooth(0, -0.75, cs)) : lip(xx)
+    rear = smooth(0.74, -0.58, cs)
+  }
+  const edge = part === 1 ? ctx.lid(s, eyeT, region > 0) : part === 0 ? 370.6 : 359.4
+  const base = part === 1 ? ctx.lid(s, eyeT, region > 0, true) : edge
+  const h = region === 0 ? mix(232, edge, v) : !lower ? mix(edge, seam, v)
+    : j <= tbl.jawRows ? mix(seam, 555, v) : mix(555, 624, (j - tbl.jawRows) / (tbl.neckRows - tbl.jawRows))
+  const t = sat((h - start) / (end - start))
+  const blend = smooth(0, 1, t + t * (1 - t) * (1 - side))
+  const y = h <= start ? h : start + span * 0.5 * (1 - (1 - sat((h - start) / span)) ** 2)
+  const V = region === 0 ? y + v * (base - edge) : lower ? y : y + mix(base - edge, 0, v)
+  const section = profile(skull, V)
+  const U = coatX(A, V, section)
+  const socket = back ? 100 : Math.hypot(max(0, abs(xx - eyeX) - eyeW), y - edge)
+  const nose = bell(xx / 38) * bell((V - 440) / 27)
+  const lipFade = back ? 1 : 1 - st.lipFadeFactor * lipFadeAt(xx, y - seam)
+  const length = (5.2 + 1.1 * bell((V - 426) / 50) + 1.95 * smooth(0.68, 0.26, cs)) * mix(0.11, 1, smooth(1, 13, socket)) * (1 - 0.98 * nose) * lipFade
+  const sweep = 0.32 + 0.67 * bell((V - 409) / 72)
+  const dir: Vec3 = ctx.spin([s * sweep * cs, 0.69 * Math.tanh((V - 350) / 48) + 0.34 * smooth(0.6, -0.7, cs), -0.24 - sweep * sn])
+  const mark = sampleMarking(ctx.cat, s, U, V)
+  const cheekMix = bell((V - 413) / 59)
+  const markBlend = 0.67 * (1 - rear)
+  const tint: Vec3 = [
+    mix(mix(ctx.coat[0], ctx.cheek[0], cheekMix), num(mark, 0) / 255, markBlend),
+    mix(mix(ctx.coat[1], ctx.cheek[1], cheekMix), num(mark, 1) / 255, markBlend),
+    mix(mix(ctx.coat[2], ctx.cheek[2], cheekMix), num(mark, 2) / 255, markBlend)
+  ]
+  if (st.sideTabby) {
+    const fall = smooth(0.54, 0.93, A) * smooth(1.95, 1.06, A)
+    const dy = V - 386 + 50 * (A - 1)
+    const bar = bell(dy / 11) + 0.82 * bell((dy - 41 - 8 * sin(5 * A)) / 12)
+    const bib = smooth(410, 506, V) * smooth(1.37, 0.27, A)
+    const bibRgb: Vec3 = [0.89, 0.76, 0.66]
+    for (let k = 0; k < 3; k += 1) tint[k] = mix(num(tint, k) * (1 - 0.38 * fall * bar), num(bibRgb, k), bib)
+  }
+  const point = ctx.face(s, A, y, lower, h - seam, socket, y === V ? section : undefined)
+  const X = 512 + s * U + 3 * bell(U / 130)
+  const shade = mix(muzzleShade(U, V), 0.86, rear)
+  emitSkinPoint(ctx, st, s, A, sn, h, start, side, t, blend, y, V, point, dir, tint, X, length, shade)
+}
+
 function sculptFaceSkin(ctx: RigContext, extra: [number, number][]): void {
-  const { m, cat, q, width, turn, yaw, shoulderYaw, spin, lid, face, fur, breast, coat, cheek, hatOn } = ctx
-  const dressed = q.neckwear !== 'none'
-  const straps = q.neckwear === 'stray-harness'
-  const temple = 1.5 + 0.28 * turn
-  const cuts = [0, Math.asin(46 / 180), Math.asin(118 / 180), PI / 2, PI]
-  const steps = [oralSteps, 40, 26, 40]
-  const regionRows = [38, 40, 48]
-  const rows = (n: number): number => max(3, Math.ceil(n * min(m.detail, 1)))
-  const jawRows = rows(25)
-  const neckRows = rows(48)
-  const mouthX = (u: number): number => width * sin(u * PI / 2)
+  const { m, cat, q, turn, coat, cheek } = ctx
+  const st: SkinFrameState = {
+    dressed: q.neckwear !== 'none',
+    straps: isPack(q.neckwear),
+    temple: 1.5 + 0.28 * turn,
+    lipFadeFactor: 0.92 - 0.82 * turn * (1 - q.open),
+    mane: (cat.coat?.shagginess ?? 0) * (q.neckwear === 'none' ? 1 : 0.32),
+    waistTurn: 21 - 17 * turn,
+    droopOpen: 24 - 17 * q.open,
+    sideTabby: Boolean(cat.side) && coat[0] > coat[2] * 1.5
+  }
+  const tables = skinTablesFor(m.detail)
   for (const s of [-1, 1]) {
     for (let part = 0; part < 4; part += 1) {
+      const tbl = tables[part]
+      if (!tbl) continue
+      const stride = tbl.a.length
       for (let region = 0; region < 3; region += 1) {
         const lower = region === 2
+        const inv = tbl.inv[region] ?? null
+        const tints = inv ? skinTintsFor(cat, coat, cheek, m.detail, part, region, tbl, inv)[s < 0 ? 0 : 1] : null
         const first = m.count
-        const skinCoordinates = (u: number, rawV: number, j: number) => {
-          const v = lower ? j / jawRows : rawV
-          const a = mix(num(cuts, part), num(cuts, part + 1), u)
-          const back = a > PI / 2
-          const eyeT = part === 1 ? -cos(PI * u) : 0
-          let A = part === 1 ? Math.asin((eyeX + eyeW * eyeT) / 180) : a
-          if (part < 2 && region > 0) {
-            const x = 180 * sin(A)
-            const edgeX = part === 0 ? mouthX(u) : x + (width - 46) * smooth(98, 46, x)
-            A = Math.asin(mix(x, edgeX, lower ? smooth(0.59, 0, v) : smooth(0.65, 1, v)) / 180)
-          }
-          const xx = 180 * sin(A)
-          const edge = part === 1 ? lid(s, eyeT, region > 0) : part === 0 ? 370.6 : 359.4
-          const base = part === 1 ? lid(s, eyeT, region > 0, true) : edge
-          const seam = back ? mix(lip(180), 479, smooth(0, -0.75, cos(A))) : lip(xx)
-          // Extend occiput from behind ears, cheeks from lower jowls, throat below chin.
-          const side = smooth(0.42, 1.26, A)
-          const nape = smooth(1.03, 2.55, A)
-          const start = 541 - 106 * side - 103 * nape
-          const span = 12 + 59 * side
-          const end = mix(dressed ? 589 : 613, dressed ? 574 : 604, side)
-          const h = region === 0 ? mix(232, edge, v) : !lower ? mix(edge, seam, v)
-            : j <= jawRows ? mix(seam, 555, v) : mix(555, 624, (j - jawRows) / (neckRows - jawRows))
-          const t = sat((h - start) / (end - start))
-          const blend = smooth(0, 1, t + t * (1 - t) * (1 - side))
-          const y = h <= start ? h : start + span * 0.5 * (1 - (1 - sat((h - start) / span)) ** 2)
-          const V = region === 0 ? y + v * (base - edge) : lower ? y : y + mix(base - edge, 0, v)
-          return { A, back, xx, edge, seam, side, start, h, t, blend, y, V }
+        if (inv && tints) {
+          m.grid(num(skinSteps, part), num(skinRegionRows, region), (_u, _rawV, i, j) => {
+            emitCachedSkinVertex(ctx, st, tbl, inv, tints, s, lower, i, j * stride + i)
+          }, s < 0)
+        } else {
+          m.grid(num(skinSteps, part), num(skinRegionRows, region), (_u, rawV, i, j) => {
+            sculptDynamicSkinVertex(ctx, st, tbl, s, part, region, i, j, rawV)
+          }, s < 0)
         }
-        m.grid(num(steps, part), num(regionRows, region), (u, rawV, _i, j) => {
-          const { A, back, xx, edge, seam, side, start, h, t, blend, y, V } = skinCoordinates(u, rawV, j)
-          // Texture coordinates use the resting lid. Reuse that section only
-          // when the animated skin is at the same height.
-          const section = profile(skull, V)
-          const U = coatX(A, V, section)
-          const socket = back ? 100 : Math.hypot(max(0, abs(xx - eyeX) - eyeW), y - edge)
-          const nose = bell(xx / 38) * bell((V - 440) / 27)
-          const lipFade = back ? 1 : 1 - (0.92 - 0.82 * turn * (1 - q.open)) * bell((y - seam) / 9) * smooth(95, 54, xx)
-          const length = (5.2 + 1.1 * bell((V - 426) / 50) + 1.95 * smooth(0.68, 0.26, cos(A))) * mix(0.11, 1, smooth(1, 13, socket)) * (1 - 0.98 * nose) * lipFade
-          const sweep = 0.32 + 0.67 * bell((V - 409) / 72)
-          const dir: Vec3 = spin([s * sweep * cos(A), 0.69 * Math.tanh((V - 350) / 48) + 0.34 * smooth(0.6, -0.7, cos(A)), -0.24 - sweep * sin(A)])
-          const mark = sampleMarking(cat, s, U, V)
-          const rear = smooth(0.74, -0.58, cos(A))
-          const cheekMix = bell((V - 413) / 59)
-          const tint: Vec3 = [
-            mix(mix(coat[0], cheek[0], cheekMix), num(mark, 0) / 255, 0.67 * (1 - rear)),
-            mix(mix(coat[1], cheek[1], cheekMix), num(mark, 1) / 255, 0.67 * (1 - rear)),
-            mix(mix(coat[2], cheek[2], cheekMix), num(mark, 2) / 255, 0.67 * (1 - rear))
-          ]
-          if (cat.side && coat[0] > coat[2] * 1.5) {
-            const fall = smooth(0.54, 0.93, A) * smooth(1.95, 1.06, A)
-            const dy = V - 386 + 50 * (A - 1)
-            const bar = bell(dy / 11) + 0.82 * bell((dy - 41 - 8 * sin(5 * A)) / 12)
-            const bib = smooth(410, 506, V) * smooth(1.37, 0.27, A)
-            const bibRgb: Vec3 = [0.89, 0.76, 0.66]
-            for (let i = 0; i < 3; i += 1) tint[i] = mix(num(tint, i) * (1 - 0.38 * fall * bar), num(bibRgb, i), bib)
-          }
-          const point = face(s, A, y, lower, h - seam, socket, y === V ? section : undefined)
-          const X = 512 + s * U + 3 * bell(U / 130)
-          const shade = mix(1 + 0.45 * pad(U, V) + 0.54 * bell(U / 55) * bell((V - 516) / 22), 0.86, rear)
-          if (!hatOn && h < 332) {
-            const cuff = earCollar(A, h, temple)
-            if (cuff) {
-              const flow = earTuft(spin, s, A)
-              for (let k = 0; k < 3; k += 1) dir[k] = mix(num(dir, k), num(flow, k), cuff)
-              fur(point, X, V, length + 3.5 * cuff, dir, shade + 0.14 * cuff, tint)
-              return
-            }
-          }
-          if (h <= start) {
-            fur(point, X, V, length, dir, shade, tint)
-            return
-          }
-          const angle = s * A + yaw - shoulderYaw
-          const [root, bx, by, len, grow, tone, baseCoat] = breast(angle, h, 1.1 * smooth(588, 624, h) + (straps ? 15 * bell((h - 493) / 47) : 0))
-          const loose = 4 * blend * (1 - blend)
-          const transition = smooth(0, 1, t)
-          const waist = (21 - 17 * turn) * sin(A) * bell((h - 525) / 46) * smooth(0, 0.52, t) * (1 - transition)
-          const droop = spin([-s * waist, (h - y) * side * (1 - blend), -(24 - 17 * q.open) * loose * (1 - side)])
-          const ruff = smooth(0, 0.44, t) * (dressed ? smooth(561, straps ? 439 : 494, h) : smooth(609, 526, h))
-          const flow = spin([s * 0.12 * sin(A), 1, -0.22 - 0.43 * sin(A)])
-          for (let k = 0; k < 3; k += 1) {
-            point[k] = mix(point[k] ?? 0, root[k] ?? 0, blend) + (droop[k] ?? 0)
-            dir[k] = mix(mix(dir[k] ?? 0, grow[k] ?? 0, transition), flow[k] ?? 0, ruff)
-            tint[k] = mix(tint[k] ?? 0, baseCoat[k] ?? 0, transition)
-          }
-          fur(point, mix(X, bx, transition), mix(V, h, transition) + transition * (by - h) * smooth(560, 594, h),
-            mix(length, len, transition) + ruff * 8, dir, mix(shade, tone, transition) + loose * 0.09, tint)
-        }, s < 0)
-        if (lower) extra.push([first + 6 * rows(num(steps, part)) * jawRows, m.count])
+        if (lower) extra.push([first + 6 * (stride - 1) * tbl.jawRows, m.count])
       }
     }
   }
@@ -247,157 +319,32 @@ function sculptEyes(ctx: RigContext): void {
   }
 }
 
-function sculptTooth(
-  m: Mesh,
-  spin: Transform3,
-  anchor: Vec3,
-  s: number,
-  low: boolean,
-  radius: number,
-  length: number,
-  depth: number,
-  sharp: boolean,
-  tiltX: number,
-  segsU: number,
-  segsV: number
-): void {
-  const tint: Vec4 = low ? [0.87, 0.84, 0.78, 12] : [0.95, 0.93, 0.87, 12]
-  const dirY = low ? -1 : 1
-  m.grid(segsU, segsV, (u, v) => {
-    const profileR = sharp ? pow(1 - v, 0.58) : pow(1 - 0.78 * v * v, 0.52)
-    const rx = radius * profileR
-    const rz = radius * (sharp ? 0.92 : 0.76) * profileR
-    const a = u * tau
-    // Slight lingual curve keeps canines tucked neatly behind the opposing lip.
-    const dx = rx * cos(a) + tiltX * v * v - s * (sharp ? 0.55 : 0) * v * v
-    const dy = dirY * v * length
-    const dz = rz * sin(a) - (sharp ? 1.8 : 0.7) * v * v - depth
-    m.point(add(anchor, spin([dx, dy, dz])), [u, v], tint)
-  }, !low)
-}
-
-function sculptTeeth(
-  m: Mesh,
-  q: AvatarPose,
-  turn: number,
-  spin: Transform3,
-  lipEdge: (t: number, low: boolean) => Vec3
-): void {
-  const yawn = q.yawn ?? 0
-  const reveal = smooth(0.16, 0.44, q.open) * (1 - 0.32 * q.round)
-  if (reveal <= 0) return
-  const spanScale = 0.62 + 0.38 * smooth(0.22, 0.76, q.open) + 0.16 * yawn
-  const zBack = 2.0 + 1.6 * turn
-  // Upper and lower canine fangs (lower sit slightly medial to interlock behind uppers).
-  for (const s of [-1, 1]) {
-    const upLen = 9.4 * reveal * spanScale
-    const loLen = 8.1 * reveal * spanScale
-    sculptTooth(m, spin, lipEdge(s * 0.46, false), s, false, 2.55 * reveal, upLen, zBack + 0.8, true, -s * 0.45, 8, 5)
-    sculptTooth(m, spin, lipEdge(s * 0.35, true), s, true, 2.15 * reveal, loLen, zBack + 1.3, true, -s * 0.3, 8, 5)
-  }
-  // Six tiny upper and six tiny lower feline incisors between the canines.
-  const incisorScale = smooth(0.26, 0.62, q.open) * (1 - 0.35 * q.round) * (0.78 + 0.22 * smooth(0.45, 0.85, q.open))
-  if (incisorScale > 0) {
-    for (let i = 0; i < 6; i += 1) {
-      const slot = (i - 2.5) / 2.5
-      const s = slot < 0 ? -1 : 1
-      sculptTooth(m, spin, lipEdge(slot * 0.25, false), s, false, 1.38 * incisorScale, 4.1 * incisorScale, zBack + 0.7, false, 0, 6, 3)
-      sculptTooth(m, spin, lipEdge(slot * 0.20, true), s, true, 1.18 * incisorScale, 3.4 * incisorScale, zBack + 1.3, false, 0, 6, 3)
-    }
-  }
-  // Small side premolars visible during wide shouts and yawns.
-  const premolar = smooth(0.38, 0.78, q.open) * (1 - 0.4 * q.round)
-  if (premolar > 0) {
-    for (const s of [-1, 1]) {
-      for (const [idx, t] of [0.64, 0.78].entries()) {
-        const upLen = (idx === 0 ? 4.0 : 4.5) * premolar * (1 + 0.14 * yawn)
-        const loLen = (idx === 0 ? 3.5 : 3.9) * premolar * (1 + 0.14 * yawn)
-        sculptTooth(m, spin, lipEdge(s * t, false), s, false, 1.65 * premolar, upLen, zBack + 3.4 + idx * 1.4, true, 0, 6, 3)
-        sculptTooth(m, spin, lipEdge(s * (t - 0.08), true), s, true, 1.45 * premolar, loLen, zBack + 4.1 + idx * 1.4, true, 0, 6, 3)
-      }
-    }
-  }
-}
-
-function sculptMouthAndNose(ctx: RigContext): (x: number, y: number, dz?: number) => Vec3 {
-  const { m, cat, q, width, turn, spin, face } = ctx
-  const yawn = q.yawn ?? 0
-  const mouthX = (u: number): number => width * sin(u * PI / 2)
-  const lipEdge = (t: number, low: boolean): Vec3 => {
-    const x = abs(t) * width
-    return face(Math.sign(t) || 1, Math.asin(x / 180), lip(x), low, 0)
-  }
-  const inside = (t: number, v: number, depth: number): Vec3 => {
-    const p = lipEdge(t, false)
-    const b = lipEdge(t, true)
-    return sub(add(scale(p, 1 - v), scale(b, v)), spin([0, 0, depth]))
-  }
-  if (q.open > 0) {
-    m.grid(2 * oralSteps, 18, (u, v) => {
-      const t = mouthX(2 * u - 1) / width
-      const d = sin(PI * v) ** 0.64 * (1 - t * t) * (5 + 10 * q.open + turn * 17 * q.open + yawn * (12 + 9 * v))
-      m.point(inside(t, v, d), [t, v], [0, 0, 0, 3])
-    })
-    m.grid(36, 12, (u, v) => {
-      const t = 2 * u - 1
-      const x = 0.75 * t * (1 - 0.12 * v)
-      const arch = sin(PI * v) ** 0.68 * (1 - t * t)
-      const curl = yawn * (1 - t * t) * bell((v - 0.36) / 0.25)
-      const h = 1 + 0.055 * q.open * smooth(0.28, 0, v) - (0.16 + (0.23 - 0.17 * turn) * q.open - 0.023 * bell(t / 0.16)) * arch
-        - curl * (0.14 + 0.15 * turn - 0.046 * bell(t / 0.18))
-      const depth = 1.5 + v * (18 + turn * 21) - turn * q.open * 6 * arch
-        + yawn * (5 + 10 * smooth(0.22, 0.49, abs(t)) + (12 * turn - 3) * arch) + turn * 3.5 * smooth(0.4, 0, q.open)
-      m.point(inside(x, h, depth), [t, v], [0.62 + 0.13 * yawn, 0.36 + 0.055 * yawn, 0.40 + 0.05 * yawn, 10])
-    })
-    sculptTeeth(m, q, turn, spin, lipEdge)
-  }
-  const inset = 2.5 * turn * smooth(0.43, 0, q.open)
-  for (const low of [false, true]) {
-    m.tube((u) => add(lipEdge(u * 2 - 1, low), spin([0, 0, (low ? -2.4 * q.open : 0) - inset])),
-      (u) => 0.2 + sin(PI * u) ** 0.48 * (low ? 0.91 + 0.25 * q.open : 1.19), col(low ? '#221e23' : '#19161b', 11), 56, 8)
-  }
-  const noseRgb = rgb(cat.nose)
-  const nose: Vec3 = [0.043 + noseRgb[0] * 1.16, 0.043 + noseRgb[1] * 1.16, 0.043 + noseRgb[2] * 1.16]
-  const surface = (x: number, y: number, dz = 0): Vec3 => add(face(Math.sign(x) || 1, Math.asin(abs(x) / 180), y, false), spin([0, 0, dz]))
-  m.grid(40, 20, (u, v) => {
-    const t = u * 2 - 1
-    const x = t * (30 - 5 * v)
-    const y = mix(426 + 7 * t * t, 466 - 25 * abs(t) ** 1.45, v)
-    const arch = sin(v * PI)
-    const z = 1.1 + 9 * mix(arch, 0.83 * arch ** 0.55, turn) * (1 - t * t) - 3 * bell((abs(x) - 18) / 6) * bell((y - 443) / 5)
-    m.point(surface(x, y, z), [u, v], [...nose, 9])
-  })
-  for (const s of [-1, 1]) m.tube((u) => surface(s * (11 + 15 * u), 447 - 5 * sin(u * 2.1), 6 - 2.5 * u), (u) => 0.5 + 3 * sin(u * PI), col('#09070c'), 16, 6)
-  m.tube((u) => surface(0, 458 + u * (lip(0) - 458), 3), 1.45, col('#100b11'), 16)
-  for (const s of [-1, 1]) {
-    for (let row = 0; row < 3; row += 1) {
-      for (let i = 0; i < 4; i += 1) {
-        const x = 24 + row * 4 + i * 9
-        const y = 459 + row * 7 - 1.2 * i + 1.3 * sin(i * 2 + row + s)
-        const root = surface(s * x, y, 1.3)
-        m.oval([0, 0, 0], [1.6, 1.2, 1.2], col('#100f13'), (p) => add(root, spin(p)), 4)
-      }
-    }
-  }
-  return surface
-}
-
 export function sculpt(m: Mesh, cat: CatProfile, pose: Partial<AvatarPose>): Mesh {
   m.clear()
   const q: AvatarPose = { ...neutralPose, ...pose }
+  if (q.soloDrone) return sculptSoloDrone(m, q)
   coverReaction(q)
   const { hype, wow, sass, open, round, spread } = q
   const shy = q.shy ?? 0
   const yawn = q.yawn ?? 0
   const fluffScale = min(1.5, max(0, q.fluffScale ?? 1))
   const S = cat.shape
-  const width = 43 + 5 * spread - 12 * round
-  const jaw = mandible(open, width)
+  // Keep the nasal plane and pad roots on their original span.
+  const padSpan = 43 + 5 * spread - 12 * round
+  const width = 28 + 3 * spread - 7 * round + 4 * yawn
+  const jaw = mandible(open, width, padSpan)
   const lift = 4.4 * open + 4 * hype + 1.2 * spread
-  const aspect = min(1.12, max(0.89, S.aspect / 1.23))
+  const { plushness = 0, shagginess = 0, bare = 0, sheen = 0 } = cat.coat ?? {}
+  // The photographed outline includes the ruff. Allocate some of it to
+  // hair, leaving an independently shaped skull beneath the groom.
+  const breadth = min(24, max(-23, 39 * (cat.faceWidth / max(1, cat.eyeSpan) - 2.36))) - 11 * shagginess
+  const cheekLift = 34 * ((S.cheekFullness ?? 0.5) - 0.5)
+  const jowl = 38 * (0.5 - (S.taper ?? 0.5))
+  const openness = min(1.12, max(0.8, S.eyeOpenness ?? 1))
+  const hatOn = q.hat !== 'none' && !isFloating(q.hat)
   const mh = min(1.15, max(0.84, S.muzzleWidth / 1.055))
-  const eh = min(1.24, max(0.76, S.earHeight / 0.61))
-  const es = min(1.15, max(0.85, S.earSpread / 2.075))
+  const eh = hatOn ? 1 : min(1.48, max(0.58, S.earHeight / 0.61))
+  const es = hatOn ? 1 : min(1.26, max(0.8, S.earSpread / 2.075))
   const yaw = q.yaw * rad
   const pitch = q.pitch * rad
   const roll = q.roll * rad
@@ -405,10 +352,15 @@ export function sculpt(m: Mesh, cat: CatProfile, pose: Partial<AvatarPose>): Mes
   const spin = rotate(yaw, pitch, roll)
   const move: Vec3 = [512 + q.follow * 1.45 + sin(yaw) * (35 + 57 * sin(yaw) ** 2), 392 - 33 * yawn - 14 * q.bounce - 6 * q.breath + 14 * wow - 8 * hype, 53 + 24 * hype + 32 * q.crane]
   const zoom = 1 + 0.042 * q.crane + 0.055 * hype - 0.035 * wow
-  m.frame = new Float32Array([...spin([1, 0, 0]), 0, ...spin([0, 1, 0]), 0, ...spin([0, 0, 1]), 0, ...move, zoom, 512, 512, 1, 0])
-  const head: Transform3 = ([x, y, z]) => add(move, scale(spin([x * aspect, y - 392, z]), zoom))
-  const shoulderYaw = q.turn === undefined ? yaw * 0.23 + q.follow * rad * (q.neckwear === 'stray-harness' ? 0.62 : 0) : q.turn * rad
-  const body: BodyFn = ([x, y, z], mount = y, hover = false) => {
+  // Keep the worker layout intact. Rotation uses xyz, leaving w for
+  // signed loft (negative for skin), shagginess and sheen respectively.
+  m.frame = new Float32Array([
+    ...spin([1, 0, 0]), plushness - bare, ...spin([0, 1, 0]), shagginess, ...spin([0, 0, 1]), sheen,
+    ...move, zoom, 512, 512, 1, 0
+  ])
+  const head: Transform3 = ([x, y, z]) => add(move, scale(spin([x, y - 392, z]), zoom))
+  const shoulderYaw = q.turn === undefined ? yaw * 0.23 + q.follow * rad * (isPack(q.neckwear) ? 0.62 : 0) : q.turn * rad
+  const body: BodyTransform = ([x, y, z], mount = y, hover = false) => {
     const w = smooth(863, 462, mount)
     const k = w * (1 + 0.25 * q.breath)
     const hollow = turn * bell((mount - 537) / 78) * smooth(680, 605, mount)
@@ -420,17 +372,18 @@ export function sculpt(m: Mesh, cat: CatProfile, pose: Partial<AvatarPose>): Mes
   const cheek = rgb(cat.cheek)
   const earTint = rgb(cat.innerEar)
   const white = rgb(cat.chest.color)
+  const coatScale = cat.lengthScale * fluffScale * (1 - smooth(0.35, 0.8, bare))
   const fur: FurFn = (p, u, v, len, dir, shade = 1, tint = coat, material = 0) => {
-    const length = len * cat.lengthScale * fluffScale
+    const length = len * coatScale
     m.point(p, [u, v], [tint[0], tint[1], tint[2], material], [dir[0] * length, dir[1] * length, dir[2] * length, shade])
   }
   const lid: LidFn = (s, t, lower, rest = false) => {
-    const curve = pow(max(0, 1 - t * t), 0.58)
+    const curve = pow(max(0, 1 - t * t), 0.58 + 0.45 * (1 - openness))
     const mid = 365 - 5.6 * t
     const blink = rest ? 0 : sat(q.blink + (s < 0 ? q.blinkL : q.blinkR))
     const extent = rest ? 1 : 1 + 0.29 * q.exclaim + 0.08 * hype + 0.3 * wow - 0.46 * sass + (s < 0 ? 0.07 : -0.06) * sass
     const angle = rest ? 0 : 4.5 * sass * (s + t) - q.brow * 4 - (lower ? 0 : 3.6 * shy)
-    return mid + curve * mix((lower ? 28 : -28) * extent + angle - (lower ? lift * (0.42 + 0.82 * hype) : 0), 6, blink)
+    return mid + curve * mix((lower ? 28 : -28) * openness * extent + angle - (lower ? lift * (0.42 + 0.82 * hype) : 0), 6, blink)
   }
   const eyeZ = (x: number, y: number): number =>
     117 - 0.29 * (x - eyeX) - 0.12 * (y - 365) + sqrt(max(36, 53 ** 2 - (x - eyeX) ** 2 - (y - 365) ** 2)) + turn * (-7 - 0.20 * (x - eyeX) + 0.085 * (y - 365))
@@ -451,7 +404,14 @@ export function sculpt(m: Mesh, cat: CatProfile, pose: Partial<AvatarPose>): Mes
       const bridge = depth - curve * x * x / (1 + 0.00012 * x * x) + 9 * cushion - 3 * bell(x / 10) * bell((y - 470) / 14)
       z = mix(z, bridge, turn * smooth(118, 42, x) * smooth(232, 268, y))
     }
-    z -= open * (38 + turn * 42) * smooth(0.25, 1, x / width) * smooth(111, 60, x) * bell((y - line - 3) / 20)
+    const underPad = smooth(468, 485, y)
+    const padFold = (38 + turn * 42) * smooth(0.25, 1, x / padSpan) * smooth(111, 60, x)
+    // Draw the corner back along the mandible independently of the lip span.
+    const recess = 18 + turn * (97 - 26 * open + 10 * smooth(26, 52, x))
+    // Keep the arch forward around the canines, with the same endpoint at the corner.
+    const fold = x / width
+    const corner = recess * smooth(0.42, 1.05, fold - 0.55 * turn * fold * max(0, 1 - fold)) * smooth(121, 61, x)
+    z -= open * mix(padFold, corner, underPad) * bell((y - line - 2) / 23)
     if (socket >= 22) return z
     return mix(z, eyeZ(x, y) + 1.4 + 4.3 * sin(PI * sat(socket / 16)), smooth(22, 3, socket))
   }
@@ -463,17 +423,46 @@ export function sculpt(m: Mesh, cat: CatProfile, pose: Partial<AvatarPose>): Mes
     let z = (cs > 0 ? d : mix(rear, nape, turn)) * cs
     if (cs > 0) z = mix(z, relief(x, y, z, socket), smooth(0.02, 0.35, cs))
     const influence = smooth(0, 18, socket) * smooth(98, 45, x) * bell((y - 480) / 42) * max(0, cs)
-    const X = x * (1 + influence * (mh - 1 + 0.028 * spread - 0.066 * round))
+    // Hold the sockets and nasal bridge still. Fade to the fitted crown and
+    // the lower jaw before joining the neck. Work in head space before yaw.
+    const lowerFace = smooth(370, 490, y)
+    const lateral = smooth(116 - 70 * lowerFace, 189 - 30 * lowerFace, x)
+    const crown = smooth(hatOn ? 300 : 236, 373, y)
+    const temple = q.glasses === 'none' ? 1 : 1 - 0.86 * bell((y - 354) / 51)
+    const arch = 8 * bare * bell((y - 385) / 38)
+    const fullness = breadth + arch + cheekLift * bell((y - 415) / 66) + jowl * lowerFace
+    const contour = lateral * crown * temple
+    const chin = smooth(395, 505, y) * smooth(45, 135, x) * max(0, cs)
+    let X = x * (1 + influence * (mh - 1 + 0.028 * spread - 0.066 * round)) + contour * fullness
+    z -= chin * (5 * bare + max(0, -jowl))
+    z += (0.36 * cheekLift + 0.23 * jowl) * bell((y - 439) / 51) * smooth(72, 131, x) * max(0, cs)
     z += influence * (round * 8 + open * 2) * smooth(506, 481, y)
     const by = bell((y - 322) / 22) * bell((x - 87) / 54) * smooth(0, 22, socket)
     let Y = y + by * (sass * (s * 8 - (x - 86) * 0.24) - wow * 10 - hype * 5 - q.brow * 7)
+    Y += (contour * lowerFace * 0.5 + 0.64 * chin) * jowl
     Y -= smooth(465, 555, y) * smooth(183, -21, z) * 16
-    Y += turn * smooth(468, 555, y) * (27 * smooth(106, -109, z) - 13 * bell((z - 83) / 68) - (12 + 7 * open) * smooth(25, 145, z))
+    Y += turn * smooth(468, 555, y) * (27 * smooth(106, -109, z) - 13 * bell((z - 83) / 68) - 10 * smooth(25, 145, z))
     if (cs > 0) {
-      const up = lift * smooth(0, 22, socket) * smooth(506, 481, y) * (0.95 * pad(x, y) + 0.48 * bell((x - 77) / 46) * bell((y - 416) / 39))
+      const up = lift * smooth(0, 22, socket) * smooth(506, 481, y) * (0.95 * pad(x, y) + 0.48 * bell((x - 77) / 46) * bell((y - 442) / 39))
       Y -= up
       z += up * 0.57
-      if (lower) z -= turn * open * 12 * smooth(width, 16, x) * smooth(18, 0, l)
+      const bow = 4 * smooth(15, 32, x) * smooth(71, 35, x) + 2 * yawn * bell((x - 16) / 12)
+      Y -= bow * smooth(-20, 0, l) * smooth(28, 0, l)
+      // Round the whisker beds forward, rolling their outer halves past the
+      // corners. Leave the tooth row clear as the jaw opens or turns.
+      const padRoll = smooth(-59, -17, l) * smooth(86, 42, x)
+      const dome = smooth(4, 34, x) * padRoll
+      const scallop = 8 * smooth(2, 26, x) * smooth(62, 29, x)
+      const flank = 17 * smooth(width * (0.72 + 0.28 * turn), width + 12, x)
+      const drop = mix(scallop, flank, open + turn * (1 - open)) * smooth(26, 0, l)
+      Y += mix(drop * padRoll, (16 - 6 * turn) * dome, smooth(0, -22, l))
+      const swell = dome * smooth(0, -14, l)
+      X += 6 * swell
+      z += (20 - 12 * turn) * swell
+      // Contract across the jaw, keeping the sagittal curve and hinge depth.
+      const taper = 0.10 * smooth(-18, 0, l) + 0.31 * smooth(0, 33, l)
+      X *= 1 - mix(taper, 0.12 * smooth(0, 42, l), turn) * smooth(151, 58, x) * smooth(0.1, 0.52, cs)
+      if (lower) z -= 10 * turn * open * smooth(width, 15, x) * smooth(15, 0, l)
       if (open && l > -62) [Y, z] = jaw(x, Y, z, l, lower)
     }
     return head([s * X, Y, z])
@@ -481,7 +470,7 @@ export function sculpt(m: Mesh, cat: CatProfile, pose: Partial<AvatarPose>): Mes
   const breast = createBreastSampler(cat, q, body, jaw, spin, coat, white)
   const ctx: RigContext = {
     m, cat, q, width, lift, turn, yaw, shoulderYaw, pitch, spin, head, body, fur, breast, jaw, lid, eyeZ, face,
-    coat, cheek, earTint, white, eh, es, hatOn: q.hat !== 'none' && q.hat !== 'stray-b12'
+    coat, cheek, earTint, white, eh, es, hatOn
   }
   const extra = sculptTorsoAndArms(ctx)
   const earStart = sculptEars(ctx)
@@ -492,8 +481,8 @@ export function sculpt(m: Mesh, cat: CatProfile, pose: Partial<AvatarPose>): Mes
   const surface = sculptMouthAndNose(ctx)
   outfit(m, q, head, body, surface, false)
   m.opaque = m.count
-  comb(m, cat.density * fluffScale, extra)
+  comb(m, cat.density * fluffScale, extra, cat.coat)
   outfit(m, q, head, body, surface, true)
-  sculptWhiskersAndFurnishings(m, q, lift, turn, spin, face, ctx.hatOn, earStart, cat.lengthScale * fluffScale)
+  sculptWhiskersAndFurnishings(ctx, earStart, cat.lengthScale * fluffScale)
   return m
 }

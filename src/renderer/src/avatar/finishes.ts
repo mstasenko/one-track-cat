@@ -1,3 +1,22 @@
+// Shared house knit (id 15) and twill (id 24) stripe mask; interpolate before void main().
+export const housePattern = `float houseInk(float phase,float mode,bool tie){
+  float aa=clamp(.6*fwidth(phase),.009,.085);
+  float t=fract(phase);
+  float x=abs(t-.5);
+  float d=x-.11;
+  if(mode<1.5){
+    if(tie)d=min(d,abs(t-.69)-.024);
+  }else if(mode<2.5){
+    d=abs(x-.11)-.046;
+  }else if(mode<3.5){
+    d=min(x-.082,abs(t-.68)-.028);
+  }else{
+    d=max(x-.166,.031-x);
+  }
+  return 1.-smoothstep(-aa,aa,d);
+}
+`
+
 // Accessory branches of the shared GLES / WebGL fragment shader.
 // Cloth coordinates count stitches, twill ribs, or leather grain cells.
 // Metal and glass reflect the same two rectangular studio lights.
@@ -7,13 +26,17 @@ export const finishes = `  }else if(id==5){
     float pane=abs(st.x+.49*st.y+.64*r.x+.49);
     float window=(1.-smoothstep(.045,.14,pane))+.47*(1.-smoothstep(.01,.044,abs(pane-.18)));
     window*=1.-smoothstep(-.51,.63,st.y);
-    bool visor=M.r<.07&&M.g>.21,dark=M.b<.24;
+    bool custom=D.w>0.;
+    bool visor=!custom&&M.r<.07&&M.g>.21,dark=!custom&&M.b<.24;
+    float lensR=custom&&D.z>.5?length(vec2((abs(st.x)-.49)*2.,st.y)):length(st);
     float bevel=smoothstep(.85,.985,length(st));
     float glint=.52*window+.48*shine(n,K,72.)+.34*shine(n,F,66.);
+    if(custom)glint*=.20+.80*smoothstep(.42,.85,lensR);
     c*=.83+.3*st.y;
     if(visor)c+=vec3(.01,.19,.21)*(.5+.5*cos(st.y*112.));
     c+=vec3(.76,.92,1.)*(glint+.55*edge)+vec3(.23,.39,.41)*bevel;
-    alpha=sat((dark?.915:visor?.23:.067)+.74*edge+.63*glint+.17*bevel);
+    float baseAlpha=custom?D.w:(dark?.915:visor?.23:.067);
+    alpha=sat(baseAlpha+.74*edge+.63*glint+.17*bevel);
   }else if(id==25||id==26){
     float fresnel=pow(1.-abs(n.z),4.);
     vec3 r=reflect(-V,n);
@@ -43,6 +66,11 @@ export const finishes = `  }else if(id==5){
   }else if(id==6||id==7||id==27||(id>=12&&id<=24)){
     if(n.z<0.)n=-n;
     float grain=noise(st*3.1),sheen=.04,gloss=24.,fuzz=.04;
+    if(id==15||id==24){
+      bool tie=id==24;
+      float phase=tie?st.y-.34*st.x:st.x/15.;
+      c=mix(M.rgb,D.rgb,houseInk(phase,D.w,tie));
+    }
     if(id==6||id==14||id==15){
       // Slanted yarn pairs, the two halves of a stockinette stitch.
       float x=fract(st.x)-.5;
@@ -53,9 +81,6 @@ export const finishes = `  }else if(id==5){
       if(id==14){
         float stripe=fract(st.x/13.);
         c=stripe<.42?vec3(.83,.064,.15):stripe<.54||stripe>.88?vec3(1.,.93,.8):vec3(.025,.39,.375);
-      }else if(id==15){
-        float stripe=fract(st.x/15.);
-        c=mix(vec3(.69,.048,.116),vec3(1.,.706,.185),1.-smoothstep(.093,.116,abs(stripe-.5)));
       }
       c*=.93+.23*yarn+.15*(grain-.5);
       fuzz=.14;
@@ -79,10 +104,6 @@ export const finishes = `  }else if(id==5){
       c*=.88+.16*pile+.09*(grain-.5);
       fuzz=.26;sheen=.095;
     }else if(id==18||id==24||id==19){
-      if(id==24){
-        float stripe=fract(st.y-.34*st.x);
-        if(stripe<.21||abs(stripe-.316)<.028)c=vec3(.995,.708,.205);
-      }
       float twill=cos(6.283185*(st.x+st.y)*(id==24?9.:1.));
       c*=.92+.052*twill+.13*grain;
       n=normalize(n+.031*vec3(twill,-twill,0.));

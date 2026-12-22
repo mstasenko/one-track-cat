@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { avatarCanvasExpansion, avatarExpandedSize } from '@shared/avatar-types'
 import type { AvatarOverlay, EditSession } from '@shared/types'
 import { createAvatarRenderer, type AvatarRenderer } from '../avatar/webgl'
 import { applyAvatarSettings } from '../avatar/speech'
@@ -25,6 +26,21 @@ const PREVIEW_CANVAS_SIZE = 512
 function previewTargetTime(video: HTMLVideoElement, expected: number, fallbackDuration: number): number {
   const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : fallbackDuration
   return Math.min(expected, duration)
+}
+
+function avatarElementStyle(overlay: AvatarOverlay, outputTime: number): React.CSSProperties {
+  const base = overlayAnimationStyle(overlay, outputTime)
+  const { xPad, topPad } = avatarCanvasExpansion(overlay.avatar.neckwear)
+  if (xPad === 0 && topPad === 0) return base
+  return {
+    ...base,
+    position: 'absolute',
+    left: `${-xPad * 100}%`,
+    top: `${-topPad * 100}%`,
+    width: `${(1 + 2 * xPad) * 100}%`,
+    height: `${(1 + topPad) * 100}%`,
+    pointerEvents: 'none'
+  }
 }
 
 function AppliedAvatarVideo({
@@ -67,7 +83,7 @@ function AppliedAvatarVideo({
       muted
       playsInline
       preload="auto"
-      style={overlayAnimationStyle(overlay, outputTime)}
+      style={avatarElementStyle(overlay, outputTime)}
       onLoadedMetadata={(event) => sync(event.currentTarget)}
     />
   )
@@ -89,6 +105,7 @@ function StaticAvatarCanvas({
   const [renderEpoch, setRenderEpoch] = useState(0)
   const [contextGeneration, setContextGeneration] = useState(0)
   const [contextLost, setContextLost] = useState(false)
+  const { width, height } = avatarExpandedSize(overlay.avatar.neckwear, PREVIEW_CANVAS_SIZE)
 
   useEffect(() => {
     let active = true
@@ -157,22 +174,22 @@ function StaticAvatarCanvas({
     return () => { active = false }
   }, [photoUrl, renderEpoch])
 
-  // Draw static styled pose ONLY when portrait or appearance changes (never on playback ticks!).
+  // Draw static styled pose ONLY when portrait, appearance, or expanded canvas dimensions change.
   useEffect(() => {
     const renderer = rendererRef.current
     if (!renderer || contextLost || renderer.isContextLost()) return
     const pose = applyAvatarSettings({ yaw: 0, pitch: 0, roll: 0, open: 0 }, overlay.avatar, 0)
     renderer.draw(pose, true)
-  }, [renderEpoch, contextLost, overlay.avatar])
+  }, [renderEpoch, contextLost, overlay.avatar, width, height])
 
   return (
     <canvas
       ref={canvasRef}
       className="avatar-preview-canvas"
-      width={PREVIEW_CANVAS_SIZE}
-      height={PREVIEW_CANVAS_SIZE}
+      width={width}
+      height={height}
       aria-label={overlay.name}
-      style={overlayAnimationStyle(overlay, outputTime)}
+      style={avatarElementStyle(overlay, outputTime)}
     />
   )
 }

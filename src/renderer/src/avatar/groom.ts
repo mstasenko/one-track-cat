@@ -1,8 +1,14 @@
 import type { Mesh } from './mesh'
+import type { CatCoat } from './types'
 
 // Deterministic tapered guard hairs grow from the animated mesh. Barycentric
 // sampling keeps the hair roots attached through blinks and head turns.
-export function comb(m: Mesh, density = 1, extra: readonly (readonly [number, number])[] = []): void {
+export function comb(
+  m: Mesh, density = 1, extra: readonly (readonly [number, number])[] = [], coat?: CatCoat
+): void {
+  const shag = coat?.shagginess ?? 0
+  const velvet = coat?.plushness ?? 0
+  const scatter = 0.64 - 0.28 * velvet - 0.32 * (coat?.sheen ?? 0)
   const a = m.vertices
   const idx = m.indices
   let seed = 73453
@@ -28,26 +34,31 @@ export function comb(m: Mesh, density = 1, extra: readonly (readonly [number, nu
     const j = sample(13)
     const k = sample(14)
     const l = Math.sqrt(h * h + j * j + k * k)
-    const length = 0.65 + 0.83 * random()
-    const twist = (random() - 0.5) * 0.64
+    const reach = random()
+    const curl = (random() - 0.5) * scatter
     const shine = random()
     const width = 0.31 + random() * 0.51
     if (l < 2 || nz < -0.36 || shine < 1 - density * (nz > 0.42 ? 0.64 : 1)) continue
+    // Correlate neighbouring guard hairs by root UV, independent of camera
+    // and draw order. A short double coat has a tighter length distribution.
+    const U = sample(6)
+    const V = sample(7)
+    const lock = shag * Math.sin(0.31 * U + 0.13 * V + 1.7 * Math.sin(V * 0.09))
+    const length = 1.065 + (0.83 - 0.4 * velvet) * (reach - 0.5) + 0.18 * lock
+    const twist = curl + 0.23 * lock
     const nx = sample(3)
     const ny = sample(4)
     const x = sample(0)
     const y = sample(1)
     const z = sample(2)
-    const tip = length * (0.59 + 0.38 * (1 - nz))
+    const tip = length * (0.59 + 0.38 * (1 - nz)) * (1 - 0.34 * shag)
     const dx = (h - twist * j) * length + l * nx * tip
     const dy = (j + twist * h) * length + l * ny * tip
     const dz = k * length + l * nz * tip
-    const f = width / (Math.hypot(dx, dy) + 0.001)
+    const f = width * (1 + 0.34 * shag) / (Math.hypot(dx, dy) + 0.001)
     const X = dy * f
     const Y = -dx * f
     // All three corners carry the same root UV, shade and pigment.
-    const U = sample(6)
-    const V = sample(7)
     const shade = sample(15)
     const red = sample(8)
     const green = sample(9)

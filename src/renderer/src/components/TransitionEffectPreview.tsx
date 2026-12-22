@@ -3,6 +3,7 @@ import type { ProjectCanvas, TransitionEffect } from '@shared/types'
 import { evaluateRichCatPixel, isRichCatTransition, type RichCatTransitionEffect } from '@shared/cat-transitions'
 import { evaluateCyberpunkPixel, isCyberpunkTransition, type CyberpunkTransitionEffect } from '@shared/cyberpunk-transitions'
 import { evaluateShaderPixel, isShaderTransition, type ShaderTransitionEffect } from '@shared/shader-transitions'
+import { isStrayTransition, strayChannel, strayGrid, straySampler, type StrayTransitionEffect } from '@shared/stray-transitions'
 import { transitionStyles } from '../model/transitions'
 import { videoRangeStyleAtTime } from '../model/video-range-transition'
 
@@ -52,10 +53,11 @@ function prefersReducedMotion(): boolean {
   return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
-type CanvasTransitionEffect = ShaderTransitionEffect | RichCatTransitionEffect | CyberpunkTransitionEffect | 'pixelize'
+type CanvasTransitionEffect =
+  | ShaderTransitionEffect | RichCatTransitionEffect | CyberpunkTransitionEffect | StrayTransitionEffect | 'pixelize'
 
 function isCanvasTransition(effect: string): effect is CanvasTransitionEffect {
-  return effect === 'pixelize' || isShaderTransition(effect) || isRichCatTransition(effect) || isCyberpunkTransition(effect)
+  return effect === 'pixelize' || isShaderTransition(effect) || isRichCatTransition(effect) || isCyberpunkTransition(effect) || isStrayTransition(effect)
 }
 
 const BLACK_RGB: readonly [number, number, number] = [0, 0, 0]
@@ -68,11 +70,13 @@ function ShaderPreviewCanvas({ effect, progress, portrait, swapScenes, blackSide
   swapScenes: boolean
   blackSide?: 'from' | 'to'
 }): React.JSX.Element {
-  const pixelated = effect === 'nyancat' || effect === 'matrix'
+  const stray = isStrayTransition(effect)
+  const pixelated = effect === 'nyancat' || effect === 'matrix' || stray
+  const [sw, sh] = strayGrid(portrait ? 9 / 16 : 16 / 9)
   const longEdge = effect === 'nyancat' ? 96 : effect === 'matrix' ? 128 : 144
   const shortEdge = effect === 'nyancat' ? 54 : effect === 'matrix' ? 72 : 81
-  const width = portrait ? shortEdge : longEdge
-  const height = portrait ? longEdge : shortEdge
+  const width = stray ? sw : portrait ? shortEdge : longEdge
+  const height = stray ? sh : portrait ? longEdge : shortEdge
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const imageRef = useRef<ImageData | null>(null)
   useEffect(() => {
@@ -86,6 +90,7 @@ function ShaderPreviewCanvas({ effect, progress, portrait, swapScenes, blackSide
     const richCat = isRichCatTransition(effect)
     const cyber = isCyberpunkTransition(effect)
     const aspect = width / height
+    const straySample = isStrayTransition(effect) ? straySampler(effect, progress, aspect) : null
     const sampleFrom = blackSide === 'from' ? () => BLACK_RGB : swapScenes ? sampleSceneB : sampleSceneA
     const sampleTo = blackSide === 'to' ? () => BLACK_RGB : swapScenes ? sampleSceneA : sampleSceneB
     let offset = 0
@@ -93,7 +98,14 @@ function ShaderPreviewCanvas({ effect, progress, portrait, swapScenes, blackSide
       const v = (y + 0.5) / height
       for (let x = 0; x < width; x += 1) {
         const u = (x + 0.5) / width
-        if (richCat) {
+        if (isStrayTransition(effect)) {
+          const s = (straySample ?? straySampler(effect, progress, aspect))(x, y)
+          const a = sampleFrom(u, v)
+          const b = sampleTo(u, v)
+          data[offset] = strayChannel(Math.round(a[0]), Math.round(b[0]), s.mix, s.r, s.a)
+          data[offset + 1] = strayChannel(Math.round(a[1]), Math.round(b[1]), s.mix, s.g, s.a)
+          data[offset + 2] = strayChannel(Math.round(a[2]), Math.round(b[2]), s.mix, s.b, s.a)
+        } else if (richCat) {
           const sample = evaluateRichCatPixel(effect, u, v, progress, aspect)
           const a = sampleFrom(u, v)
           const b = sampleTo(u, v)

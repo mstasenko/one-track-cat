@@ -1,5 +1,5 @@
 import { createSculptQueue, type SculptQueue } from '../avatar/sculpt-queue'
-import { defaultAvatarSettings } from '@shared/avatar-types'
+import { avatarExpandedSize, defaultAvatarSettings, randomDroneSeed } from '@shared/avatar-types'
 import { isShortCanvas } from '@shared/short-frame'
 import type { AvatarAnalysisResult, AvatarOverlay, AvatarSpeechMode, EditSession } from '@shared/types'
 import { deletionRange, makeId, timelineDuration } from './timeline'
@@ -60,7 +60,8 @@ export function defaultAvatarOverlay(session: EditSession, photoPath: string): A
     width,
     height,
     opacity: 1,
-    avatar: { ...defaultAvatarSettings }
+    animation: 'fade',
+    avatar: { ...defaultAvatarSettings, droneSeed: randomDroneSeed() }
   }
 }
 
@@ -219,7 +220,7 @@ export async function renderAvatarToWebm(
     const existing = getAppliedAvatarPreview(overlay.id, renderKey)
     if (existing) return existing.path
   }
-  const size = 512
+  const { width, height } = avatarExpandedSize(overlay.avatar.neckwear, 512)
   const fps = avatarRenderFps(session, overlay.duration)
   const detail = avatarRenderDetail(overlay.duration)
   const totalFrames = Math.max(1, Math.ceil(overlay.duration * fps))
@@ -245,16 +246,19 @@ export async function renderAvatarToWebm(
   throwIfAborted(options.signal)
   const performance = buildAvatarPerformance(analysis, overlay.avatar.pawReactivity)
   const canvas = document.createElement('canvas')
-  canvas.width = size
-  canvas.height = size
+  canvas.width = width
+  canvas.height = height
   const renderer = await createAvatarRenderer(canvas, { photoUrl, coatUrl, preserveDrawingBuffer: true })
   let encodeId: string | null = null
   let queue: SculptQueue | undefined
-  const poseAt = (i: number) => applyAvatarSettings(performance.pose(i / fps), overlay.avatar, i / fps)
-  const frameBuffer = new Uint8Array(size * size * 4)
+  const box = { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height }
+  const poseAt = (i: number) => applyAvatarSettings(performance.pose(i / fps), overlay.avatar, i / fps, overlay.duration, box)
+  // Pipeline one IPC + FFmpeg stdin write with the next WebGL draw using zero-copy ImageData views.
+  let pendingWrite: Promise<void> | null = null
   const renderStarted = Date.now()
+  let lastProgressAt = 0
   try {
-    encodeId = await api.encodeStart({ width: size, height: size, fps })
+    encodeId = await api.encodeStart({ width, height, fps })
     if (totalFrames >= 60 && typeof Worker !== 'undefined') {
       queue = createSculptQueue(renderer, totalFrames, detail, poseAt, options.signal)
     }
@@ -263,12 +267,19 @@ export async function renderAvatarToWebm(
       if (renderer.isContextLost()) throw new Error('WebGL2 context was lost during avatar render')
       if (queue) await queue.drawNext()
       else renderer.draw(poseAt(i), detail)
-      renderer.readPixelsRgba(frameBuffer, size, size)
-      await api.encodeFrame(encodeId, frameBuffer)
-      if (i % 4 === 0 || i === totalFrames - 1) {
+      const frame = renderer.readPixelsRgbaView(width, height)
+      if (pendingWrite) {
+        await pendingWrite
+        pendingWrite = null
+      }
+      throwIfAborted(options.signal)
+      pendingWrite = api.encodeFrame(encodeId, frame)
+      const now = Date.now()
+      if (i === totalFrames - 1 || now - lastProgressAt >= 150) {
+        lastProgressAt = now
         const done = i + 1
         const fraction = done / totalFrames
-        const elapsed = (Date.now() - renderStarted) / 1000
+        const elapsed = (now - renderStarted) / 1000
         const etaSeconds = done >= 4 && fraction < 1 ? (elapsed / fraction) * (1 - fraction) : undefined
         options.onProgress?.({
           phase: 'rendering',
@@ -279,6 +290,10 @@ export async function renderAvatarToWebm(
         await new Promise<void>((resolve) => { window.setTimeout(resolve, 0) })
       }
     }
+    if (pendingWrite) {
+      await pendingWrite
+      pendingWrite = null
+    }
     options.onProgress?.({ phase: 'finalizing', fraction: 1, message: 'Finalizing transparent avatar video…' })
     const output = await api.encodeFinish(encodeId)
     encodeId = null
@@ -288,6 +303,7 @@ export async function renderAvatarToWebm(
     }
     return output
   } catch (error) {
+    if (pendingWrite) await pendingWrite.catch(() => undefined)
     if (encodeId) await api.encodeCancel(encodeId).catch(() => undefined)
     throw error
   } finally {

@@ -4,6 +4,8 @@ export type Vec2 = [number, number]
 export type Vec3 = [number, number, number]
 export type Vec4 = [number, number, number, number]
 export type Transform3 = (point: Vec3) => Vec3
+export type BodyTransform = (point: Vec3, mount?: number, hover?: boolean) => Vec3
+export type SurfaceFn = (x: number, y: number, dz?: number) => Vec3
 
 export interface CatChest {
   coverage: number
@@ -16,6 +18,20 @@ export interface CatShape {
   earHeight: number
   earSpread: number
   muzzleWidth: number
+  // Fullness and taper are independent 0..1 weights. Higher taper narrows the jaw.
+  cheekFullness?: number
+  taper?: number
+  earWidth?: number
+  fold?: number
+  eyeOpenness?: number
+}
+
+export interface CatCoat {
+  coatType: 'hairless' | 'sleek' | 'plush' | 'longhair'
+  plushness: number
+  shagginess: number
+  sheen: number
+  bare: number
 }
 
 export interface CatPhotoSource {
@@ -38,6 +54,7 @@ export interface CatProfile {
   density: number
   earTips: [Vec2, Vec2]
   eyeSpan: number
+  // Outline width in sampled pixels, including the visible ruff.
   faceWidth: number
   fur: string
   cheek: string
@@ -47,6 +64,7 @@ export interface CatProfile {
   measuredIris: string
   chest: CatChest
   shape: CatShape
+  coat?: CatCoat
   source?: CatPhotoSource
 }
 
@@ -70,6 +88,10 @@ export interface AvatarPose {
   droneX: number
   droneY: number
   droneZ: number
+  droneOffset?: Vec3
+  droneBank?: Vec3
+  droneDetached?: boolean
+  soloDrone?: boolean
   exclaim: number
   pupil: number
   open: number

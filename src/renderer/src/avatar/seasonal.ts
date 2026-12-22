@@ -1,5 +1,5 @@
 import { sin, cos, abs, PI, tau, mix, smooth, profile, bell, add, num, type Mesh } from './mesh'
-import { dye, gold, brass, cream, sparkle, pom, seam, buckle, cushion } from './tailoring'
+import { dye, gold, cream, sparkle, pom, seam, buckle, cushion } from './tailoring'
 import type { AvatarPose, Transform3, Vec3 } from './types'
 
 const velvet = dye('#302044', 17)
@@ -177,15 +177,15 @@ export function seasonalHat(m: Mesh, q: AvatarPose, hat: Transform3): void {
   else partyTrim(m, hat)
 }
 
-export function scarf(m: Mesh, knot: Transform3, body: (p: Vec3, mount?: number, hover?: boolean) => Vec3, isWizard = false): void {
-  const knit = dye('#faf3da', isWizard ? 15 : 14)
+export function scarf(m: Mesh, knot: Transform3, body: (p: Vec3, mount?: number, hover?: boolean) => Vec3): void {
+  const knit = dye('#faf3da', 14)
   for (const row of [0, 1]) {
     m.grid(144, 22, (u, v) => {
       const a = tau * u
       const b = tau * v
       const r = 197 + 21 * cos(b) - row * 5 + 1.9 * sin(a * 37 + v)
       const y = 566 + row * 32 + 24 * sin(b) + 14 * cos(a) + (row ? 1 : -1) * 13 * sin(a + 0.4)
-      m.point(body([r * sin(a), y, 4 + (r - 33) * cos(a)]), [(isWizard ? 150 : 156) * u + row * 3, 16 * v], knit)
+      m.point(body([r * sin(a), y, 4 + (r - 33) * cos(a)]), [156 * u + row * 3, 16 * v], knit)
     })
   }
   const end = (x: number, t: number): Vec3 => [
@@ -194,10 +194,10 @@ export function scarf(m: Mesh, knot: Transform3, body: (p: Vec3, mount?: number,
     10 + 14 * t - 6 * x * x + 7 * sin(t * PI) + 2 * cos(12 * x)
   ]
   m.grid(32, 45, (u, v) => m.point(knot(end(2 * u - 1, v)), [v * 20, u * 10], knit))
-  for (const x of [-1, 1]) m.tube((v) => knot(end(x, v)), 2.2, isWizard ? brass : pine, 32, 6)
+  for (const x of [-1, 1]) m.tube((v) => knot(end(x, v)), 2.2, pine, 32, 6)
   for (let i = 0; i < 16; i += 1) {
     const [x, y, z] = end(i / 8 - 0.945, 1)
-    const color = isWizard ? (i % 4 ? berry : gold) : (i % 2 ? pine : cream)
+    const color = i % 2 ? pine : cream
     m.tube((u) => knot([x + 5 * u + 1.6 * sin(6 * u + i), y + u * (20 + 6 * cos(i * 5)), z + 3 * u]), (t) => 2.6 - 0.9 * t, color, 7, 5)
   }
 }

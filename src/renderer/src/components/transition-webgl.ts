@@ -7,11 +7,14 @@
 
 import type { ProjectCanvas, TransitionEffect } from '@shared/types'
 import { shortFrameRect } from '@shared/short-frame'
+import { shaderVersion, strayBranch, strayTexture, strayUniform } from '@shared/stray-gl'
+import type { StrayTransitionEffect } from '@shared/stray-transitions'
 
 export type GpuTransitionEffect =
   | 'vortex' | 'ripple' | 'shockwave'
   | 'cyberglitch' | 'cyberscan' | 'holowipe' | 'datamosh'
   | 'pixelize'
+  | StrayTransitionEffect
 
 const GPU_EFFECT_MODE: Record<GpuTransitionEffect, number> = {
   vortex: 0,
@@ -21,7 +24,11 @@ const GPU_EFFECT_MODE: Record<GpuTransitionEffect, number> = {
   cyberscan: 4,
   holowipe: 5,
   datamosh: 6,
-  pixelize: 7
+  pixelize: 7,
+  straydigitize: 8,
+  straydefluxor: 9,
+  strayneon: 10,
+  straysentinel: 11
 }
 
 export function isGpuTransitionEffect(effect: TransitionEffect | undefined): effect is GpuTransitionEffect {
@@ -47,6 +54,7 @@ uniform vec4 uRectB;
 uniform float uProgress;
 uniform float uAspect;
 uniform int uMode;
+${strayUniform}
 
 float wrapMirror(float v) {
   float m = mod(v, 2.0);
@@ -179,6 +187,7 @@ void main() {
     gl_FragColor = vec4(col, 1.0);
     return;
   }
+${strayBranch}
   // Mode 6: Neon warp (datamosh) — taper warp near edges so HUD/timestamps never mirror-fold
   float edgeFade = clamp(min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y)) / 0.14, 0.0, 1.0);
   float warp = pow(max(r, 0.0001), 1.35) * 0.22 * env * edgeFade;
@@ -213,7 +222,9 @@ export interface WebGlTransitionRenderer {
   dispose: () => void
 }
 
-function compileShader(gl: WebGLRenderingContext, type: number, source: string): WebGLShader | null {
+type GlContext = WebGLRenderingContext | WebGL2RenderingContext
+
+function compileShader(gl: GlContext, type: number, source: string): WebGLShader | null {
   const shader = gl.createShader(type)
   if (!shader) return null
   gl.shaderSource(shader, source)
@@ -225,7 +236,7 @@ function compileShader(gl: WebGLRenderingContext, type: number, source: string):
   return shader
 }
 
-function configureTexture(gl: WebGLRenderingContext): WebGLTexture {
+function configureTexture(gl: GlContext): WebGLTexture {
   const texture = gl.createTexture()
   gl.bindTexture(gl.TEXTURE_2D, texture)
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
@@ -260,7 +271,7 @@ function uvRectForVideo(
 
 const BLACK_PIXEL = new Uint8Array([0, 0, 0, 255])
 
-function uploadSource(gl: WebGLRenderingContext, unit: number, texture: WebGLTexture, source: HTMLVideoElement | 'black' | null): boolean {
+function uploadSource(gl: GlContext, unit: number, texture: WebGLTexture, source: HTMLVideoElement | 'black' | null): boolean {
   gl.activeTexture(unit)
   gl.bindTexture(gl.TEXTURE_2D, texture)
   if (source === 'black') {
@@ -278,10 +289,14 @@ function uploadSource(gl: WebGLRenderingContext, unit: number, texture: WebGLTex
 
 /** Creates a reusable GPU WebGL transition renderer for a `<canvas>`, or `null` if WebGL is unavailable. */
 export function createWebGlTransitionRenderer(canvasElement: HTMLCanvasElement): WebGlTransitionRenderer | null {
-  const gl = canvasElement.getContext('webgl', { alpha: true, antialias: false, depth: false, preserveDrawingBuffer: false })
+  const attrs: WebGLContextAttributes = { alpha: true, antialias: false, depth: false, preserveDrawingBuffer: false }
+  const gl2 = canvasElement.getContext('webgl2', attrs)
+  const gl1 = gl2 ? null : canvasElement.getContext('webgl', attrs)
+  const gl: GlContext | null = gl2 ?? gl1
   if (!gl) return null
-  const vs = compileShader(gl, gl.VERTEX_SHADER, VERTEX_SHADER)
-  const fs = compileShader(gl, gl.FRAGMENT_SHADER, FRAGMENT_SHADER)
+  const modern = Boolean(gl2)
+  const vs = compileShader(gl, gl.VERTEX_SHADER, shaderVersion(VERTEX_SHADER, true, modern))
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, shaderVersion(FRAGMENT_SHADER, false, modern))
   if (!vs || !fs) {
     if (vs) gl.deleteShader(vs)
     if (fs) gl.deleteShader(fs)
@@ -300,6 +315,7 @@ export function createWebGlTransitionRenderer(canvasElement: HTMLCanvasElement):
   const buffer = gl.createBuffer()
   const texA = configureTexture(gl)
   const texB = configureTexture(gl)
+  const stray = strayTexture(gl, program)
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
   const aPos = gl.getAttribLocation(program, 'aPos')
@@ -327,8 +343,10 @@ export function createWebGlTransitionRenderer(canvasElement: HTMLCanvasElement):
         gl.clear(gl.COLOR_BUFFER_BIT)
         return false
       }
+      const aspect = canvas.height > 0 ? canvas.width / canvas.height : 16 / 9
       gl.viewport(0, 0, targetW, targetH)
       gl.useProgram(program)
+      if (!stray.update(effect, progress, aspect)) return false
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
       gl.enableVertexAttribArray(aPos)
       gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
@@ -339,12 +357,13 @@ export function createWebGlTransitionRenderer(canvasElement: HTMLCanvasElement):
       gl.uniform4f(uRectA, rectA[0], rectA[1], rectA[2], rectA[3])
       gl.uniform4f(uRectB, rectB[0], rectB[1], rectB[2], rectB[3])
       gl.uniform1f(uProgress, progress)
-      gl.uniform1f(uAspect, canvas.height > 0 ? canvas.width / canvas.height : 16 / 9)
+      gl.uniform1f(uAspect, aspect)
       gl.uniform1i(uMode, GPU_EFFECT_MODE[effect])
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
       return true
     },
     dispose() {
+      stray.dispose()
       gl.deleteTexture(texA)
       gl.deleteTexture(texB)
       gl.deleteBuffer(buffer)

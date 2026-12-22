@@ -74,6 +74,18 @@ describe('AvatarInspector', () => {
       avatar: expect.objectContaining({ hat: 'wizard-sorting' }) as unknown
     })
 
+    const neckwear = container.querySelector<HTMLSelectElement>('select[aria-label="Neckwear"]')
+    const angel = neckwear?.querySelector('optgroup[label="Angel & Demon"] option[value="angel-wings"]')
+    expect(angel?.nextElementSibling?.textContent).toBe('Light Wings')
+    act(() => {
+      if (!neckwear) return
+      neckwear.value = 'angel-light-wings'
+      neckwear.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(onChange).toHaveBeenCalledWith({
+      avatar: expect.objectContaining({ neckwear: 'angel-light-wings' }) as unknown
+    })
+
     const lightingSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Lighting"]')
     expect(lightingSelect).toBeTruthy()
     act(() => {

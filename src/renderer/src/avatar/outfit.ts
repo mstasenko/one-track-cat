@@ -1,8 +1,14 @@
+import { angelHalo, angelLightWings, angelWings, demonCollar, demonHorns, demonWings } from './celestial'
 import { seasonalHat, scarf, bat } from './seasonal'
-import { drone, visor, harness, smartGlasses } from './cyber'
+import { smartGlasses } from './cyber'
+import { drawNewEyewear } from './eyewear'
+import { b12Drone, goldenSnitch, sentinelDrone } from './companions'
+import { strayDefluxor, strayHarness } from './stray-pack'
+import { momoHat, outsiderBandana, paperBag } from './stray'
+import { beanieHouse, houseBeanie, houses, houseScarf, houseTie, ravenclawDiadem, scarfHouse, tieHouse } from './hogwarts'
 import { dye, gold, brass, thread, sparkle, pom, seam, cushion } from './tailoring'
 import { cos, sin, abs, max, tau, PI, profile, smooth, mix, add, elem, type Mesh } from './mesh'
-import type { AvatarPose, Transform3, Vec2, Vec3, Vec4 } from './types'
+import type { AvatarPose, BodyTransform, SurfaceFn, Transform3, Vec2, Vec3, Vec4 } from './types'
 
 const ink = dye('#231d26', 23)
 const ruby = dye('#ae1131', 18)
@@ -11,9 +17,6 @@ const wool = dye('#17787c', 6)
 const band = dye('#259493', 6)
 const navy = dye('#2f466b', 19)
 const cap: readonly (readonly number[])[] = [[0, 2, 2], [0.1, 48, 51], [0.36, 93, 93], [0.71, 108, 111], [1, 112, 120]]
-
-type SurfaceFn = (x: number, y: number, dz?: number) => Vec3
-type BodyTransform = (p: Vec3, mount?: number, hover?: boolean) => Vec3
 
 function lensPoint(s: number, a: number, r: number, bounce: number, sun: boolean, star: boolean, wizard: boolean): Vec3 {
   if (star) {
@@ -70,10 +73,7 @@ function glasses(m: Mesh, q: AvatarPose, head: Transform3, surface: SurfaceFn, g
     smartGlasses(m, q, head, glass)
     return
   }
-  if (q.glasses === 'stray-visor') {
-    visor(m, q, head, glass)
-    return
-  }
+  if (drawNewEyewear(m, q, head, glass)) return
   const bounce = q.bounce * 3
   const sun = q.glasses === 'shades'
   const star = q.glasses === 'star'
@@ -168,26 +168,16 @@ function coronet(m: Mesh, hat: Transform3): void {
   }
 }
 
-function tie(m: Mesh, knot: Transform3, wizard: boolean, q: AvatarPose): void {
-  const silk = wizard ? dye('#991233', 24) : ruby
-  if (wizard) {
-    const ivory = dye('#fff7e8', 19)
-    for (const s of [-1, 1]) {
-      const collar = (u: number, v: number): Vec3 => knot([s * mix(6 + 68 * v, 146 - 72 * v, u), mix(-21 - 8 * u, 56, v), 10 - 44 * u * (1 - v) + 14 * sin(PI * v)])
-      m.grid(22, 18, (u, v) => m.point(collar(u, v), [u * 20, v * 14], ivory), s < 0)
-      for (const u of [0, 1]) m.tube((v) => collar(u, v), 2.5, ivory, 22, 6)
-    }
-  }
+function tie(m: Mesh, knot: Transform3, q: AvatarPose): void {
   const blade = (x: number, v: number): Vec3 => {
     const w = 14 + v * 17 - 31 * smooth(0.82, 1, v)
-    return knot([x * w + q.roll * 0.75 * v, 11 + (wizard ? 135 : 105) * v, 12 + 7 * (1 - x * x) + 19 * v + 3 * sin(v * 7)])
+    return knot([x * w + q.roll * 0.75 * v, 11 + 105 * v, 12 + 7 * (1 - x * x) + 19 * v + 3 * sin(v * 7)])
   }
-  m.grid(26, 38, (u, v) => m.point(blade(2 * u - 1, v), wizard ? [u, 4 * v] : [u * 10, v * 21],
-    wizard ? silk : Math.floor(v * 9 + u * 0.86) % 3 ? ruby : red))
+  m.grid(26, 38, (u, v) => m.point(blade(2 * u - 1, v), [u * 10, v * 21],
+    Math.floor(v * 9 + u * 0.86) % 3 ? ruby : red))
   for (const s of [-1, 1]) m.tube((v) => blade(s, v), 1.8, ruby, 24, 6)
   const windsor: Transform3 = ([x, y, z]) => knot([x * (1 - 0.014 * y), y, z + 19])
-  cushion(m, windsor, [0, 0, 2], [22, 22, 14], wizard ? dye('#a10f24', 18) : ruby, 0.39)
-  if (wizard) m.tube((u) => windsor([-21 + 38 * u, -13 + 20 * u, 16]), 3.2, thread, 18, 6)
+  cushion(m, windsor, [0, 0, 2], [22, 22, 14], ruby, 0.39)
 }
 
 function bow(m: Mesh, knot: Transform3, festive: boolean): void {
@@ -208,34 +198,90 @@ function bow(m: Mesh, knot: Transform3, festive: boolean): void {
   for (const x of [-13, 13]) m.tube((u) => knot([x, 22 * sin(tau * u), 9 + 16 * cos(tau * u)]), 1.5, festive ? thread : red, 24, 6)
 }
 
-function neckwear(m: Mesh, q: AvatarPose, body: BodyTransform, bounce: number): void {
+const floatingHatHandlers: Partial<Record<AvatarPose['hat'], (m: Mesh, q: AvatarPose, body: BodyTransform) => void>> = {
+  'stray-b12': b12Drone,
+  'wizard-snitch': goldenSnitch
+}
+
+const wornHatHandlers: Partial<Record<AvatarPose['hat'], (m: Mesh, hat: Transform3, surface: SurfaceFn) => void>> = {
+  'demon-horns': demonHorns,
+  'stray-paperbag': (m, hat) => paperBag(m, hat),
+  'stray-momo-hat': (m, hat) => momoHat(m, hat),
+  'wizard-diadem': ravenclawDiadem,
+  beanie: (m, hat) => casual(m, hat, true),
+  cap: (m, hat) => casual(m, hat, false),
+  crown: (m, hat) => coronet(m, hat)
+}
+
+function dispatchHat(m: Mesh, q: AvatarPose, hat: Transform3, body: BodyTransform, surface: SurfaceFn): void {
+  const floating = floatingHatHandlers[q.hat]
+  if (floating) {
+    if (!(q.droneDetached && q.hat === 'stray-b12')) floating(m, q, body)
+    return
+  }
+  const bHouse = beanieHouse[q.hat]
+  if (bHouse) { houseBeanie(m, hat, houses[bHouse]); return }
+  const worn = wornHatHandlers[q.hat]
+  if (worn) { worn(m, hat, surface); return }
+  seasonalHat(m, q, hat)
+}
+
+const packHandlers: Partial<Record<AvatarPose['neckwear'], (m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform) => void>> = {
+  'angel-wings': angelWings,
+  'demon-wings': demonWings,
+  'demon-collar': demonCollar,
+  'demon-wings-collar': (m, q, head, body) => {
+    demonWings(m, q, head, body)
+    demonCollar(m, q, head, body)
+  },
+  'stray-harness': strayHarness,
+  'stray-defluxor': strayDefluxor,
+  'stray-outsider-scarf': outsiderBandana
+}
+
+function neckwear(m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform, bounce: number): void {
   if (q.neckwear === 'none') return
-  if (q.neckwear === 'stray-harness') {
-    harness(m, body)
-    return
-  }
+  const pack = packHandlers[q.neckwear]
+  if (pack) { pack(m, q, head, body); return }
+  const sHouse = scarfHouse[q.neckwear]
+  if (sHouse) { houseScarf(m, q, head, body, houses[sHouse]); return }
+  const tHouse = tieHouse[q.neckwear]
+  if (tHouse) { houseTie(m, q, head, body, houses[tHouse]); return }
   const knot: Transform3 = ([x, y, z]) => body([x + q.follow * 0.66, y + 586 - bounce + x * q.roll * 0.004, z + 174 + abs(q.bounce) * 3])
-  if (q.neckwear === 'scarf' || q.neckwear === 'wizard-scarf') {
-    scarf(m, knot, body, q.neckwear === 'wizard-scarf')
-    return
-  }
+  if (q.neckwear === 'scarf') { scarf(m, knot, body); return }
   const festive = q.neckwear === 'gold-bowtie'
   const wings = q.neckwear === 'bat-bowtie'
-  const collar = q.neckwear === 'wizard-tie' ? dye('#ecdfcc', 19) : festive ? gold : wings ? dye('#523b71', 17) : dye('#81112b', 18)
+  const collar = festive ? gold : wings ? dye('#523b71', 17) : dye('#81112b', 18)
   m.tube((u) => body([190 * sin(tau * u), 562 + 19 * cos(tau * u), 171 * cos(tau * u) - 23]), 11, collar, 64)
   if (wings) bat(m, knot)
   else if (q.neckwear === 'bowtie' || festive) bow(m, knot, festive)
-  else tie(m, knot, q.neckwear === 'wizard-tie', q)
+  else tie(m, knot, q)
+}
+
+export function sculptSoloDrone(m: Mesh, q: AvatarPose): Mesh {
+  m.frame = new Float32Array([
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
+    512, 512, 40, 1, 512, 512, 1, 0
+  ])
+  const idBody: BodyTransform = (p) => [p[0], p[1], p[2]]
+  if (q.hat === 'stray-sentinel') sentinelDrone(m, q, idBody, false)
+  else if (q.hat === 'stray-b12') b12Drone(m, q, idBody)
+  m.fur = 0
+  m.opaque = m.count
+  if (q.hat === 'stray-sentinel') sentinelDrone(m, q, idBody, true)
+  return m
 }
 
 export function outfit(m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform, surface: SurfaceFn, glass: boolean): void {
   const bounce = q.bounce * 3
   if (q.glasses !== 'none') glasses(m, q, head, surface, glass)
-  if (glass) return
-  const hat: Transform3 = ([x, y, z]) => head([x + q.roll * 0.25, y - bounce * (290 - y) * 0.004, z])
-  if (q.hat === 'stray-b12') drone(m, q, body)
-  else if (q.hat === 'beanie' || q.hat === 'cap') casual(m, hat, q.hat === 'beanie')
-  else if (q.hat === 'crown') coronet(m, hat)
-  else seasonalHat(m, q, hat)
-  neckwear(m, q, body, bounce)
+  if (q.hat === 'stray-sentinel') {
+    if (!q.droneDetached) sentinelDrone(m, q, body, glass)
+  } else if (q.hat === 'angel-halo') angelHalo(m, q, head, glass)
+  else if (!glass) {
+    const hat: Transform3 = ([x, y, z]) => head([x + q.roll * 0.25, y - bounce * (290 - y) * 0.004, z])
+    dispatchHat(m, q, hat, body, surface)
+  }
+  if (q.neckwear === 'angel-light-wings') angelLightWings(m, q, body, glass)
+  else if (!glass) neckwear(m, q, head, body, bounce)
 }

@@ -53,6 +53,15 @@ export function clipFadeFilter(name: string, duration: number, fps: number, effe
   return `${frameBlend(name, [weight], 1, time, true)},format=yuv420p`
 }
 
+export function clipDissolveFilter(name: string, duration: number, fps: number): string {
+  const time = nextFrameTime(fps)
+  const progress = linearRamp(time, 0, duration)
+  const weight = `10*${progress}*(1-${progress})`
+  const sigma = weight.replaceAll(',', '\\\\,')
+  return `gblur@${name}=sigma=0:sigmaV=0:steps=2:enable='gt(${activeWeight([weight], time)},0)',` +
+    `sendcmd=c='0 [expr] gblur@${name} sigma ${sigma},[expr] gblur@${name} sigmaV ${sigma}'`
+}
+
 /** One blur buffer for all soft joins, rather than one full-resolution pool per cut.
  * Blurring a crossfade is equivalent to blurring both sources with the same sigma. */
 export function addClipDissolveFilter(filters: string[], request: ExportRequest, input: string): string {

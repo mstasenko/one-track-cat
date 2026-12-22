@@ -55,12 +55,12 @@ describe('sculpt-queue and sculpt-worker', () => {
           expect(mesh.vertices[0]).toBe(pose.yaw)
         }
       },
-      6,
+      10,
       0.35,
       (i): Partial<AvatarPose> => ({ yaw: i + 1 })
     )
-    for (let i = 0; i < 6; i += 1) await queue.drawNext()
-    expect(drawn).toEqual([1, 2, 3, 4, 5, 6])
+    for (let i = 0; i < 10; i += 1) await queue.drawNext()
+    expect(drawn).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     expect(recycled.some(Boolean)).toBe(true)
     await expect(queue.drawNext()).rejects.toThrow('No queued avatar frame')
     queue.dispose()
@@ -107,6 +107,36 @@ describe('sculpt-queue and sculpt-worker', () => {
     const q2 = createSculptQueue({ cat: sampleCat(), drawPrepared: vi.fn() }, 1, 0.35, () => ({}))
     await expect(q2.drawNext()).rejects.toThrow('Invalid avatar worker message')
     q2.dispose()
+
+    // Adaptive worker count scales up to 6 on >=12-core CPUs and caps at total frames.
+    const originalConcurrency = navigator.hardwareConcurrency
+    const countWorkers = (cores: number, total: number): number => {
+      Object.defineProperty(navigator, 'hardwareConcurrency', { configurable: true, value: cores })
+      let spawned = 0
+      class CountingWorker {
+        onmessage: ((event: MessageEvent<PreparedMesh>) => void) | null = null
+        onmessageerror: (() => void) | null = null
+        onerror: ((event: ErrorEvent) => void) | null = null
+        constructor() { spawned += 1 }
+        postMessage(): void { /* noop */ }
+        terminate(): void { /* noop */ }
+      }
+      globalThis.Worker = CountingWorker as unknown as typeof Worker
+      const q = createSculptQueue({ cat: sampleCat(), drawPrepared: vi.fn() }, total, 0.35, () => ({}))
+      q.dispose()
+      return spawned
+    }
+    try {
+      expect(countWorkers(24, 10)).toBe(8)
+      expect(countWorkers(16, 10)).toBe(8)
+      expect(countWorkers(12, 10)).toBe(6)
+      expect(countWorkers(12, 4)).toBe(4)
+      expect(countWorkers(8, 10)).toBe(4)
+      expect(countWorkers(4, 10)).toBe(2)
+      expect(countWorkers(1, 10)).toBe(1)
+    } finally {
+      Object.defineProperty(navigator, 'hardwareConcurrency', { configurable: true, value: originalConcurrency })
+    }
 
     const liveAbort = new AbortController()
     class SlowWorker {

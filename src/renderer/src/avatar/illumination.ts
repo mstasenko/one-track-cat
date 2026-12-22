@@ -5,10 +5,13 @@ import type { AvatarLighting } from '@shared/types'
 const sets: Record<Exclude<AvatarLighting, 'studio'>, readonly [number, number, number][]> = {
   christmas: [[1, 0.63, 0.15], [1, 0.055, 0.08], [1, 0.59, 0.125], [0.035, 1, 0.445], [0.27, 0.71, 1]],
   cyberpunk: [[0.03, 0.64, 1], [0, 0.92, 1], [0.53, 0.21, 1], [1, 0.055, 0.74], [0.82, 0.075, 1]],
-  wizard: [[1, 0.33, 0.035], [1, 0.64, 0.21], [1, 0.73, 0.25], [1, 0.48, 0.07], [1, 0.29, 0.055]]
+  wizard: [[1, 0.33, 0.035], [1, 0.64, 0.21], [1, 0.73, 0.25], [1, 0.48, 0.07], [1, 0.29, 0.055]],
+  'stray-slums': [[1, 0.39, 0.105], [0.035, 0.72, 0.89], [1, 0.62, 0.25], [0.88, 0.095, 0.48], [1, 0.32, 0.09]],
+  'angel-glow': [[1, 0.55, 0.14], [1, 0.79, 0.41], [1, 0.95, 0.73], [1, 0.85, 0.59], [1, 0.61, 0.24]],
+  'demon-glow': [[1, 0.08, 0.03], [1, 0.29, 0.025], [1, 0.17, 0.035], [1, 0.055, 0.095], [1, 0.4, 0.045]]
 }
 
-const modeOrder: readonly Exclude<AvatarLighting, 'studio'>[] = ['christmas', 'cyberpunk', 'wizard']
+const modeOrder: readonly Exclude<AvatarLighting, 'studio'>[] = ['christmas', 'cyberpunk', 'wizard', 'stray-slums', 'angel-glow', 'demon-glow']
 export const sprites = 96
 
 export function lightCue({ lighting, time }: { lighting?: AvatarLighting; time?: number }): Float32Array {
@@ -58,6 +61,11 @@ vec3 illuminate(vec3 c,vec3 n,int id,inout float alpha){
   incidence.xy*=.21+.79*smoothstep(.08,.40,screen.x*vec2(-1.,1.));
   incidence.z*=1.-smoothstep(-.57,-.07,screen.y);
   vec3 rim=left*incidence.x+right*incidence.y+top*incidence.z;
+  if(cue[0].x>=5.){
+    if(id==22)return c;
+    if(id==37)return c+.15*rim;
+    rim*=id==0||id==8 ? 1.18 : .44;
+  }
   float grazing=1.-z;
   vec3 edge=nearby*grazing*grazing;
   if(id==0||id==8){
@@ -88,6 +96,7 @@ vec3 illuminate(vec3 c,vec3 n,int id,inout float alpha){
 export const backdropVertex = `#version 300 es
 precision highp float;
 ${lamps}
+uniform vec4 viewScale;
 out vec2 screen,uv;
 flat out vec4 bulb;
 flat out float focus;
@@ -121,6 +130,21 @@ void main(){
       size*=.64;
       power*=.71;
       tint=p.x<0.?(p.y<0.?2:1):(p.y<0.?4:5);
+    }else if(cue[0].x==4.){
+      p=vec2((j%2==0?-1.:1.)*(.50+.22*u),-.65+1.21*v+.009*sin(t*2.+i));
+      size*=.51;
+      power*=.48;
+      tint=p.x<0.?(p.y<0.?2:1):(p.y<0.?4:5);
+    }else if(cue[0].x==5.){
+      float angle=i*2.4+.05*sin(t+6.*w);
+      p=vec2(cos(angle),sin(angle))*(.46+.41*u)+vec2(0.,-.14+.032*cos(t+8.*u));
+      size=mainArc?.027+.043*w:.006+.014*v;
+      power=mainArc?.46:.88;
+    }else if(cue[0].x==6.){
+      float life=fract(v+(2.+floor(w*3.))*t*.159154943);
+      p=vec2((j%2==0?-1.:1.)*(.28+.56*u)+.049*sin(8.*w+life*6.),.89-1.76*life);
+      size=.005+.028*w*w*w;
+      power=1.75*sin(3.14159*life);
     }else{
       float age=fract((mainArc?(i+.5*u)/23.:v)+t*.159154943);
       p.y=.62-1.6*age;
@@ -133,7 +157,7 @@ void main(){
     float intensity=mainArc&&cue[0].x==1.?.55+.59*twinkle:.32+.75*twinkle;
     bulb=vec4(cue[tint].rgb,power*cue[tint].w*intensity);
   }
-  gl_Position=vec4(screen.x,-screen.y,.999,1.);
+  gl_Position=vec4(screen.x*viewScale.x+viewScale.z,-screen.y*viewScale.y+viewScale.w,.999,1.);
 }`
 
 export const backdropFragment = `#version 300 es
@@ -153,7 +177,21 @@ void main(){
     float fog=1.-smoothstep(.41,.91,dist);
     float band=exp(-35.*(dist-.54)*(dist-.54));
     color=vec4(.09+.66*tint,.25*fog+.10*band);
-    if(cue[0].x==2.){
+    if(cue[0].x==5.){
+      vec2 p=screen+vec2(0.,.21);
+      float a=atan(p.y,p.x),r=length(p),t=cue[0].y;
+      float rays=pow(.5+.5*cos(21.*a+sin(8.*a+t)+t),5.);
+      rays+=.68*pow(.5+.5*cos(37.*a-2.*t),9.);
+      float crown=exp(-23.*abs(r-.584))+.47*exp(-8.*abs(r-.58));
+      color=vec4(mix(vec3(1.,.61,.19),vec3(1.,.95,.72),.56*crown+.22*rays),
+                 (.41+.32*rays+.19*crown)*(1.-smoothstep(.39,.99,r))+.11*crown);
+    }else if(cue[0].x==6.){
+      float heat=1.-smoothstep(.3,.94,dist);
+      float fire=.5+.5*sin(screen.x*28.+sin(9.*screen.y+2.*cue[0].y));
+      float licks=smoothstep(.1,.87,screen.y+.17*fire);
+      color=vec4(mix(vec3(.89,.012,.058),vec3(1.,.38,.025),licks+.14*fire),
+                 heat*(.53+.29*licks+.11*fire));
+    }else if(cue[0].x==2.){
       float a=atan(screen.y,screen.x);
       float d=abs(dist-.636);
       float sweep=.5+.5*cos(2.*a-2.*cue[0].y);

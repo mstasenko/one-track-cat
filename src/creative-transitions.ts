@@ -2,13 +2,17 @@ import { smoothstep, smoothstepExpression } from './focus-zoom'
 import { richCatOverlayFilters } from './cat-transitions'
 import { cyberpunkTransitionFilters, envelopeChromaFilters } from './cyberpunk-transitions'
 import { shaderTransitionFilters } from './shader-transitions'
+import { strayTransitionFilters } from './stray-filters'
+import type { StrayTransitionEffect } from './stray-transitions'
 
 export { catEyeClipPath, catHeadMaskImage, catPawMaskImage } from './cat-shapes'
 export { cyberpunkMaskImage } from './cyberpunk-transitions'
 export { matrixMaskImage } from './matrix-transition'
+export { strayMaskImage } from './stray-frame'
 
 export type CreativeTransitionEffect =
   | 'glitch' | 'cyberglitch' | 'cyberscan' | 'holowipe' | 'datamosh'
+  | StrayTransitionEffect
   | 'matrix' | 'pullout' | 'nyancat' | 'catlaser' | 'catclaw' | 'cateye' | 'catpaw' | 'cathead' | 'catpounce'
 
 const CLAW_CENTERS = [-0.5, 0, 0.5] as const
@@ -141,6 +145,10 @@ export function creativeTransitionFilters(
     effect, outgoingInput, incomingInput, outgoing, incoming, mixed, fps, duration, width, height
   )
   if (cyberSteps) return cyberSteps
+  const straySteps = strayTransitionFilters(
+    effect, outgoingInput, incomingInput, outgoing, mixed, fps, duration, width, height
+  )
+  if (straySteps) return straySteps
   const formattedDuration = Math.max(0, duration).toFixed(6)
   const richCat = richCatOverlayFilters(
     effect, outgoingInput, incomingInput, outgoing, mixed, fps, duration, width, height,

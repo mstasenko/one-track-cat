@@ -8,7 +8,11 @@ import {
   avatarLightingOptions,
   avatarNeckwearOptions,
   avatarSpeechModeOptions,
-  randomizeAvatarSettings
+  randomizeAvatarSettings,
+  type AvatarGlasses,
+  type AvatarHat,
+  type AvatarNeckwear,
+  type AvatarOption
 } from '@shared/avatar-types'
 import type { AvatarOverlay, AvatarSettings, EditSession, Overlay } from '@shared/types'
 import {
@@ -36,6 +40,52 @@ function formatEta(seconds: number | undefined): string {
   const mins = Math.floor(rounded / 60)
   const rem = rounded % 60
   return rem === 0 ? `${mins}m remaining` : `${mins}m ${rem}s remaining`
+}
+
+interface OptionGroup<T extends string> {
+  label: string
+  ids: readonly T[]
+}
+
+const hatGroups: readonly OptionGroup<AvatarHat>[] = [
+  { label: 'Classic', ids: ['beanie', 'cap', 'crown', 'witch', 'santa', 'antlers', 'party', 'wizard-sorting'] },
+  { label: 'Angel & Demon', ids: ['angel-halo', 'demon-horns'] },
+  { label: 'Stray', ids: ['stray-b12', 'stray-paperbag', 'stray-momo-hat', 'stray-sentinel'] },
+  { label: 'Hogwarts', ids: ['wizard-beanie-gryffindor', 'wizard-beanie-slytherin', 'wizard-beanie-ravenclaw', 'wizard-beanie-hufflepuff', 'wizard-diadem', 'wizard-snitch'] }
+]
+
+const glassesGroups: readonly OptionGroup<AvatarGlasses>[] = [
+  { label: 'Classic', ids: ['round', 'shades', 'star', 'wizard-round', 'cyber-hud'] },
+  { label: 'Stray', ids: ['stray-visor', 'stray-doc-goggles'] },
+  { label: 'Hogwarts', ids: ['wizard-spectrespecs', 'wizard-goggles'] }
+]
+
+const neckwearGroups: readonly OptionGroup<AvatarNeckwear>[] = [
+  { label: 'Classic', ids: ['bowtie', 'tie', 'bat-bowtie', 'scarf', 'gold-bowtie'] },
+  { label: 'Angel & Demon', ids: ['angel-wings', 'angel-light-wings', 'demon-wings', 'demon-collar', 'demon-wings-collar'] },
+  { label: 'Stray', ids: ['stray-harness', 'stray-defluxor', 'stray-outsider-scarf'] },
+  { label: 'Hogwarts', ids: ['wizard-scarf', 'wizard-tie', 'wizard-scarf-slytherin', 'wizard-tie-slytherin', 'wizard-scarf-ravenclaw', 'wizard-tie-ravenclaw', 'wizard-scarf-hufflepuff', 'wizard-tie-hufflepuff'] }
+]
+
+function GroupedOptions<T extends string>({
+  options, groups
+}: {
+  options: readonly AvatarOption<T>[]
+  groups: readonly OptionGroup<T>[]
+}): React.JSX.Element {
+  const labels = new Map<T, string>(options.map((opt) => [opt.value, opt.label]))
+  return (
+    <>
+      <option value="none">{labels.get('none' as T) ?? 'None'}</option>
+      {groups.map((group) => (
+        <optgroup key={group.label} label={group.label}>
+          {group.ids.map((id) => (
+            <option key={id} value={id}>{labels.get(id) ?? id}</option>
+          ))}
+        </optgroup>
+      ))}
+    </>
+  )
 }
 
 function AvatarRange({
@@ -220,21 +270,21 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
       <label className="control-row">
         <span>Hat</span>
         <select aria-label="Hat" value={overlay.avatar.hat} onChange={(e) => updateAvatar({ hat: e.target.value as AvatarSettings['hat'] })}>
-          {avatarHatOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          <GroupedOptions options={avatarHatOptions} groups={hatGroups} />
         </select>
       </label>
 
       <label className="control-row">
         <span>Glasses</span>
         <select aria-label="Glasses" value={overlay.avatar.glasses} onChange={(e) => updateAvatar({ glasses: e.target.value as AvatarSettings['glasses'] })}>
-          {avatarGlassesOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          <GroupedOptions options={avatarGlassesOptions} groups={glassesGroups} />
         </select>
       </label>
 
       <label className="control-row">
         <span>Neckwear</span>
         <select aria-label="Neckwear" value={overlay.avatar.neckwear} onChange={(e) => updateAvatar({ neckwear: e.target.value as AvatarSettings['neckwear'] })}>
-          {avatarNeckwearOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          <GroupedOptions options={avatarNeckwearOptions} groups={neckwearGroups} />
         </select>
       </label>
 

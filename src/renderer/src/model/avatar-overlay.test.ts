@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { EditSession, SavedSession } from '@shared/types'
-import { defaultAvatarSettings } from '@shared/avatar-types'
+import { avatarCanvasExpansion, avatarExpandedBox, avatarExpandedSize, defaultAvatarSettings } from '@shared/avatar-types'
 import {
   avatarRenderKey,
   avatarTimelineKey,
@@ -15,6 +15,7 @@ import {
 import { setAppliedAvatarPreview } from './avatar-preview-cache'
 import { restoredEditorState, savedSession, sessionAfterMarkedRemoval } from './store-session'
 import { prepareExportRequest } from './export-request'
+import * as avatarWebgl from '../avatar/webgl'
 
 function makeSession(marks: number[] = [], short = false): EditSession {
   return {
@@ -58,6 +59,7 @@ describe('avatar overlay model and RAM cleanup helpers', () => {
     expect(whole.start).toBe(0)
     expect(whole.duration).toBeCloseTo(16, 4)
     expect(whole.width).toBeLessThan(whole.height) // Square in 16:9 pixels
+    expect(whole.animation).toBe('fade')
 
     const marked = defaultAvatarOverlay(makeSession([2, 8]), '/assets/tilly.jpg')
     expect(marked.start).toBe(2)
@@ -195,6 +197,91 @@ describe('avatar overlay model and RAM cleanup helpers', () => {
       expect(phases).toContain('downloading:45')
     } finally {
       ;(globalThis as unknown as { window: unknown }).window = prev
+      clearAvatarRendererCache()
+    }
+  })
+
+  it('expands Light Wings render dimensions, cache keys, and export coordinates without changing other outfits', async () => {
+    expect(avatarCanvasExpansion('none')).toEqual({ xPad: 0, topPad: 0 })
+    expect(avatarCanvasExpansion('angel-wings')).toEqual({ xPad: 0, topPad: 0 })
+    expect(avatarCanvasExpansion('demon-wings')).toEqual({ xPad: 0, topPad: 0 })
+    expect(avatarCanvasExpansion('angel-light-wings')).toEqual({ xPad: 0.42, topPad: 0.16 })
+    expect(avatarExpandedSize('none', 512)).toEqual({ width: 512, height: 512 })
+    expect(avatarExpandedSize('angel-light-wings', 512)).toEqual({ width: 812, height: 512 })
+
+    const baseBox = { x: 0.5, y: 0.5, width: 0.3, height: 0.38 }
+    expect(avatarExpandedBox(baseBox, 'none')).toEqual(baseBox)
+    const expBox = avatarExpandedBox(baseBox, 'angel-light-wings')
+    expect(expBox.x).toBeCloseTo(0.5 - 0.3 * 0.42, 6)
+    expect(expBox.y).toBeCloseTo(0.5 - 0.38 * 0.16, 6)
+    expect(expBox.width).toBeCloseTo(0.3 * 1.84, 6)
+    expect(expBox.height).toBeCloseTo(0.38 * 1.16, 6)
+
+    const session = makeSession()
+    const square = defaultAvatarOverlay(session, '/tmp/tilly.jpg')
+    const winged = {
+      ...square,
+      ...baseBox,
+      avatar: { ...square.avatar, neckwear: 'angel-light-wings' as const, speechMode: 'standard' as const }
+    }
+    const tKey = avatarTimelineKey(session, winged.start, winged.duration, 'standard')
+    expect(avatarRenderKey(tKey, winged)).not.toBe(avatarRenderKey(tKey, square))
+    expect(JSON.parse(avatarRenderKey(tKey, winged))).toMatchObject({ xPad: 0.42, topPad: 0.16 })
+
+    const encodeStart = vi.fn().mockResolvedValue('enc-1')
+    const encodeFrame = vi.fn().mockResolvedValue(undefined)
+    const encodeFinish = vi.fn().mockResolvedValue('/tmp/wings.webm')
+    const releaseRendered = vi.fn().mockResolvedValue(undefined)
+    const fakeRenderer = {
+      cat: null,
+      isContextLost: () => false,
+      setPhoto: vi.fn(),
+      draw: vi.fn(),
+      drawPrepared: vi.fn(),
+      relight: vi.fn(),
+      readPixelsRgba: vi.fn(),
+      readPixelsRgbaView: vi.fn((w = 512, h = 512) => new Uint8Array(w * h * 4)),
+      dispose: vi.fn()
+    }
+    const webglSpy = vi.spyOn(avatarWebgl, 'createAvatarRenderer').mockResolvedValue(fakeRenderer)
+    const prevWindow = (globalThis as unknown as { window?: unknown }).window
+    const prevDocument = (globalThis as unknown as { document?: unknown }).document
+    const canvasStub = { width: 0, height: 0 }
+    ;(globalThis as unknown as { document: unknown }).document = { createElement: () => canvasStub }
+    ;(globalThis as unknown as { window: unknown }).window = {
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      otc: {
+        getPathUrl: vi.fn((p: string) => Promise.resolve(`media://${p}`)),
+        avatar: {
+          defaults: vi.fn().mockResolvedValue({ photoPath: '/tmp/tilly.jpg', coatPath: '/tmp/coat.png' }),
+          analyze: vi.fn().mockResolvedValue({ sampleRate: 16000, speechFrames: [], motion: { fps: 25, width: 96, frames: [] } }),
+          encodeStart,
+          encodeFrame,
+          encodeFinish,
+          encodeCancel: vi.fn().mockResolvedValue(undefined),
+          releaseRendered
+        }
+      }
+    }
+    try {
+      clearAvatarRendererCache()
+      const exported = await prepareExportRequest({ ...session, overlays: [winged] }, '/tmp/out.mp4', { materializeAvatars: true })
+      expect(canvasStub.width).toBe(0) // cleaned up in finally
+      expect(encodeStart).toHaveBeenCalledWith({ width: 812, height: 512, fps: 24 })
+      expect(fakeRenderer.readPixelsRgbaView).toHaveBeenCalledWith(812, 512)
+      const outOverlay = exported.overlays[0]
+      expect(outOverlay?.type).toBe('avatar')
+      if (outOverlay?.type === 'avatar') {
+        expect(outOverlay.x).toBeCloseTo(expBox.x, 6)
+        expect(outOverlay.y).toBeCloseTo(expBox.y, 6)
+        expect(outOverlay.width).toBeCloseTo(expBox.width, 6)
+        expect(outOverlay.height).toBeCloseTo(expBox.height, 6)
+        expect(outOverlay.renderedVideoPath).toBe('/tmp/wings.webm')
+      }
+    } finally {
+      webglSpy.mockRestore()
+      ;(globalThis as unknown as { window: unknown }).window = prevWindow
+      ;(globalThis as unknown as { document: unknown }).document = prevDocument
       clearAvatarRendererCache()
     }
   })
