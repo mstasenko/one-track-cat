@@ -91,7 +91,7 @@ function mulberry32(seed: number): () => number {
 }
 
 export function isDroneCompanion(hat: AvatarHat): boolean {
-  return hat === 'stray-b12' || hat === 'stray-sentinel'
+  return hat === 'stray-b12' || hat === 'stray-sentinel' || hat === 'wizard-snitch'
 }
 
 export function droneHomeScreenPoint(box: DroneBox = DEFAULT_DRONE_BOX): { x: number; y: number } {

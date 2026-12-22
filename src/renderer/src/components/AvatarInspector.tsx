@@ -14,7 +14,7 @@ import {
   type AvatarNeckwear,
   type AvatarOption
 } from '@shared/avatar-types'
-import type { AvatarOverlay, AvatarSettings, EditSession, Overlay } from '@shared/types'
+import type { AvatarAiStatus, AvatarOverlay, AvatarSettings, EditSession, Overlay } from '@shared/types'
 import {
   applyAvatarPreview,
   avatarRenderKey,
@@ -168,6 +168,8 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
   const [applyProgress, setApplyProgress] = useState<AvatarRenderProgress | null>(null)
   const [applyError, setApplyError] = useState<string | null>(null)
   const [cancellingApply, setCancellingApply] = useState(false)
+  const [aiStatus, setAiStatus] = useState<AvatarAiStatus | null>(null)
+  const [aiCheckNonce, setAiCheckNonce] = useState(0)
   const abortRef = useRef<AbortController | null>(null)
   const speechMode = overlay.avatar.speechMode ?? 'ai'
 
@@ -181,6 +183,23 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
   )
 
   useEffect(() => () => { abortRef.current?.abort() }, [])
+
+  useEffect(() => {
+    if (speechMode !== 'ai') return
+    const lookup = window.otc.avatar?.aiStatus
+    if (!lookup) return
+    let cancelled = false
+    lookup()
+      .then((status) => { if (!cancelled) setAiStatus(status) })
+      .catch(() => { if (!cancelled) setAiStatus(null) })
+    return () => { cancelled = true }
+  }, [speechMode, aiCheckNonce])
+
+  const aiNotice = speechMode === 'ai' && aiStatus !== null && !aiStatus.runtimeAvailable ? (
+    <p className="avatar-ai-notice" role="status">
+      Optional voice-pack is not installed — falling back to Standard CPU speech sync until voice-pack is placed beside OneTrackCat.
+    </p>
+  ) : null
 
   const updateAvatar = (patch: Partial<AvatarSettings>): void => {
     onChange({ avatar: { ...overlay.avatar, ...patch } })
@@ -211,6 +230,7 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
       if (abortRef.current === controller) abortRef.current = null
       setApplyProgress(null)
       setCancellingApply(false)
+      setAiCheckNonce((count) => count + 1)
     }
   }
 
@@ -261,6 +281,7 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
           >
             {applied ? 'Re-apply Avatar' : 'Apply Avatar'}
           </button>
+          {aiNotice}
           {applyError && <p className="avatar-apply-error">{applyError}</p>}
         </div>
       )}
@@ -313,6 +334,7 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
           {avatarSpeechModeOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
         </select>
       </label>
+      {!session && aiNotice}
 
       <AvatarApplyDialog progress={applyProgress} cancelling={cancellingApply} onCancel={cancelApply} />
     </div>

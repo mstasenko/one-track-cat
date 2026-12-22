@@ -37,7 +37,7 @@ function makeSession(duration: number): EditSession {
   }
 }
 
-function makeOverlay(duration: number, hat: 'none' | 'stray-b12' | 'stray-sentinel' = 'stray-b12', seed = 123456): AvatarOverlay {
+function makeOverlay(duration: number, hat: 'none' | 'stray-b12' | 'stray-sentinel' | 'wizard-snitch' = 'stray-b12', seed = 123456): AvatarOverlay {
   return {
     id: 'av1',
     type: 'avatar',
@@ -156,5 +156,19 @@ describe('Drone roam export and live solo overlay', () => {
     expect(el?.getAttribute('width')).toBe('160')
     expect(el?.getAttribute('height')).toBe('160')
     expect(mockRenderer.draw).toHaveBeenCalledWith(expect.objectContaining({ soloDrone: true, hat: 'stray-b12' }), 0.5)
+  })
+
+  it('computes roam box and renders VP9 webm for Golden Snitch', async () => {
+    const session = makeSession(900)
+    const snitch = makeOverlay(900, 'wizard-snitch', 0x654321)
+    const box = computeDroneRoamBox(snitch, session)
+    if (!box) throw new Error('Expected Golden Snitch roam box')
+    expect(box.pixelWidth % 2).toBe(0)
+    expect(box.pixelHeight % 2).toBe(0)
+    const roam = scheduleScreenRoam(snitch.duration, snitch.avatar.droneSeed, snitch)
+    if (!roam) throw new Error('Expected Golden Snitch roam schedule')
+    const rendered = await renderDroneRoamToWebm(snitch, session)
+    expect(rendered).toMatchObject({ path: '/out-drone.webm', start: snitch.start + roam.start, duration: roam.duration })
+    expect(mockRenderer.draw).toHaveBeenCalledWith(expect.objectContaining({ soloDrone: true, hat: 'wizard-snitch' }), expect.any(Number))
   })
 })

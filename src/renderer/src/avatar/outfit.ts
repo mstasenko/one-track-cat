@@ -3,6 +3,7 @@ import { seasonalHat, scarf, bat } from './seasonal'
 import { smartGlasses } from './cyber'
 import { drawNewEyewear } from './eyewear'
 import { b12Drone, goldenSnitch, sentinelDrone } from './companions'
+import { isDroneCompanion } from './drone-event'
 import { strayDefluxor, strayHarness } from './stray-pack'
 import { momoHat, outsiderBandana, paperBag } from './stray'
 import { beanieHouse, houseBeanie, houses, houseScarf, houseTie, ravenclawDiadem, scarfHouse, tieHouse } from './hogwarts'
@@ -216,7 +217,7 @@ const wornHatHandlers: Partial<Record<AvatarPose['hat'], (m: Mesh, hat: Transfor
 function dispatchHat(m: Mesh, q: AvatarPose, hat: Transform3, body: BodyTransform, surface: SurfaceFn): void {
   const floating = floatingHatHandlers[q.hat]
   if (floating) {
-    if (!(q.droneDetached && q.hat === 'stray-b12')) floating(m, q, body)
+    if (!(q.droneDetached && isDroneCompanion(q.hat))) floating(m, q, body)
     return
   }
   const bHouse = beanieHouse[q.hat]
@@ -266,6 +267,7 @@ export function sculptSoloDrone(m: Mesh, q: AvatarPose): Mesh {
   const idBody: BodyTransform = (p) => [p[0], p[1], p[2]]
   if (q.hat === 'stray-sentinel') sentinelDrone(m, q, idBody, false)
   else if (q.hat === 'stray-b12') b12Drone(m, q, idBody)
+  else if (q.hat === 'wizard-snitch') goldenSnitch(m, q, idBody)
   m.fur = 0
   m.opaque = m.count
   if (q.hat === 'stray-sentinel') sentinelDrone(m, q, idBody, true)

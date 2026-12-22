@@ -252,4 +252,82 @@ describe('AvatarInspector', () => {
     act(() => { root?.unmount(); root = null })
     clearAvatarRendererCache()
   })
+
+  it('warns when AI speech sync is selected without voice-pack and hides when ready or standard', async () => {
+    const aiStatus = vi.fn().mockResolvedValue({
+      runtimeAvailable: false,
+      modelsInstalled: false,
+      missingBytes: 0,
+      separatorAvailable: false,
+      message: 'Missing runtime'
+    })
+    ;(window as unknown as { otc: unknown }).otc = {
+      getPathUrl: vi.fn().mockResolvedValue('media:///assets/tilly.jpg'),
+      avatar: { aiStatus }
+    }
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    const aiOverlay: AvatarOverlay = { ...sampleOverlay(), avatar: { ...defaultAvatarSettings, speechMode: 'ai' } }
+    await act(async () => {
+      root?.render(<AvatarInspector overlay={aiOverlay} onChange={vi.fn()} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const notice = container.querySelector('.avatar-ai-notice[role="status"]')
+    expect(notice?.textContent).toContain('voice-pack')
+    expect(notice?.textContent).toContain('Standard CPU speech sync')
+
+    // With a session, the notice appears inside the apply card directly under Apply Avatar.
+    const session = {
+      canvas: { width: 1280, height: 720, fps: 30, fit: 'contain' as const },
+      sources: [],
+      segments: [],
+      overlays: [aiOverlay],
+      selectedOverlayId: aiOverlay.id,
+      playhead: 0,
+      marks: [],
+      focusZooms: []
+    }
+    await act(async () => {
+      root?.render(<AvatarInspector overlay={aiOverlay} session={session} onChange={vi.fn()} />)
+      await Promise.resolve()
+    })
+    expect(container.querySelector('.avatar-apply-card .avatar-ai-notice[role="status"]')).toBeTruthy()
+    expect(container.querySelectorAll('.avatar-ai-notice')).toHaveLength(1)
+
+    // Standard mode hides the notice.
+    const stdOverlay: AvatarOverlay = { ...sampleOverlay(), avatar: { ...defaultAvatarSettings, speechMode: 'standard' } }
+    await act(async () => {
+      root?.render(<AvatarInspector overlay={stdOverlay} session={session} onChange={vi.fn()} />)
+      await Promise.resolve()
+    })
+    expect(container.querySelector('.avatar-ai-notice')).toBeNull()
+
+    // Ready runtime hides the notice.
+    aiStatus.mockResolvedValue({
+      runtimeAvailable: true,
+      modelsInstalled: true,
+      missingBytes: 0,
+      separatorAvailable: true,
+      message: 'Ready'
+    })
+    await act(async () => {
+      root?.render(<AvatarInspector overlay={aiOverlay} onChange={vi.fn()} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(container.querySelector('.avatar-ai-notice')).toBeNull()
+
+    // Rejections fail silently without crashing or showing a bogus notice.
+    aiStatus.mockRejectedValue(new Error('IPC unavailable'))
+    act(() => { root?.unmount() })
+    root = createRoot(container)
+    await act(async () => {
+      root?.render(<AvatarInspector overlay={aiOverlay} onChange={vi.fn()} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(container.querySelector('.avatar-ai-notice')).toBeNull()
+  })
 })

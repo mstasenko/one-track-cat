@@ -40,7 +40,8 @@ describe('Stray drone head flybys and once-per-video full-screen roam', () => {
       expect(evaluateScreenRoam(t, 599.9, 12345, 'stray-b12', box)).toBeNull()
     }
     expect(scheduleScreenRoam(DRONE_MIN_SPAN_SECONDS, undefined, box)).toBeNull()
-    expect(evaluateDroneEvent(400, 900, 12345, 'wizard-snitch', 0, 0, box)).toBeNull()
+    expect(evaluateDroneEvent(400, 900, 12345, 'angel-halo', 0, 0, box)).toBeNull()
+    expect(evaluateDroneEvent(400, 900, 12345, 'beanie', 0, 0, box)).toBeNull()
     expect(evaluateDroneEvent(400, 900, 12345, 'none', 0, 0, box)).toBeNull()
   })
 
@@ -133,6 +134,8 @@ describe('Stray drone head flybys and once-per-video full-screen roam', () => {
     expect(a.detached).toBe(true)
     expect(Math.abs(a.yaw)).toBeLessThanOrEqual(DRONE_MAX_TRACK_YAW_DEG)
     expect(Math.abs(a.pitch)).toBeLessThanOrEqual(DRONE_MAX_TRACK_PITCH_DEG)
+    expect(evaluateScreenRoam(mid, span, seed, 'wizard-snitch', box)).toEqual(evaluateScreenRoam(mid, span, seed, 'stray-b12', box))
+    expect(evaluateDroneEvent(mid, span, seed, 'wizard-snitch', 0, 0, box)).toEqual(a)
 
     const settings = { ...defaultAvatarSettings, hat: 'stray-b12' as const, droneSeed: seed }
     const tracked = applyAvatarSettings({ yaw: 20, pitch: 0, roll: 0 }, settings, mid, span, box)
@@ -160,7 +163,7 @@ describe('Stray drone head flybys and once-per-video full-screen roam', () => {
     const cat = dummyCat()
     const mesh = new Mesh()
     mesh.detail = 0.42
-    for (const hat of ['stray-b12', 'stray-sentinel'] as const) {
+    for (const hat of ['stray-b12', 'stray-sentinel', 'wizard-snitch'] as const) {
       const fullCount = sculpt(mesh, cat, { ...neutralPose, hat, droneDetached: false }).count
       const detachedCount = sculpt(mesh, cat, { ...neutralPose, hat, droneDetached: true }).count
       expect(detachedCount).toBeLessThan(fullCount)
@@ -171,6 +174,29 @@ describe('Stray drone head flybys and once-per-video full-screen roam', () => {
       expect(solo.fur).toBe(0)
       if (hat === 'stray-sentinel') expect(solo.count).toBeGreaterThan(solo.opaque)
     }
+    // Verify solo Golden Snitch stays comfortably inside [0..1024] across a full wing-flutter cycle.
+    let minX = Infinity
+    let maxX = -Infinity
+    let minY = Infinity
+    let maxY = -Infinity
+    for (const bank of [[0.26, -0.08, 0.18], [-0.26, 0.08, -0.18]] as const) {
+      for (let step = 0; step < 16; step += 1) {
+        const time = step * (0.25 / 16)
+        const solo = sculpt(mesh, cat, { ...neutralPose, hat: 'wizard-snitch', soloDrone: true, time, droneBank: [bank[0], bank[1], bank[2]] })
+        for (let i = 0; i < solo.n; i += 1) {
+          const x = solo.vertices[i * 16] ?? 0
+          const y = solo.vertices[i * 16 + 1] ?? 0
+          if (x < minX) minX = x
+          if (x > maxX) maxX = x
+          if (y < minY) minY = y
+          if (y > maxY) maxY = y
+        }
+      }
+    }
+    expect(minX).toBeGreaterThan(200)
+    expect(maxX).toBeLessThan(824)
+    expect(minY).toBeGreaterThan(200)
+    expect(maxY).toBeLessThan(824)
     const soloFrame = floatingFrame({ ...neutralPose, soloDrone: true, time: 2 }, idBody)
     expect(soloFrame.center).toEqual([512, 512, 40])
   })
