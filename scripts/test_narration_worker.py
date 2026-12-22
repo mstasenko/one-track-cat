@@ -25,6 +25,9 @@ class FakeVoiceModel:
 class NarrationWorkerTests(unittest.TestCase):
     def tearDown(self):
         worker.CANCELLED.clear()
+        worker._clear_voice_cache()
+        worker._clear_whisper_cache()
+        worker._clear_rewrite_cache()
 
     def test_auto_recognition_clears_forced_language_and_never_translates(self):
         configurations = []
@@ -99,6 +102,7 @@ class NarrationWorkerTests(unittest.TestCase):
 
     def test_rewrite_enables_native_json_constrained_decoding(self):
         generated_configs = []
+        created = []
 
         class GenerationConfig:
             pass
@@ -109,6 +113,7 @@ class NarrationWorkerTests(unittest.TestCase):
 
         class Pipeline:
             def __init__(self, *args, **kwargs):
+                created.append((args, kwargs))
                 self.tokenizer = SimpleNamespace(apply_chat_template=lambda messages, add_generation_prompt, **extra: "prompt")
 
             def get_tokenizer(self):
@@ -122,8 +127,15 @@ class NarrationWorkerTests(unittest.TestCase):
                                VLMPipeline=Pipeline)
         with patch.dict("sys.modules", openvino_genai=fake), patch.object(worker, "progress"):
             result = worker.rewrite(dict(batches=[[{"role": "user", "content": "{}"}]]),
-                                    argparse.Namespace(pack=Path("pack")), "CPU")
+                                    argparse.Namespace(pack=Path("pack")), "CPU", reuse_cache=True)
+            result2 = worker.rewrite(dict(batches=[[{"role": "user", "content": "{}"}]]),
+                                     argparse.Namespace(pack=Path("pack")), "CPU", reuse_cache=True)
+            worker._clear_rewrite_cache()
+            worker.rewrite(dict(batches=[[{"role": "user", "content": "{}"}]]),
+                           argparse.Namespace(pack=Path("pack")), "CPU", reuse_cache=True)
         self.assertEqual(result, ['{"segments":[]}'])
+        self.assertEqual(result2, ['{"segments":[]}'])
+        self.assertEqual(len(created), 2)
         self.assertEqual(generated_configs[0].structured_output_config.json_schema, '{"type":"object"}')
 
     def test_vad_input_uses_voice_path_for_detection_but_original_for_whisper(self):
@@ -405,6 +417,91 @@ class NarrationWorkerTests(unittest.TestCase):
         self.assertLessEqual(max(length for length, _ in blocks), 30 * 16000)
         self.assertLessEqual(max(crops), 30 * 16000)
 
+    def test_whisper_packs_short_regions_with_exact_offsets_and_gap_rejection(self):
+        calls = []
+
+        class Whisper:
+            def __init__(self, *args, **kwargs):
+                self.config = SimpleNamespace()
+
+            def get_generation_config(self):
+                return self.config
+
+            def generate(self, samples, generation_config):
+                calls.append(len(samples))
+                # Packed: [0..4] + 0.5s gap + [4.5..7.5] + 0.5s gap + [8..11]
+                # Original regions: [1..5], [10..13], [12.5..15.5] (overlap between 1 and 2!)
+                if len(calls) == 1:
+                    return SimpleNamespace(words=[
+                        SimpleNamespace(start_ts=0.5, end_ts=1.0, word="first"),
+                        SimpleNamespace(start_ts=3.8, end_ts=4.1, word="graze"),
+                        SimpleNamespace(start_ts=4.1, end_ts=4.4, word="gap-hallucination"),
+                        SimpleNamespace(start_ts=6.9, end_ts=7.4, word="owned-by-reg2"),
+                        SimpleNamespace(start_ts=8.1, end_ts=8.7, word="owned-by-reg2"),
+                        SimpleNamespace(start_ts=9.0, end_ts=9.6, word="third"),
+                    ])
+                return SimpleNamespace(words=[SimpleNamespace(start_ts=0.2, end_ts=0.8, word="tail")])
+
+        regions = [
+            {"start": 1.0, "end": 5.0, "speech": [(1.5, 4.5)]},
+            {"start": 10.0, "end": 13.0, "speech": [(10.5, 12.6)]},
+            {"start": 12.5, "end": 15.5, "speech": [(12.6, 15.0)]},
+            {"start": 20.0, "end": 40.0, "speech": [(20.5, 39.5)]},
+        ]
+        with tempfile.TemporaryDirectory(prefix="otc-narration-pack-") as directory:
+            source = Path(directory) / "input.wav"
+            sf.write(source, np.zeros((42 * 48000, 1), np.float32), 48000)
+            with patch.dict("sys.modules", openvino_genai=SimpleNamespace(WhisperPipeline=Whisper)), \
+                    patch.object(worker, "_detect_speech_regions", return_value=regions), \
+                    patch.object(worker, "progress"):
+                words = worker.transcribe(dict(input=str(source), language="en"),
+                                          argparse.Namespace(pack=Path("pack")), "CPU")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], 11 * 16000)
+        self.assertEqual(calls[1], 20 * 16000)
+        self.assertTrue(all(length <= 30 * 16000 for length in calls))
+        self.assertEqual([w["text"] for w in words], ["first", "graze", "owned-by-reg2", "third", "tail"])
+        self.assertAlmostEqual(words[0]["start"], 1.5, places=4)
+        self.assertAlmostEqual(words[0]["end"], 2.0, places=4)
+        self.assertAlmostEqual(words[1]["start"], 4.8, places=4)
+        self.assertAlmostEqual(words[1]["end"], 5.0, places=4)
+        self.assertAlmostEqual(words[2]["start"], 12.6, places=4)
+        self.assertAlmostEqual(words[2]["end"], 13.2, places=4)
+        self.assertAlmostEqual(words[3]["start"], 13.5, places=4)
+        self.assertAlmostEqual(words[4]["start"], 20.2, places=4)
+
+    def test_whisper_packing_splits_when_sample_rounding_exceeds_thirty_seconds(self):
+        calls = []
+
+        class Whisper:
+            def __init__(self, *args, **kwargs):
+                self.config = SimpleNamespace()
+
+            def get_generation_config(self):
+                return self.config
+
+            def generate(self, samples, generation_config):
+                calls.append(len(samples))
+                return SimpleNamespace(words=[])
+
+        regions = [
+            {"start": 0.0, "end": 14.75, "speech": [(0.5, 14.25)]},
+            {"start": 20.0, "end": 34.75, "speech": [(20.5, 34.25)]},
+        ]
+        # Force each crop to return 14.75s + 1 sample so concatenation would exceed 30s * 16000.
+        extra_crop = (np.zeros(round(14.75 * 16000) + 1, dtype=np.float32), 0.0)
+        with tempfile.TemporaryDirectory(prefix="otc-narration-pack-round-") as directory:
+            source = Path(directory) / "input.wav"
+            sf.write(source, np.zeros((35 * 16000, 1), np.float32), 16000)
+            with patch.dict("sys.modules", openvino_genai=SimpleNamespace(WhisperPipeline=Whisper)), \
+                    patch.object(worker, "_detect_speech_regions", return_value=regions), \
+                    patch.object(worker, "_read_crop", return_value=extra_crop), \
+                    patch.object(worker, "progress"):
+                worker.transcribe(dict(input=str(source), language="en"),
+                                  argparse.Namespace(pack=Path("pack")), "CPU")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(length <= 30 * 16000 for length in calls))
+
     def test_outer_padding_is_trimmed_but_internal_pauses_are_preserved(self):
         rate = 48000
         tone = (0.1 * np.sin(np.arange(rate // 4) * 2 * np.pi * 440 / rate)).astype(np.float32)
@@ -462,7 +559,7 @@ class NarrationWorkerTests(unittest.TestCase):
             constructor = unittest.mock.Mock(return_value=Model())
             with patch.object(worker, "load_voxcpm_helper", return_value=SimpleNamespace(OVVoxCPM2Model=constructor)), \
                     patch.object(worker, "AudioWriter"), patch.object(worker.os, "replace"), patch.object(worker, "progress"), \
-                    patch.object(worker, "trim_generated_voice", return_value=48000):
+                    patch.object(worker.sf, "info", return_value=SimpleNamespace(frames=48000, samplerate=48000)):
                 self.assertEqual(worker.synthesize(dict(phrases=phrases), argparse.Namespace(pack=Path("pack")), "CPU"), [1, 1])
         self.assertEqual(encode_calls, [("shared.wav", "right"), ("shared.wav", "left")])
 
@@ -481,7 +578,7 @@ class NarrationWorkerTests(unittest.TestCase):
             constructor = unittest.mock.Mock(return_value=Model())
             with patch.object(worker, "load_voxcpm_helper", return_value=SimpleNamespace(OVVoxCPM2Model=constructor)), \
                     patch.object(worker, "AudioWriter"), patch.object(worker.os, "replace"), patch.object(worker, "progress"), \
-                    patch.object(worker, "trim_generated_voice", return_value=48000):
+                    patch.object(worker.sf, "info", return_value=SimpleNamespace(frames=48000, samplerate=48000)):
                 durations = worker.synthesize(dict(phrases=phrases), argparse.Namespace(pack=Path("pack")), "CPU")
         self.assertEqual(durations, [1, 1])
         constructor.assert_called_once()
@@ -513,7 +610,7 @@ class NarrationWorkerTests(unittest.TestCase):
                 phrase = dict(text="Please wait.", reference="original-speaker.wav", referenceText="Please wait.", output=str(Path(directory) / f"{style}.wav"))
                 with patch.object(worker, "load_voxcpm_helper", return_value=SimpleNamespace(OVVoxCPM2Model=lambda *args, **kwargs: Model())), \
                         patch.object(worker, "AudioWriter"), patch.object(worker.os, "replace"), patch.object(worker, "progress"), \
-                    patch.object(worker, "trim_generated_voice", return_value=48000):
+                        patch.object(worker.sf, "info", return_value=SimpleNamespace(frames=48000, samplerate=48000)):
                     worker.synthesize(dict(voiceStyle=style, phrases=[phrase]), argparse.Namespace(pack=Path("pack")), "CPU")
                 text, kwargs = calls[-1]
                 self.assertEqual(text, f"({prompt})Please wait.")
@@ -539,7 +636,7 @@ class NarrationWorkerTests(unittest.TestCase):
             model = unittest.mock.Mock(return_value=Model())
             with patch.object(worker, "load_voxcpm_helper", return_value=SimpleNamespace(OVVoxCPM2Model=model)), \
                     patch.object(worker, "AudioWriter") as writer, patch.object(worker.os, "replace") as publish, patch.object(worker, "progress"), \
-                    patch.object(worker, "trim_generated_voice", return_value=30 * 48000):
+                    patch.object(worker.sf, "info", return_value=SimpleNamespace(frames=30 * 48000, samplerate=48000)):
                 args = argparse.Namespace(pack=Path("runtime"), models=Path("models"))
                 self.assertEqual(worker.synthesize(dict(phrases=[phrase]), args, "CPU"), [30])
                 self.assertEqual(writer.return_value.__enter__.return_value.write.call_count, 30)
@@ -548,7 +645,7 @@ class NarrationWorkerTests(unittest.TestCase):
                 self.assertEqual(publish.call_args.args[1], output)
         self.assertEqual(calls, [dict(reference_wav_path="reference.wav", prompt_wav_path="reference.wav",
                                      prompt_text="Original. ", inference_timesteps=10, max_len=1125,
-                                     streaming_prefix_len=6)])
+                                     streaming_prefix_len=6, streaming_block_len=16)])
 
     def test_cancelled_stream_does_not_publish_partial_audio(self):
         class Model(FakeVoiceModel):
@@ -587,6 +684,291 @@ class NarrationWorkerTests(unittest.TestCase):
             path.write_text("raise RuntimeError('must not execute')")
             with self.assertRaisesRegex(ValueError, "reviewed upstream"):
                 load_voxcpm_helper(path)
+
+    def test_selects_qualified_intel_discrete_gpus_and_prefers_b580(self):
+        class FakeCore:
+            def __init__(self, info):
+                self.info = info
+                self.available_devices = list(info.keys())
+
+            def get_property(self, name, prop):
+                entry = self.info[name]
+                if isinstance(entry, Exception):
+                    raise entry
+                return entry[prop]
+
+        a770 = {"FULL_DEVICE_NAME": "Intel(R) Arc(TM) A770 Graphics", "DEVICE_TYPE": "Type.DISCRETE"}
+        b580 = {"FULL_DEVICE_NAME": "Intel(R) Arc(TM) B580 Graphics", "DEVICE_TYPE": "Type.DISCRETE"}
+        igpu = {"FULL_DEVICE_NAME": "Intel(R) UHD Graphics 750", "DEVICE_TYPE": "Type.INTEGRATED"}
+        self.assertEqual(worker._select_intel_discrete_device(FakeCore({"GPU.0": a770, "CPU": {}})), "GPU.0")
+        self.assertEqual(worker._select_intel_discrete_device(FakeCore({"GPU.0": a770, "GPU.1": b580})), "GPU.1")
+        self.assertEqual(worker._select_intel_discrete_device(FakeCore({"GPU.0": igpu})), "CPU")
+        self.assertEqual(worker._select_intel_discrete_device(FakeCore({"GPU.0": RuntimeError("bad")})), "CPU")
+        self.assertEqual(worker._select_intel_discrete_device(FakeCore({"GPU.0": b580}), force_cpu=True), "CPU")
+
+    def test_ov_cache_dir_and_gpu_fallback_safety(self):
+        real_lstat = worker.os.lstat
+
+        def root_lstat(path):
+            st = real_lstat(path)
+            return worker.os.stat_result((*st[:4], 0, *st[5:]))
+
+        with tempfile.TemporaryDirectory(prefix="otc-narration-cache-") as directory:
+            root = Path(directory)
+            root_base = root / "var-cache" / "one-track-cat" / "ov-cache"
+            root_base.parent.parent.mkdir()
+            # Real euid=0 on user-owned temp dirs fails closed (UID mismatch).
+            with patch.object(worker.os, "geteuid", return_value=0):
+                self.assertIsNone(worker._ov_cache_dir(root, "separator", root_cache_base=root_base))
+            # Root-owned private 0700 hierarchy succeeds under dedicated root_cache_base.
+            with patch.object(worker.os, "geteuid", return_value=0), \
+                    patch.object(worker.os, "lstat", side_effect=root_lstat):
+                root_cache = worker._ov_cache_dir(root, "separator", root_cache_base=root_base)
+                self.assertEqual(root_cache, str(root_base / "separator"))
+                self.assertTrue(Path(root_cache).is_dir())
+                # Bad group/other permissions on any component fail closed.
+                worker.os.chmod(root_base.parent, 0o755)
+                self.assertIsNone(worker._ov_cache_dir(root, "separator", root_cache_base=root_base))
+                worker.os.chmod(root_base.parent, 0o700)
+                worker.os.chmod(root_base / "separator", 0o750)
+                self.assertIsNone(worker._ov_cache_dir(root, "separator", root_cache_base=root_base))
+                # Missing parent / symlink component fails closed.
+                missing_base = root / "missing" / "one-track-cat" / "ov-cache"
+                self.assertIsNone(worker._ov_cache_dir(root, "separator", root_cache_base=missing_base))
+                sym_base = root / "sym-var" / "one-track-cat" / "ov-cache"
+                sym_base.parent.parent.symlink_to(root_base.parent.parent)
+                self.assertIsNone(worker._ov_cache_dir(root, "separator", root_cache_base=sym_base))
+
+            # Non-root path still stays inside models_dir.
+            cache = worker._ov_cache_dir(root, "separator")
+            self.assertEqual(cache, str(root / "ov-cache" / "separator"))
+            self.assertTrue(Path(cache).is_dir())
+            self.assertIsNone(worker._ov_cache_dir(root / "missing", "separator"))
+            link = root / "link"
+            link.symlink_to(root)
+            self.assertIsNone(worker._ov_cache_dir(link, "separator"))
+
+        attempts = []
+        def fail_cache_then_gpu(target, cache):
+            attempts.append((target, cache))
+            if target != "CPU":
+                raise RuntimeError("compile error")
+            return "ok"
+        res, used = worker._compile_with_fallback(fail_cache_then_gpu, "GPU.0", "/tmp/cache")
+        self.assertEqual((res, used), ("ok", "CPU"))
+        self.assertEqual(attempts, [("GPU.0", "/tmp/cache"), ("GPU.0", None), ("CPU", None)])
+
+        non_retry = []
+        def fail_value(target, cache):
+            non_retry.append((target, cache))
+            raise ValueError("bad digest")
+        with self.assertRaises(ValueError):
+            worker._compile_with_fallback(fail_value, "GPU.0", "/tmp/cache")
+        self.assertEqual(non_retry, [("GPU.0", "/tmp/cache")])
+
+    def test_streaming_trim_matches_two_process_trim_bit_for_bit(self):
+        rate = 48000
+        tone = (0.12 * np.sin(np.arange(rate // 4) * 2 * np.pi * 440 / rate)).astype(np.float32)
+        audio = np.concatenate([np.zeros(int(rate * 0.25), np.float32), tone,
+                                np.zeros(int(rate * 0.2), np.float32), tone,
+                                np.zeros(int(rate * 0.3), np.float32)])
+        ffmpeg = str(Path(__file__).resolve().parent.parent / "node_modules/ffmpeg-static/ffmpeg")
+        args = SimpleNamespace(ffmpeg=ffmpeg, uid=worker.os.getuid(), gid=worker.os.getgid())
+        with tempfile.TemporaryDirectory(prefix="otc-voice-stream-trim-") as directory:
+            ref_path = Path(directory) / "ref.wav"
+            stream_path = Path(directory) / "stream.wav"
+            sf.write(ref_path, audio, rate, subtype="FLOAT")
+            worker.trim_generated_voice(ref_path, args)
+            with worker.AudioWriter(str(stream_path), 1, args, trim=True) as sink:
+                for offset in range(0, len(audio), 3840):
+                    sink.write(audio[offset:offset + 3840])
+            np.testing.assert_array_equal(sf.read(stream_path, dtype="float32")[0],
+                                          sf.read(ref_path, dtype="float32")[0])
+
+    def test_design_voice_sanitizes_prompt_reuses_model_and_caches_output(self):
+        calls = []
+
+        class Model(FakeVoiceModel):
+            def generate_streaming(self, text, **kwargs):
+                calls.append((text, kwargs, int(np.random.get_state()[1][0])))
+                yield np.full(4800, 0.1, dtype=np.float32)
+
+        with tempfile.TemporaryDirectory(prefix="otc-voice-design-") as directory:
+            output = Path(directory) / "anchor.wav"
+            phrase_out = Path(directory) / "phrase.wav"
+            constructor = unittest.mock.Mock(return_value=Model())
+            ffmpeg = str(Path(__file__).resolve().parent.parent / "node_modules/ffmpeg-static/ffmpeg")
+            args = argparse.Namespace(pack=Path("pack"), models=Path(directory), ffmpeg=ffmpeg,
+                                      uid=worker.os.getuid(), gid=worker.os.getgid())
+            with patch.object(worker, "load_voxcpm_helper", return_value=SimpleNamespace(OVVoxCPM2Model=constructor)), \
+                    patch.object(worker, "progress"):
+                dur = worker.design_voice(dict(prompt=" (Warm\x00  host)\n", seed=123, output=str(output)), args, "CPU")
+                self.assertAlmostEqual(dur, 0.1, places=2)
+                self.assertEqual(calls[0][0], f"(Warm host){worker.DESIGN_VOICE_SAMPLE_TEXT}")
+                self.assertIsNone(calls[0][1]["reference_wav_path"])
+                self.assertEqual(calls[0][1]["cfg_value"], 2.1)
+                self.assertEqual(calls[0][1]["max_len"], 240)
+                self.assertEqual(calls[0][2], 123)
+                # Cached anchor does not synthesize again.
+                self.assertAlmostEqual(worker.design_voice(dict(prompt="Warm host", seed=123, output=str(output)), args, "CPU"), dur, places=4)
+                self.assertEqual(len(calls), 1)
+                # Follow-up synthesize reuses the cached voice model without constructing a second one.
+                worker.synthesize(dict(phrases=[dict(text="Hi.", reference=str(output), referenceText="Hi", output=str(phrase_out))]), args, "CPU")
+                constructor.assert_called_once()
+                with self.assertRaises(ValueError):
+                    worker.design_voice(dict(prompt="()", seed=1, output=str(Path(directory) / "bad.wav")), args, "CPU")
+                with self.assertRaises(ValueError):
+                    worker.design_voice(dict(prompt="Ok", seed=-1, output=str(Path(directory) / "bad.wav")), args, "CPU")
+
+    def test_preload_opencl_sets_vendors_and_filenames_from_intel_icd(self):
+        with tempfile.TemporaryDirectory(prefix="otc-intel-icd-") as directory:
+            icd = Path(directory) / "intel.icd"
+            icd.write_text("\n/usr/lib/x86_64-linux-gnu/intel-opencl/libigdrcl.so\n", encoding="utf-8")
+            env = {}
+            with patch.object(worker.sys, "platform", "linux"), \
+                    patch.dict(worker.os.environ, env, clear=True), \
+                    patch.object(worker.ctypes, "CDLL") as cdll:
+                worker._preload_opencl(str(icd))
+                self.assertEqual(worker.os.environ["OCL_ICD_VENDORS"], str(icd))
+                self.assertEqual(worker.os.environ["OCL_ICD_FILENAMES"], "/usr/lib/x86_64-linux-gnu/intel-opencl/libigdrcl.so")
+                self.assertEqual(worker.os.environ["CUDA_VISIBLE_DEVICES"], "")
+                if any(worker.os.path.isfile(p) for p in ("/usr/lib/x86_64-linux-gnu/libOpenCL.so.1", "/usr/lib64/libOpenCL.so.1")):
+                    cdll.assert_called_once()
+
+    def test_synthesize_retries_silent_fragments_with_punctuation_and_untrimmed_whisper(self):
+        ffmpeg = str(Path(__file__).resolve().parent.parent / "node_modules/ffmpeg-static/ffmpeg")
+        with tempfile.TemporaryDirectory(prefix="otc-synth-retry-") as directory:
+            args = argparse.Namespace(pack=Path("pack"), models=Path(directory), ffmpeg=ffmpeg,
+                                      uid=worker.os.getuid(), gid=worker.os.getgid())
+            ref = Path(directory) / "ref.wav"
+            sf.write(ref, np.full(4800, 0.05, dtype=np.float32), 48000)
+
+            def run_case(chunks_by_attempt, text="Is", style="original"):
+                calls = []
+
+                class Model(FakeVoiceModel):
+                    def generate_streaming(self, prompt, **kwargs):
+                        calls.append((prompt, int(np.random.get_state()[1][0])))
+                        yield chunks_by_attempt[len(calls) - 1]
+
+                out = Path(directory) / f"out-{len(chunks_by_attempt)}-{abs(hash(text))}.wav"
+                out.unlink(missing_ok=True)
+                worker._clear_voice_cache()
+                with patch.object(worker, "load_voxcpm_helper", return_value=SimpleNamespace(OVVoxCPM2Model=lambda *a, **k: Model())), \
+                        patch.object(worker, "progress"):
+                    durations = worker.synthesize(
+                        dict(voiceStyle=style, phrases=[dict(text=text, reference=str(ref), referenceText="Hi", output=str(out))]),
+                        args, "CPU"
+                    )
+                return durations, calls, out
+
+            # 1) Attempt 0 trims to 0 frames -> Attempt 1 retries with seed 43 + terminal period and succeeds.
+            durs, calls, out = run_case([np.zeros(4800, np.float32), np.full(4800, 0.1, np.float32)])
+            self.assertAlmostEqual(durs[0], 0.1, places=2)
+            self.assertEqual(calls, [("Is", 42), ("Is.", 43)])
+            self.assertTrue(out.is_file())
+
+            # 2) Attempts 0 & 1 emit ultra-quiet whisper (< -50 dB) -> Attempt 2 retries with trim=False and succeeds.
+            durs, calls, out = run_case([np.full(4800, 1e-4, np.float32)] * 3)
+            self.assertAlmostEqual(durs[0], 0.1, places=2)
+            self.assertEqual(calls, [("Is", 42), ("Is.", 43), ("Is.", 44)])
+            self.assertTrue(out.is_file())
+
+            # 3) All 3 attempts return digital silence -> still raises "Voice model returned only silence".
+            with self.assertRaisesRegex(ValueError, "Voice model returned only silence"):
+                run_case([np.zeros(4800, np.float32)] * 3, text="He")
+
+            # 4) Empty audio across all 3 attempts still raises "Voice model returned empty audio".
+            with self.assertRaisesRegex(ValueError, "Voice model returned empty audio"):
+                run_case([np.empty(0, np.float32)] * 3, text="I")
+
+    def test_vad_probs_cache_shared_between_speaker_and_transcribe_with_exact_spans(self):
+        import sys
+        with tempfile.TemporaryDirectory(prefix="otc-vad-cache-") as directory:
+            models = Path(directory) / "models"
+            (models / "vad").mkdir(parents=True)
+            vad_model = models / "vad/model.onnx"
+            vad_model.write_bytes(b"vad-v1")
+            speaker_model = models / "speaker.onnx"
+            speaker_model.write_bytes(b"spk")
+            audio_path = Path(directory) / "speech.wav"
+            # 2.5 s 16 kHz audio with a non-multiple-of-512 tail.
+            sf.write(audio_path, np.zeros(40_123, dtype=np.float32), 16000)
+            args = argparse.Namespace(pack=Path(directory), models=models, ffmpeg="ffmpeg",
+                                      uid=worker.os.getuid(), gid=worker.os.getgid())
+            infer_calls = []
+
+            class FakeInferRequest:
+                def __init__(self, compiled):
+                    self.compiled = compiled
+
+                def infer(self, inputs, share_outputs=False):
+                    idx = len(infer_calls)
+                    infer_calls.append(idx)
+                    # Emit strong speech bursts in frames 10..29 and 50..69.
+                    prob = 0.85 if (10 <= idx <= 29 or 50 <= idx <= 69) else 0.05
+                    return {
+                        self.compiled.outputs[0]: np.array([[prob]], dtype=np.float32),
+                        self.compiled.outputs[1]: np.zeros((2, 1, 128), dtype=np.float32),
+                    }
+
+            class FakeVadModel:
+                inputs = [object(), object()]
+                outputs = [object(), object()]
+
+                def create_infer_request(self):
+                    return FakeInferRequest(self)
+
+            fake_speaker = SimpleNamespace(track=lambda samples, vad, *_a: None)
+            worker._clear_vad_probs_cache()
+            with patch.object(worker, "_get_vad_model", return_value=FakeVadModel()), \
+                    patch.dict(sys.modules, {"avatar_speaker": fake_speaker}), \
+                    patch.object(worker, "progress"):
+                result = worker.detect_main_speaker(
+                    dict(input=str(audio_path), speakerModel=str(speaker_model)), args, "CPU"
+                )
+                self.assertEqual(result, dict(detected=False, mainSpans=[]))
+                first_call_count = len(infer_calls)
+                self.assertGreater(first_call_count, 0)
+                for threshold in (0.35, 0.5, 0.7):
+                    # Compare cached path against direct StreamVAD.feed/finish.
+                    cached_regions = worker._detect_speech_regions(str(audio_path), args, threshold=threshold)
+                    self.assertEqual(len(infer_calls), first_call_count)
+                    infer_idx = 0
+                    direct_model = FakeVadModel()
+
+                    class DirectReq:
+                        def infer(self, inputs, share_outputs=False):
+                            nonlocal infer_idx
+                            prob = 0.85 if (10 <= infer_idx <= 29 or 50 <= infer_idx <= 69) else 0.05
+                            infer_idx += 1
+                            return {
+                                direct_model.outputs[0]: np.array([[prob]], dtype=np.float32),
+                                direct_model.outputs[1]: np.zeros((2, 1, 128), dtype=np.float32),
+                            }
+
+                    direct_model.create_infer_request = lambda: DirectReq()
+                    raw, sr = sf.read(audio_path, dtype="float32", always_2d=True)
+                    direct_vad = worker.StreamVAD(vad_model, compiled_model=direct_model, threshold=threshold,
+                                                  negative_threshold=max(threshold - 0.15, 0.01))
+                    spans = direct_vad.feed(worker.resample_mono(raw, sr), 0.0)
+                    spans.extend(direct_vad.finish(len(raw) / sr))
+                    self.assertEqual(cached_regions, worker.merge_speech_regions(spans, len(raw) / sr))
+
+                # Changing the VAD model file invalidates the cache.
+                vad_model.write_bytes(b"vad-v2-changed")
+                worker._detect_speech_regions(str(audio_path), args, threshold=0.5)
+                self.assertEqual(len(infer_calls), first_call_count * 2)
+
+                # >2 h audio short-circuits via sf.info before calling _vad_probabilities.
+                too_long = SimpleNamespace(frames=16000 * 7201, samplerate=16000)
+                with patch.object(worker.sf, "info", return_value=too_long), \
+                        patch.object(worker, "_vad_probabilities", side_effect=AssertionError("must not read samples")):
+                    self.assertEqual(
+                        worker.detect_main_speaker(dict(input=str(audio_path), speakerModel=str(speaker_model)), args, "CPU"),
+                        dict(detected=False, mainSpans=[]),
+                    )
+            worker._clear_vad_probs_cache()
 
 
 if __name__ == "__main__":

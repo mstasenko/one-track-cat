@@ -32,11 +32,11 @@ function isEmptyAllowed(path) { return path === 'flash-complements/empty-complem
 function gpuPluginRecord(record, path) {
   const actual = { bytes: regular(path, 2 * 1024 ** 3).size, sha256: fileHash(path) }
   if (!record || record.bytes !== actual.bytes || record.sha256 !== actual.sha256 ||
+      record.sourceUrl !== releasePins.runtime.gpuSourceUrl ||
       record.sourceRevision !== releasePins.runtime.gpuSourceRevision ||
-      record.patchSha256 !== releasePins.runtime.gpuPatchSha256 ||
       !['qualified-relocation', 'source'].includes(record.mode)) fail('GPU plugin provenance differs')
   if (record.mode === 'qualified-relocation' &&
-      (record.bytes !== gpuPluginPin.bytes || record.sha256 !== gpuPluginPin.sha256)) fail('qualified GPU plugin is not the known fast path')
+      (!gpuPluginPin || record.bytes !== gpuPluginPin.bytes || record.sha256 !== gpuPluginPin.sha256)) fail('qualified GPU plugin is not the known fast path')
   return actual
 }
 function catalogCheck(path) {

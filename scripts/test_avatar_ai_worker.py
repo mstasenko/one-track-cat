@@ -186,7 +186,14 @@ class AvatarAiWorkerTests(unittest.TestCase):
     def test_ov_cache_dir_rejects_symlinks_and_group_writable_dirs(self):
         import os
         import tempfile
+        from unittest.mock import patch
         import avatar_ov_gpu
+
+        real_lstat = os.lstat
+
+        def root_lstat(path):
+            st = real_lstat(path)
+            return os.stat_result((*st[:4], 0, *st[5:]))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -197,6 +204,129 @@ class AvatarAiWorkerTests(unittest.TestCase):
             sym_parent = root / "link-parent"
             sym_parent.symlink_to(root)
             self.assertIsNone(avatar_ov_gpu.ov_cache_dir(sym_parent))
+
+            root_base = root / "var-cache" / "one-track-cat" / "ov-cache"
+            root_base.parent.parent.mkdir()
+            with patch.object(avatar_ov_gpu.os, "geteuid", return_value=0):
+                self.assertIsNone(avatar_ov_gpu.ov_cache_dir(root, root_cache_base=root_base))
+            with patch.object(avatar_ov_gpu.os, "geteuid", return_value=0), \
+                    patch.object(avatar_ov_gpu.os, "lstat", side_effect=root_lstat):
+                root_dir = avatar_ov_gpu.ov_cache_dir(root, root_cache_base=root_base)
+                self.assertEqual(root_dir, str(root_base / "avatar"))
+                os.chmod(root_base.parent, 0o755)
+                self.assertIsNone(avatar_ov_gpu.ov_cache_dir(root, root_cache_base=root_base))
+                os.chmod(root_base.parent, 0o700)
+                missing_base = root / "missing" / "one-track-cat" / "ov-cache"
+                self.assertIsNone(avatar_ov_gpu.ov_cache_dir(root, root_cache_base=missing_base))
+
+    def test_run_ctc_windows_caches_zero_input_logits_at_real_timestamps(self):
+        calls = []
+
+        def fake_ctc(batch):
+            calls.append(batch.shape)
+            steps = batch.shape[1] // 320
+            logits = np.full((steps, 32), -8.0, dtype=np.float32)
+            logits[:, 0] = 6.0
+            logits[5, 0] = -8.0
+            logits[5, SAMPLE_VOCAB["A"]] = 8.0
+            return logits
+
+        # 25 s of silence -> 4 CTC windows (3 full 9 s + 1 tail) -> only 1 GPU call for matching zero shape.
+        samples = np.zeros(25 * worker.SAMPLE_RATE, dtype=np.float32)
+        worker.run_ctc_windows(samples, fake_ctc, SAMPLE_VOCAB, 2500, fixed_samples=144000)
+        self.assertEqual(calls, [(1, 144000)])
+
+        # Varying tail shape caches separately while identical windows reuse.
+        calls.clear()
+        worker.run_ctc_windows(samples, fake_ctc, SAMPLE_VOCAB, 2500, fixed_samples=0)
+        self.assertLessEqual(len(calls), 3)
+
+    def test_separate_with_module_async_matches_sync_and_drains_on_error(self):
+        import narration_separator as sep_mod
+
+        t = np.arange(5 * worker.SAMPLE_RATE, dtype=np.float32) / worker.SAMPLE_RATE
+        samples = (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+        def sync_infer(feats):
+            return np.full((1, 496, 961), 0.75, dtype=np.float32)
+
+        expected = worker.separate_with_module(samples, sep_mod, sync_infer)
+
+        state = {"pending": None, "waits": 0, "submits": 0}
+
+        def submit(feats):
+            self.assertIsNone(state["pending"])
+            state["submits"] += 1
+            state["pending"] = np.full((1, 496, 961), 0.75, dtype=np.float32)
+
+        def wait():
+            state["waits"] += 1
+            out = state["pending"]
+            state["pending"] = None
+            return out
+
+        actual = worker.separate_with_module(samples, sep_mod, sync_infer, submit=submit, wait=wait)
+        np.testing.assert_allclose(actual, expected, atol=1e-6)
+        self.assertEqual(state["submits"], state["waits"])
+        self.assertGreater(state["submits"], 1)
+
+        # Drain in-flight work cleanly when cancellation interrupts the loop.
+        drained = {"waits": 0, "pending": False}
+
+        def submit_cancel(feats):
+            drained["pending"] = True
+            worker.CANCELLED.set()
+
+        def wait_cancel():
+            drained["waits"] += 1
+            drained["pending"] = False
+            return np.full((1, 496, 961), 0.5, dtype=np.float32)
+
+        try:
+            with self.assertRaises(InterruptedError):
+                worker.separate_with_module(samples, sep_mod, sync_infer, submit=submit_cancel, wait=wait_cancel)
+        finally:
+            worker.CANCELLED.clear()
+        self.assertEqual(drained["waits"], 1)
+        self.assertFalse(drained["pending"])
+
+    def test_run_silero_vad_preallocated_buffers_preserve_state_and_no_aliasing(self):
+        import sys
+        import tempfile
+        import types
+        from unittest.mock import patch
+
+        seen = []
+
+        class FakeReq:
+            def infer(self, inputs, share_outputs=False):
+                self.assert_non_alias = inputs["state"]
+                seen.append((inputs["input"].copy(), inputs["state"].copy(), share_outputs))
+                nxt = np.full((2, 1, 128), float(len(seen)), dtype=np.float32)
+                return {"prob": np.array([[0.25 * len(seen)]], dtype=np.float32), "state": nxt}
+
+        class FakeCompiled:
+            def output(self, idx):
+                return "prob" if idx == 0 else "state"
+
+            def create_infer_request(self):
+                return FakeReq()
+
+        fake_ov = types.SimpleNamespace(Core=lambda: types.SimpleNamespace(compile_model=lambda *a, **k: FakeCompiled()))
+        with tempfile.TemporaryDirectory() as tmp:
+            model_path = Path(tmp) / "vad.onnx"
+            model_path.write_bytes(b"ok")
+            samples = np.arange(700, dtype=np.float32) / 700.0
+            with patch.dict(sys.modules, {"openvino": fake_ov}):
+                vad = worker.run_silero_vad(samples, model_path, 10)
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(flag for _, _, flag in seen))
+        # Second chunk receives exact trailing 64 samples of chunk 0 and prior state 1.0.
+        np.testing.assert_allclose(seen[1][0][0, :64], samples[512 - 64 : 512])
+        np.testing.assert_allclose(seen[1][0][0, 64 : 64 + 188], samples[512:])
+        np.testing.assert_allclose(seen[1][0][0, 64 + 188 :], 0.0)
+        np.testing.assert_allclose(seen[1][1], 1.0)
+        self.assertEqual(vad.shape, (10,))
 
 
 if __name__ == "__main__":

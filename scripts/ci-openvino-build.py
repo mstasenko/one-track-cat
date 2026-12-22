@@ -191,8 +191,8 @@ def _build(mode: str, index: int, paths: dict[str, Path], output: Path | None) -
             raise BuildError(f"plugin output must not be inside CI build inputs: {output}")
     gpu.DEFAULT_SOURCE = paths["source"]
     source, _ = gpu._ensure_source(None)
-    state, submodules = gpu._source_state(source)
-    staged = gpu._prepare_source(source, paths["build"], state)
+    submodules = gpu._source_state(source)
+    staged = gpu._prepare_source(source, paths["build"])
     env, flags = _configure(staged, paths["sdk"], paths)
     cmake = paths["build"] / "cmake"
     graph = _run(["ninja", "-C", str(cmake), "-t", "graph",
@@ -212,8 +212,7 @@ def _build(mode: str, index: int, paths: dict[str, Path], output: Path | None) -
         gpu._regular(plugin, "generated GPU plugin")
         gpu._set_rpath(plugin)
         rpaths, needed = gpu._publish(plugin, output)
-        details = {"mode": "source", "source": {"patchState": state,
-            "patchMaterializedInBuildTree": True, "submodules": submodules},
+        details = {"mode": "source", "source": {"pristine": True, "submodules": submodules},
             "buildFlags": [flag.replace(str(staged), "<staged-source>").replace(
                 str(paths["sdk"]), "<sdk-root>") for flag in flags] +
             [f"CMAKE_BUILD_PARALLEL_LEVEL={JOBS}"], "sdkCore": core,

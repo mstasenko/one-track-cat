@@ -28,10 +28,10 @@ msgpack==1.2.3
 narwhals==2.27.1
 numba==0.68.0
 numpy==2.5.4
-openvino==2026.4.1
-openvino-genai==2026.4.1.0
+openvino==2026.5.1
+openvino-genai==2026.5.1.0
 openvino-telemetry==2025.2.0
-openvino-tokenizers==2026.4.1.0
+openvino-tokenizers==2026.5.1.0
 packaging==26.3
 pip==25.1.1
 platformdirs==4.13.5

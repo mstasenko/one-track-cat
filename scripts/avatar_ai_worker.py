@@ -90,6 +90,7 @@ def run_silero_vad(samples, model_path, total_frames):
     infer_req = compiled.create_infer_request()
     state = np.zeros((2, 1, 128), dtype=np.float32)
     context = np.zeros((1, 64), dtype=np.float32)
+    window = np.empty((1, 576), dtype=np.float32)
     out_prob = compiled.output(0)
     out_state = compiled.output(1)
     chunk_probs = []
@@ -98,14 +99,18 @@ def run_silero_vad(samples, model_path, total_frames):
         if CANCELLED.is_set():
             raise InterruptedError("Avatar AI analysis cancelled")
         chunk = samples[offset : offset + 512]
+        window[:, :64] = context
         if chunk.size < 512:
-            chunk = np.pad(chunk, (0, 512 - chunk.size))
-        window = np.concatenate([context, chunk[None, :]], axis=1)
-        out = infer_req.infer({"input": window, "state": state})
+            window[0, 64 : 64 + chunk.size] = chunk
+            window[0, 64 + chunk.size :] = 0.0
+        else:
+            window[0, 64:] = chunk
+        out = infer_req.infer({"input": window, "state": state}, share_outputs=True)
         chunk_probs.append(float(out[out_prob][0, 0]))
         chunk_times.append((offset + 256) / SAMPLE_RATE)
-        state = out[out_state]
-        context = window[:, -64:]
+        # Copy out of request-owned output buffers so input and state never alias.
+        np.copyto(state, out[out_state])
+        np.copyto(context, window[:, -64:])
     if chunk_probs:
         grid = np.arange(total_frames, dtype=np.float32) / FRAME_RATE
         vad = np.interp(grid, chunk_times, chunk_probs).astype(np.float32)
@@ -209,6 +214,7 @@ def run_ctc_windows(samples, infer_fn, vocab, total_frames, fixed_samples=0):
     dur_s = samples.size / SAMPLE_RATE
     all_t, all_seal, all_open, all_spread, all_round = [], [], [], [], []
     words = []
+    zero_logits = {}
     core_start = 0.0
     while core_start < dur_s - 1e-4:
         if CANCELLED.is_set():
@@ -226,7 +232,13 @@ def run_ctc_windows(samples, infer_fn, vocab, total_frames, fixed_samples=0):
                 win_dur_s = fixed_samples / SAMPLE_RATE
             else:
                 win_dur_s = seg.size / SAMPLE_RATE
-            logits = infer_fn(norm[None, :])
+            if not np.any(norm):
+                zkey = norm.shape
+                if zkey not in zero_logits:
+                    zero_logits[zkey] = np.array(infer_fn(norm[None, :]), copy=True)
+                logits = zero_logits[zkey]
+            else:
+                logits = infer_fn(norm[None, :])
             t_v, s_v, o_v, sp_v, r_v, w_v = decode_ctc_window(
                 logits, win_start, win_dur_s, core_start, core_end, tables
             )
@@ -303,7 +315,19 @@ def run_ser_windows(samples, vad, infer_fn, id2label, total_frames, fixed_sample
     return hap, ang, sad
 
 
-def separate_with_module(samples, mod, infer):
+def _make_infer_fn(compiled):
+    if hasattr(compiled, "create_infer_request"):
+        req = compiled.create_infer_request()
+
+        def infer(batch):
+            req.infer({0: batch})
+            return req.get_output_tensor(0).data[0]
+
+        return infer
+    return lambda batch: compiled([batch])[0][0]
+
+
+def separate_with_module(samples, mod, infer, *, submit=None, wait=None):
     """Run MossFormer2 chunked feature->mask->ISTFT separation at 48 kHz and downsample to 16 kHz."""
     from scipy.signal import resample_poly
 
@@ -314,24 +338,64 @@ def separate_with_module(samples, mod, infer):
     window /= max(float(window.max()), 1e-6)
     out = np.zeros(up_48k.size, dtype=np.float32)
     weight = np.zeros(up_48k.size, dtype=np.float32)
-    for offset in range(0, up_48k.size, stride):
-        if CANCELLED.is_set():
-            raise InterruptedError("Avatar AI analysis cancelled")
-        seg = up_48k[offset : offset + chunk_len]
-        count = seg.size
-        padded = np.pad(seg, (0, chunk_len - count)) if count < chunk_len else seg
-        if not np.any(padded):
+    use_async = submit is not None and wait is not None
+    in_flight = None
+
+    def retire(item):
+        item_offset, item_count, item_padded, item_mask = item
+        if item_mask is None:
             est = np.zeros(chunk_len, dtype=np.float32)
         else:
+            if item_mask.ndim == 3:
+                item_mask = item_mask[0]
+            est = mod.masked_audio(item_padded[:, None], item_mask)[:, 0]
+        valid = est[:item_count]
+        w = window[:item_count]
+        out[item_offset : item_offset + item_count] += valid * w
+        weight[item_offset : item_offset + item_count] += w
+
+    try:
+        for offset in range(0, up_48k.size, stride):
+            if CANCELLED.is_set():
+                raise InterruptedError("Avatar AI analysis cancelled")
+            seg = up_48k[offset : offset + chunk_len]
+            count = seg.size
+            padded = np.pad(seg, (0, chunk_len - count)) if count < chunk_len else seg
+            if not use_async:
+                if not np.any(padded):
+                    retire((offset, count, padded, None))
+                else:
+                    feats = mod.features(padded)
+                    retire((offset, count, padded, np.asarray(infer(feats), dtype=np.float32)))
+                continue
+            if not np.any(padded):
+                if in_flight is not None:
+                    prev_offset, prev_count, prev_padded = in_flight
+                    in_flight = None
+                    retire((prev_offset, prev_count, prev_padded, np.array(wait(), dtype=np.float32, copy=True)))
+                retire((offset, count, padded, None))
+                continue
             feats = mod.features(padded)
-            mask = np.asarray(infer(feats), dtype=np.float32)
-            if mask.ndim == 3:
-                mask = mask[0]
-            est = mod.masked_audio(padded[:, None], mask)[:, 0]
-        valid = est[:count]
-        w = window[:count]
-        out[offset : offset + count] += valid * w
-        weight[offset : offset + count] += w
+            if in_flight is not None:
+                prev_offset, prev_count, prev_padded = in_flight
+                in_flight = None
+                prev_mask = np.array(wait(), dtype=np.float32, copy=True)
+                submit(feats)
+                in_flight = (offset, count, padded)
+                retire((prev_offset, prev_count, prev_padded, prev_mask))
+            else:
+                submit(feats)
+                in_flight = (offset, count, padded)
+        if in_flight is not None:
+            prev_offset, prev_count, prev_padded = in_flight
+            in_flight = None
+            retire((prev_offset, prev_count, prev_padded, np.array(wait(), dtype=np.float32, copy=True)))
+    finally:
+        if in_flight is not None and wait is not None:
+            try:
+                wait()
+            except Exception:
+                pass
     cleaned_48k = out / np.maximum(weight, 1e-4)
     return resample_poly(cleaned_48k, 1, 3).astype(np.float32)[: samples.size]
 
@@ -355,7 +419,21 @@ def maybe_separate_speech(samples, separator_xml, pack_dir, device="CPU", cache_
         ov.Core(), separator_xml, device, gpu_precision="f32", cache_dir=cache_dir
     )
     try:
-        cleaned_16k = separate_with_module(samples, mod, lambda feats: compiled([feats])[0])
+        if hasattr(compiled, "create_infer_request"):
+            infer_request = compiled.create_infer_request()
+
+            def submit(value):
+                infer_request.start_async({0: value})
+
+            def wait():
+                infer_request.wait()
+                return infer_request.get_output_tensor(0).data
+
+            cleaned_16k = separate_with_module(
+                samples, mod, lambda feats: compiled([feats])[0], submit=submit, wait=wait
+            )
+        else:
+            cleaned_16k = separate_with_module(samples, mod, lambda feats: compiled([feats])[0])
     finally:
         del compiled
         gc.collect()
@@ -404,7 +482,7 @@ def analyze_request(request, args, device="CPU"):
     )
     try:
         seal, open_c, spread, round_c, words = run_ctc_windows(
-            samples, lambda batch: ctc_model([batch])[0][0], vocab, total_frames, ctc_samples if ctc_gpu else 0
+            samples, _make_infer_fn(ctc_model), vocab, total_frames, ctc_samples if ctc_gpu else 0
         )
     finally:
         del ctc_model
@@ -426,7 +504,7 @@ def analyze_request(request, args, device="CPU"):
         )
         try:
             hap, ang, sad = run_ser_windows(
-                samples, vad, lambda batch: ser_model([batch])[0][0], id2label, total_frames, ser_samples if ser_gpu else 0
+                samples, vad, _make_infer_fn(ser_model), id2label, total_frames, ser_samples if ser_gpu else 0
             )
         finally:
             del ser_model

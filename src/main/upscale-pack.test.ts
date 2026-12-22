@@ -54,7 +54,7 @@ function testManifest(mode: 'turbo' | 'base' = 'turbo') {
 async function createPack(root: string, runtime: Record<string, unknown> = {
   format: 2,
   model: 'flashvsr-plus-rife-v4.25-v5',
-  openvino: '2026.5.0-23457-7d81aad55a5',
+  openvino: '2026.5.1-23908-ab249a03430',
   modes: ['turbo', 'base']
 }): Promise<string> {
   const packDirectory = join(root, 'upscale-pack')
@@ -214,7 +214,7 @@ describe('FlashVSR+ Upscale pack discovery', () => {
   it.each(['v2', 'v3', 'v4'])('rejects the older %s worker without current geometry/attention support', async (version) => {
     const pack = await createPack(directory, {
       format: 2, model: `flashvsr-plus-rife-v4.25-${version}`,
-      openvino: '2026.5.0-23457-7d81aad55a5', modes: ['turbo', 'base']
+      openvino: '2026.5.1-23908-ab249a03430', modes: ['turbo', 'base']
     })
     const status = await upscalePackStatus({ directory: pack })
     expect(status.available).toBe(false)

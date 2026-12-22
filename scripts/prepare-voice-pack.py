@@ -22,10 +22,10 @@ CHUNK = 1024 * 1024
 MAX_DOWNLOAD = 128 * 1024 * 1024
 FILES = {
     "voxcpm2_tts_helper.py": {
-        "url": "https://raw.githubusercontent.com/openvinotoolkit/openvino_notebooks/"
-        "9e942df1f80bcf4e60154f78f20fafd728fc127e/notebooks/voxcpm2-tts/voxcpm2_tts_helper.py",
-        "sha256": "942455d80931f5cc2b69fc37d4a0de39bf0d38fb6b0719398d05809ddc4b21af",
-        "bytes": 51687,
+        "url": "https://raw.githubusercontent.com/mstasenko/openvino_notebooks/"
+        "c72ca9df0fe02414b9cc9ef3857bb1b3acc2fead/notebooks/voxcpm2-tts/voxcpm2_tts_helper.py",
+        "sha256": "8dcaf5e9964f876921d24362fea2e2db7117a6facfcaa2c0082cc4600d2d243f",
+        "bytes": 64979,
     },
     "VoxCPM/LICENSE": {
         "url": "https://raw.githubusercontent.com/OpenBMB/VoxCPM/"

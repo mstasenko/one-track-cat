@@ -19,7 +19,7 @@ Sources and conversion provenance:
 
 - https://huggingface.co/openbmb/VoxCPM2/tree/32279effe8c19989596f05d353d1447f51d9e915
 - https://huggingface.co/alibabasglab/MossFormer2_SE_48K/tree/eff8c97925c8bec812af707814b3e5d777fd4503
-- https://github.com/openvinotoolkit/openvino_notebooks/tree/9e942df1f80bcf4e60154f78f20fafd728fc127e
+- https://github.com/mstasenko/openvino_notebooks/tree/c72ca9df0fe02414b9cc9ef3857bb1b3acc2fead
 - https://github.com/modelscope/ClearerVoice-Studio/tree/6b3774dc79c46ae8bed2a4fa5f706f0ac8c75c61
 
 The converted graphs are supported by the corresponding OTC voice runtime.

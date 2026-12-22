@@ -24,7 +24,7 @@ for (const name of ['torch', 'nncf', 'transformers', 'vllm']) {
   if (await access(join(packages, name)).then(() => true, () => false)) throw new Error(`Build environment contains ${name}`)
 }
 const helper = join(cache, 'voxcpm2_tts_helper.py')
-if (createHash('sha256').update(await readFile(helper)).digest('hex') !== '942455d80931f5cc2b69fc37d4a0de39bf0d38fb6b0719398d05809ddc4b21af') {
+if (createHash('sha256').update(await readFile(helper)).digest('hex') !== '8dcaf5e9964f876921d24362fea2e2db7117a6facfcaa2c0082cc4600d2d243f') {
   throw new Error('VoxCPM adapter does not match the reviewed revision')
 }
 await mkdir(output) // Refuse to merge into a stale or occupied build.
@@ -52,7 +52,7 @@ await writeFile(join(runtime, 'bin/python._pth'), [
   '../..', `../lib/python${layout.version}`, `../lib/python${layout.version}/lib-dynload`,
   `../lib/python${layout.version}/site-packages`, 'import site', ''
 ].join('\n'))
-for (const name of ['narration_worker.py', 'narration_separator.py', 'narration_voice.py', 'narration_vad.py']) {
+for (const name of ['narration_worker.py', 'narration_separator.py', 'narration_voice.py', 'narration_vad.py', 'avatar_speaker.py', 'avatar_ov_gpu.py']) {
   await copyFile(join('scripts', name), join(pack, name))
 }
 await copyFile(helper, join(pack, 'voxcpm2_tts_helper.py'))

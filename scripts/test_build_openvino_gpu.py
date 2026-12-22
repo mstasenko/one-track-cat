@@ -29,25 +29,7 @@ SPEC.loader.exec_module(recipe)
 
 
 def fixture_original_from_patch() -> str:
-    """Create a tiny old-file fixture from the reviewed unified diff."""
-    lines = recipe.PATCH_PATH.read_text(encoding="utf-8").splitlines()
-    original: list[str] = []
-    index = 0
-    while index < len(lines):
-        match = re.match(r"@@ -(\d+),(\d+) \+\d+,\d+ @@", lines[index])
-        if not match:
-            index += 1
-            continue
-        start = int(match.group(1))
-        index += 1
-        while len(original) < start - 1:
-            original.append(f"fixture filler line {len(original) + 1}\n")
-        while index < len(lines) and not lines[index].startswith("@@"):
-            line = lines[index]
-            if line.startswith((" ", "-")):
-                original.append(line[1:] + "\n")
-            index += 1
-    return "".join(original)
+    return ""
 
 
 class OpenVinoGpuRecipeTests(unittest.TestCase):
@@ -62,15 +44,6 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
         # OpenCL development files select the pinned ICD-loader fallback.
         self.assertIn("thirdparty/xbyak", recipe.REQUIRED_SUBMODULES)
         self.assertIn("thirdparty/ocl/icd_loader", recipe.REQUIRED_SUBMODULES)
-
-    def test_patch_is_reviewed_and_has_no_research_path(self):
-        patch = recipe.PATCH_PATH.read_text(encoding="utf-8")
-        self.assertEqual(
-            hashlib.sha256(patch.encode()).hexdigest(),
-            "2db5e19d91a111fe8d9803db7ad9eddc9a1a2957dc6d75e179ff47d74839e7c1",
-        )
-        self.assertIn(recipe.PATCH_TARGET, patch)
-        self.assertNotIn("/cache/one-track-cat/", patch)
 
     def test_source_state_accepts_pristine_fixture(self):
         with tempfile.TemporaryDirectory(prefix="openvino-source-fixture-") as directory:
@@ -92,33 +65,8 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
                 raise AssertionError(command)
 
             with mock.patch.object(recipe, "_git", side_effect=fake_git):
-                state, submodules = recipe._source_state(source)
-            self.assertEqual(state, "pristine")
+                submodules = recipe._source_state(source)
             self.assertEqual(set(submodules), set(recipe.REQUIRED_SUBMODULES))
-
-    def test_source_state_accepts_exact_existing_patch(self):
-        with tempfile.TemporaryDirectory(prefix="openvino-patched-fixture-") as directory:
-            source = Path(directory)
-            for relative in recipe.REQUIRED_SUBMODULES:
-                (source / relative).mkdir(parents=True)
-            patch = recipe.PATCH_PATH.read_text(encoding="utf-8")
-
-            def fake_git(path, *arguments, capture=True):
-                command = tuple(arguments)
-                if command == ("rev-parse", "HEAD"):
-                    return recipe.SOURCE_COMMIT + "\n" if path == source else "deadbeef\n"
-                if command[:3] == ("-c", "diff.external=", "diff"):
-                    return patch
-                if command[:2] == ("status", "--porcelain=v1"):
-                    return " M " + recipe.PATCH_TARGET + "\n" if path == source else ""
-                if command[:2] == ("ls-tree", "HEAD"):
-                    relative = command[-1]
-                    return f"160000 commit deadbeef {relative}\n"
-                raise AssertionError(command)
-
-            with mock.patch.object(recipe, "_git", side_effect=fake_git):
-                state, _ = recipe._source_state(source)
-            self.assertEqual(state, "already-patched")
 
     def test_source_state_rejects_unreviewed_diff(self):
         with tempfile.TemporaryDirectory(prefix="openvino-dirty-fixture-") as directory:
@@ -136,26 +84,15 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
                 with self.assertRaisesRegex(recipe.BuildError, "tracked changes"):
                     recipe._source_state(source)
 
-    def test_prepare_source_applies_patch_inside_parent_git_repo(self):
+    def test_prepare_source_copies_clean_checkout_without_patching(self):
         with tempfile.TemporaryDirectory(prefix="openvino-stage-fixture-") as directory:
             root = Path(directory)
-            subprocess.run(["git", "-c", "init.defaultBranch=fixture", "init", "--quiet", str(root)],
-                           check=True)
             source = root / "checkout"
-            target = source / recipe.PATCH_TARGET
-            target.parent.mkdir(parents=True)
-            target.write_text(fixture_original_from_patch(), encoding="utf-8")
-
-            run = recipe._run
-            def capture_run(command, **kwargs):
-                return run(command, **{**kwargs, "capture": True})
-            with mock.patch.object(recipe, "_run", side_effect=capture_run):
-                staged = recipe._prepare_source(source, root / "build", "pristine")
-            staged_target = staged / recipe.PATCH_TARGET
-            self.assertTrue(staged_target.is_file())
-            self.assertEqual(recipe._sha256(staged_target),
-                             "b3b90ea414fbab1e4fdf1e26931ddc3a7023d7ea70f06c5b91cc85ac59d49cc8")
-            self.assertIn("get_reorder_memory_descs", staged_target.read_text(encoding="utf-8"))
+            marker = source / "src/plugin.cpp"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("clean fork source\n", encoding="utf-8")
+            staged = recipe._prepare_source(source, root / "build")
+            self.assertEqual((staged / "src/plugin.cpp").read_text(encoding="utf-8"), "clean fork source\n")
 
     def test_fetch_uses_exact_commit_and_required_submodules(self):
         with tempfile.TemporaryDirectory(prefix="openvino-fetch-fixture-") as directory:
@@ -214,7 +151,7 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
                     mock.patch.object(recipe, "_run") as run:
                 with self.assertRaisesRegex(recipe.BuildError, "SDK OpenVINO core"):
                     recipe._build(Path(directory) / "source", Path(directory) / "build",
-                                  Path(directory) / "out.so", sdk, "pristine", {}, 1, runtime)
+                                  Path(directory) / "out.so", sdk, {}, 1, runtime)
             prepare.assert_not_called()
             cmake_flags.assert_not_called()
             run.assert_not_called()
@@ -247,7 +184,7 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
                     mock.patch.object(recipe, "_run", side_effect=fake_run), \
                     mock.patch.object(recipe, "_set_rpath"), \
                     mock.patch.object(recipe, "_publish", return_value=(["$ORIGIN"], [])):
-                details = recipe._build(root / "source", build, output, sdk, "pristine", {}, 1, runtime)
+                details = recipe._build(root / "source", build, output, sdk, {}, 1, runtime)
 
             self.assertEqual(details["sdkCore"], {
                 "name": recipe.SDK_CORE_NAME,
@@ -258,7 +195,7 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
             output.write_bytes(b"published artifact")
             runtime_metadata = {
                 "version": recipe.CI_BUILD_NUMBER,
-                "wheelVersion": "2026.5.0.dev20261014",
+                "wheelVersion": "2026.5.1",
                 "artifact": "openvino.whl",
                 "artifactSha256": "a" * 64,
             }
@@ -280,7 +217,7 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
 
     def test_readelf_contract_accepts_only_origin_runpath(self):
         dynamic = (
-            " 0x0000000000000001 (NEEDED)             Shared library: [libopenvino.so.2650]\n"
+            " 0x0000000000000001 (NEEDED)             Shared library: [libopenvino.so.2651]\n"
             " 0x000000000000001d (RUNPATH)            Library runpath: [$ORIGIN]"
         )
         header = "  Type:                              DYN (Shared object file)"
@@ -291,7 +228,7 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
                     mock.patch.object(recipe, "_output", side_effect=[dynamic, header]):
                 _, rpaths, needed = recipe._readelf_dynamic(path)
             self.assertEqual(rpaths, ["$ORIGIN"])
-            self.assertEqual(needed, ["libopenvino.so.2650"])
+            self.assertEqual(needed, ["libopenvino.so.2651"])
 
     def test_relocation_requires_historical_pin_and_records_input(self):
         with tempfile.TemporaryDirectory(prefix="openvino-relocate-fixture-") as directory:
@@ -317,17 +254,18 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
             output.write_bytes(b"artifact")
             runtime = {
                 "version": recipe.CI_BUILD_NUMBER,
-                "wheelVersion": "2026.5.0.dev20261014",
+                "wheelVersion": "2026.5.1",
                 "artifact": "openvino.whl",
                 "artifactSha256": "a" * 64,
             }
             with mock.patch.object(recipe, "_version", return_value="fixture-tool"):
-                receipt = recipe._receipt(output, {"source": {"patchState": "fixture"}}, runtime)
+                receipt = recipe._receipt(output, {"source": {"pristine": True}}, runtime)
             self.assertEqual(receipt["artifact"]["bytes"], len(b"artifact"))
             self.assertEqual(receipt["artifact"]["sha256"], hashlib.sha256(b"artifact").hexdigest())
             self.assertEqual(receipt["runtimeWheel"]["sha256"], "a" * 64)
+            self.assertEqual(receipt["sourceUrl"], recipe.SOURCE_URL)
             self.assertEqual(receipt["sourceRevision"], recipe.SOURCE_COMMIT)
-            self.assertEqual(receipt["patchSha256"], recipe.PATCH_SHA256)
+            self.assertNotIn("patchSha256", receipt)
 
     def test_jobs_parser_defaults_validates_bounds_and_rejects_before_build(self):
         with mock.patch.dict(recipe.os.environ, {}, clear=True):
@@ -371,7 +309,7 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
                     mock.patch.object(recipe, "_set_rpath"), \
                     mock.patch.object(recipe, "_regular"), \
                     mock.patch.object(recipe, "_publish", return_value=(["$ORIGIN"], [])):
-                details = recipe._build(source, build, output, None, "pristine", {"fixture": "deadbeef"}, 4)
+                details = recipe._build(source, build, output, None, {"fixture": "deadbeef"}, 4)
 
             self.assertEqual(details["jobs"], 4)
             self.assertIn("CMAKE_BUILD_PARALLEL_LEVEL=4", details["buildFlags"])
@@ -382,7 +320,7 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
             output.write_bytes(b"artifact")
             runtime = {
                 "version": recipe.CI_BUILD_NUMBER,
-                "wheelVersion": "2026.5.0.dev20261014",
+                "wheelVersion": "2026.5.1",
                 "artifact": "openvino.whl",
                 "artifactSha256": "a" * 64,
             }
@@ -419,18 +357,18 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
                 'extern "C" int otc_core_value() { return 7; }\n', encoding="utf-8")
             sdk = root / "sdk"
             sdk.mkdir()
-            sdk_core = sdk / "libopenvino.so.2650"
+            sdk_core = sdk / "libopenvino.so.2651"
             compiler = shutil.which(os.environ.get("CXX", "c++")) or shutil.which("c++")
             self.assertIsNotNone(compiler)
             compile_sdk = subprocess.run(
-                [compiler, "-shared", "-fPIC", "-Wl,-soname,libopenvino.so.2650",
+                [compiler, "-shared", "-fPIC", "-Wl,-soname,libopenvino.so.2651",
                  "-o", str(sdk_core), str(sdk_source)],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if compile_sdk.returncode:
                 self.fail(f"SDK fixture compiler failed:\n{compile_sdk.stdout}")
             (sdk / "openvino/cmake").mkdir(parents=True)
             (sdk / "openvino/libs").mkdir(parents=True)
-            shutil.copy2(sdk_core, sdk / "openvino/libs/libopenvino.so.2650")
+            shutil.copy2(sdk_core, sdk / "openvino/libs/libopenvino.so.2651")
             (source / "CMakeLists.txt").write_text(textwrap.dedent("""
                 cmake_minimum_required(VERSION 3.26)
                 project(OpenVINO LANGUAGES CXX)
@@ -460,7 +398,7 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
             configure = subprocess.run(
                 ["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
                  f"-DCMAKE_PROJECT_INCLUDE={hook}",
-                 f"-DOTC_OPENVINO_RUNTIME={sdk / 'openvino/libs/libopenvino.so.2650'}"],
+                 f"-DOTC_OPENVINO_RUNTIME={sdk / 'openvino/libs/libopenvino.so.2651'}"],
                 check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if configure.returncode:
                 self.fail(f"SDK hook fixture configure failed:\n{configure.stdout}")
@@ -470,7 +408,7 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
             if built.returncode:
                 self.fail(f"SDK hook fixture build failed:\n{built.stdout}")
             self.assertFalse((build / "libopenvino.so").exists())
-            core_handle = ctypes.CDLL(str(sdk / "openvino/libs/libopenvino.so.2650"),
+            core_handle = ctypes.CDLL(str(sdk / "openvino/libs/libopenvino.so.2651"),
                                       mode=ctypes.RTLD_GLOBAL)
             self.assertIsNotNone(core_handle)
             plugin = ctypes.CDLL(str(build / "libplugin.so"))

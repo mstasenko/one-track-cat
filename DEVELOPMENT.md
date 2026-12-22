@@ -265,15 +265,16 @@ re-run the laboratory exporter. Rebuilds use unique staging and preserve previou
 generated outputs as backups. Directory/archive publication is not one atomic
 transaction, and a failed build must not be treated as a verified pack.
 
-The GPU plugin additionally needs the descriptor-import fix in
-`assets/openvino/reorder-cache.patch`, at the exact runtime source revision.
-`scripts/build-openvino-gpu.py` documents a source-build path and accepts only
-the authenticated historical binary for the relocation fast path; see
-`assets/openvino/README.txt`. A known authenticated relocatable binary is the
-local fast path (`--gpu-plugin FILE` selects only that identity). Without it,
-the recipe builds the exact source/patch against the pinned SDK, then embeds
-that output's size and SHA-256 into the worker at configuration time. Rebuilds
-need fresh qualification; bit-identical output across compilers is not assumed.
+The GPU plugin additionally needs the descriptor-import fix from the pinned
+`mstasenko/openvino` fork (`otc-2026.5.1`, commit
+`c44848bb646c44fd7dd0e5a08a8043299126a1e4`), matching the `2026.5.1` runtime
+wheel. `scripts/build-openvino-gpu.py` builds the plugin cleanly from that
+exact source revision against the pinned SDK; see `assets/openvino/README.txt`.
+When a qualified relocatable plugin is pinned in `upscale-pack-pins.mjs`,
+`--gpu-plugin FILE` selects only that identity. Without it, the recipe builds
+the pinned fork source against the pinned SDK, then embeds that output's size
+and SHA-256 into the worker at configuration time. Rebuilds need fresh
+qualification; bit-identical output across compilers is not assumed.
 The native cache authenticates the library actually loaded, not a writable
 runtime manifest or just its ABI version. `otc-upscale.bin --verify-runtime
 FILE` checks that compiled-in identity without creating an OpenVINO Core or

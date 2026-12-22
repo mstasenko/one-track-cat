@@ -44,7 +44,7 @@ export interface UpscaleModelDownloadOptions extends UpscalePackOptions {
 const modelManifestName = 'sources.json'
 const flashModelId = 'flashvsr-plus'
 const flashRuntimeModel = 'flashvsr-plus-rife-v4.25-v5'
-const flashRuntimeOpenvino = '2026.5.0-23457-7d81aad55a5'
+const flashRuntimeOpenvino = '2026.5.1-23908-ab249a03430'
 const flashModes = ['turbo', 'base'] as const
 const missingPackMessage = 'Upscaling requires the optional OneTrackCat FlashVSR+ pack. Extract otc-upscale-pack.zip beside the AppImage. In development, place its upscale-pack folder in dist/upscale-pack.'
 const invalidDownloadManifestMessage = 'The optional Upscale pack lacks a valid FlashVSR+ model source catalog.'

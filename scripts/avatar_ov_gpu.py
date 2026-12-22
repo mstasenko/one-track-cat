@@ -6,12 +6,31 @@ import stat
 import sys
 
 
-def preload_opencl():
-    """Scope OpenCL to Intel's ICD and prefer system ocl-icd over CUDA's stub."""
+def _intel_icd_library(icd_path="/etc/OpenCL/vendors/intel.icd"):
+    """Return the first non-empty ICD library path from intel.icd if it is a regular file."""
+    try:
+        st = os.lstat(icd_path)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with open(icd_path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                candidate = line.strip()
+                if candidate:
+                    return candidate
+    except OSError:
+        pass
+    return None
+
+
+def preload_opencl(icd_path="/etc/OpenCL/vendors/intel.icd"):
+    """Scope OpenCL to Intel's ICD on both ocl-icd and Khronos loaders and prefer system ocl-icd."""
     if sys.platform != "linux":
         return
-    os.environ["OCL_ICD_VENDORS"] = "/etc/OpenCL/vendors/intel.icd"
+    os.environ["OCL_ICD_VENDORS"] = icd_path
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    icd_lib = _intel_icd_library(icd_path)
+    if icd_lib:
+        os.environ["OCL_ICD_FILENAMES"] = icd_lib
     for path in ("/usr/lib/x86_64-linux-gnu/libOpenCL.so.1", "/usr/lib64/libOpenCL.so.1"):
         if os.path.isfile(path):
             try:
@@ -38,26 +57,35 @@ def select_device(core, force_cpu=False):
     return "CPU"
 
 
-def ov_cache_dir(models_dir):
-    """Return a private OpenVINO blob cache owned by the current effective UID."""
+def _ensure_private_dirs(base_parent, parts, euid):
+    """Verify base_parent is a non-symlink dir, then create/verify 0700 subdirs owned by euid."""
+    parent_st = os.lstat(base_parent)
+    if not stat.S_ISDIR(parent_st.st_mode):
+        return None
+    current = Path(base_parent)
+    for part in parts:
+        if not part or part in (".", "..") or "/" in part or "\\" in part:
+            return None
+        current = current / part
+        if current.is_symlink():
+            return None
+        current.mkdir(exist_ok=True, mode=0o700)
+        st = os.lstat(current)
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        if euid is not None and (st.st_uid != euid or (st.st_mode & 0o077) != 0):
+            return None
+    return str(current)
+
+
+def ov_cache_dir(models_dir, *, root_cache_base=Path("/var/cache/one-track-cat/ov-cache")):
+    """Return a private 0700 OpenVINO blob cache owned by the current effective UID."""
     try:
         euid = os.geteuid() if hasattr(os, "geteuid") else None
         if euid == 0:
-            parent = Path.home() / ".cache"
-            base = parent / "otc-avatar-ov"
-        else:
-            parent = Path(models_dir)
-            base = parent / "ov-cache"
-        for ancestor in (parent, base):
-            if ancestor.is_symlink():
-                return None
-        base.mkdir(parents=True, exist_ok=True, mode=0o700)
-        st = os.lstat(base)
-        if not stat.S_ISDIR(st.st_mode):
-            return None
-        if euid is not None and (st.st_uid != euid or (st.st_mode & 0o022) != 0):
-            return None
-        return str(base)
+            base = Path(root_cache_base)
+            return _ensure_private_dirs(base.parent.parent, (base.parent.name, base.name, "avatar"), euid)
+        return _ensure_private_dirs(Path(models_dir), ("ov-cache",), euid)
     except OSError:
         return None
 

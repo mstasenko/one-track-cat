@@ -22,10 +22,7 @@ spec.loader.exec_module(recipe)
 class FlashPackRecipeTests(unittest.TestCase):
     def test_cache_runtime_cmake_policy_and_known_pin_registry_match_release(self):
         pins = recipe.node_pins()
-        plugin = pins['gpuPluginPin']
-        self.assertEqual(plugin, {
-            'bytes': 44933800,
-            'sha256': '10fd499296809c69a165e403a09fd2bd9bcdc6823c34e252c48e1295d2daab48'})
+        self.assertIsNone(pins['gpuPluginPin'])
         self.assertEqual(pins['gpuPluginPath'], 'lib/libopenvino_intel_gpu_plugin.so')
         self.assertNotIn(pins['gpuPluginPath'], pins['payloadPins'])
         cmake = (recipe.ROOT / 'native/upscale/CMakeLists.txt').read_text()
@@ -104,9 +101,9 @@ class FlashPackRecipeTests(unittest.TestCase):
             wheel = root / 'sdk.zip'
             with zipfile.ZipFile(wheel, 'w') as archive:
                 archive.writestr('openvino/cmake/config.cmake', 'fixture')
-                archive.writestr('openvino/libs/libopenvino.so.2650', b'fixture')
+                archive.writestr('openvino/libs/libopenvino.so.2651', b'fixture')
             recipe.extract_sdk(wheel, root / 'sdk')
-            self.assertEqual((root / 'sdk/openvino/libs/libopenvino.so.2650').read_bytes(), b'fixture')
+            self.assertEqual((root / 'sdk/openvino/libs/libopenvino.so.2651').read_bytes(), b'fixture')
             with self.assertRaisesRegex(ValueError, 'already exists'):
                 recipe.extract_sdk(wheel, root / 'sdk')
             with zipfile.ZipFile(wheel, 'w') as archive:
@@ -125,7 +122,7 @@ class FlashPackRecipeTests(unittest.TestCase):
             recipe.ROOT = root
             try:
                 with self.assertRaisesRegex(ValueError, 'known fast path'):
-                    recipe.select_gpu_plugin(None, root / 'work', root / 'sdk', pins, prepare_only=True)
+                    recipe.select_gpu_plugin(fastpath, root / 'work', root / 'sdk', pins, prepare_only=True)
             finally:
                 recipe.ROOT = old_root
 
@@ -141,13 +138,14 @@ class FlashPackRecipeTests(unittest.TestCase):
             gpu = json.loads(output.read_text(encoding='utf-8'))['gpuPlugin']
             self.assertEqual(gpu['bytes'], plugin.stat().st_size)
             self.assertEqual(gpu['sha256'], hashlib.sha256(plugin.read_bytes()).hexdigest())
+            self.assertEqual(gpu['sourceUrl'], pins['releasePins']['runtime']['gpuSourceUrl'])
             self.assertEqual(gpu['sourceRevision'], pins['releasePins']['runtime']['gpuSourceRevision'])
-            self.assertEqual(gpu['patchSha256'], pins['releasePins']['runtime']['gpuPatchSha256'])
+            self.assertNotIn('patchSha256', gpu)
             self.assertEqual(gpu['mode'], 'source')
             self.assertEqual(gpu['sdkCore'], {
                 'name': recipe.SDK_CORE_NAME, **pins['payloadPins'][recipe.SDK_CORE_MEMBER]})
 
-    def test_source_receipt_must_match_fixed_source_patch_wheel_and_output(self):
+    def test_source_receipt_must_match_fixed_source_wheel_and_output(self):
         pins = recipe.node_pins()
         runtime = pins['releasePins']['runtime']
         with tempfile.TemporaryDirectory(prefix='flash-pack-gpu-receipt-') as directory:
@@ -155,38 +153,38 @@ class FlashPackRecipeTests(unittest.TestCase):
             plugin = directory / 'gpu-plugin.so'
             plugin.write_bytes(b'fresh source plugin')
             sdk = directory / 'sdk'
-            core = sdk / 'openvino/libs/libopenvino.so.2650'
+            core = sdk / 'openvino/libs/libopenvino.so.2651'
             core.parent.mkdir(parents=True)
             core_bytes = b'authenticated SDK core'
             core.write_bytes(core_bytes)
-            pins['payloadPins']['lib/libopenvino.so.2650'] = {
+            pins['payloadPins']['lib/libopenvino.so.2651'] = {
                 'bytes': len(core_bytes), 'sha256': hashlib.sha256(core_bytes).hexdigest()}
             receipt_path = directory / 'gpu-plugin.so.buildreceipt.json'
             receipt_path.write_text(json.dumps({
                 'format': 1,
                 'artifact': {'name': plugin.name, **recipe.check(plugin)},
+                'sourceUrl': runtime['gpuSourceUrl'],
                 'sourceRevision': runtime['gpuSourceRevision'],
-                'patchSha256': runtime['gpuPatchSha256'],
                 'runtimeWheel': {
                     'runtimeVersion': runtime['version'], 'version': runtime['wheelVersion'],
                     'artifact': runtime['artifact'], 'sha256': runtime['artifactSha256']},
                 'build': {
                     'mode': 'source',
-                    'source': {'patchMaterializedInBuildTree': True},
+                    'source': {'pristine': True},
                     'sdkCore': {
-                        'name': 'libopenvino.so.2650',
+                        'name': 'libopenvino.so.2651',
                         'bytes': len(core_bytes),
                         'sha256': hashlib.sha256(core_bytes).hexdigest()}}
             }), encoding='utf-8')
             self.assertEqual(recipe._verify_source_receipt(plugin, receipt_path, pins, sdk),
                              recipe.check(plugin))
             receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
-            receipt['patchSha256'] = '0' * 64
+            receipt['sourceRevision'] = '0' * 40
             receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'source pin'):
                 recipe._verify_source_receipt(plugin, receipt_path, pins, sdk)
 
-            receipt['patchSha256'] = runtime['gpuPatchSha256']
+            receipt['sourceRevision'] = runtime['gpuSourceRevision']
             receipt['build']['sdkCore']['sha256'] = '0' * 64
             receipt_path.write_text(json.dumps(receipt), encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'consumed SDK core'):

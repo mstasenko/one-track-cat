@@ -1,4 +1,4 @@
-"""Load the reviewed upstream VoxCPM2 adapter, shared by runtime and probes."""
+"""Load the reviewed VoxCPM2 OpenVINO adapter, shared by runtime and probes."""
 import hashlib
 import importlib.util
 import sys
@@ -9,9 +9,10 @@ import numpy as np
 
 
 # The causal VAE needs five preceding four-frame patches plus the current one
-# when decoding a streaming chunk. Keep this model-specific setting beside the
-# adapter/cache instead of duplicating it in the worker.
+# when decoding a streaming chunk. Batching 16 newly predicted patches per VAE
+# call cuts decoder launches 16x while keeping bounded memory and left context.
 STREAMING_PREFIX_LEN = 6
+VAE_BLOCK_PATCHES = 16
 
 
 def cache_encoded_wav(model):
@@ -40,7 +41,7 @@ def cache_encoded_wav(model):
 
 
 def load_voxcpm_helper(path):
-    expected = "942455d80931f5cc2b69fc37d4a0de39bf0d38fb6b0719398d05809ddc4b21af"
+    expected = "8dcaf5e9964f876921d24362fea2e2db7117a6facfcaa2c0082cc4600d2d243f"
     if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
         raise ValueError("VoxCPM2 OpenVINO helper does not match the reviewed upstream revision")
     spec = importlib.util.spec_from_file_location("voxcpm2_tts_helper", path)

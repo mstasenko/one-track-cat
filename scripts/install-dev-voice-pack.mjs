@@ -7,7 +7,7 @@ const cache = resolve(process.argv[2] ?? 'dist/voice-pack-cache')
 const pack = resolve('dist/voice-pack')
 const links = {
   runtime: 'venv', separator: 'models/mossformer2-se-48k-real-reference',
-  whisper: 'models/whisper-large-v3-fp16', cleanup: 'models/qwen3.5-4b-int8', voice: 'models/voxcpm2-fp16'
+  whisper: 'models/whisper-large-v3-turbo-int8', cleanup: 'models/qwen3.5-4b-int8', voice: 'models/voxcpm2-fp16'
 }
 for (const source of Object.values(links)) await access(join(cache, source))
 await mkdir(pack, { recursive: true, mode: 0o700 })
@@ -22,7 +22,7 @@ for (const [name, source] of Object.entries(links)) {
     if (error.code !== 'EEXIST' || await readlink(join(pack, name)) !== target) throw error
   }
 }
-for (const name of ['narration_worker.py', 'narration_separator.py', 'narration_voice.py', 'narration_vad.py']) {
+for (const name of ['narration_worker.py', 'narration_separator.py', 'narration_voice.py', 'narration_vad.py', 'avatar_speaker.py', 'avatar_ov_gpu.py']) {
   await copyFile(join('scripts', name), join(pack, name))
 }
 await copyFile(join(cache, 'voxcpm2_tts_helper.py'), join(pack, 'voxcpm2_tts_helper.py'))

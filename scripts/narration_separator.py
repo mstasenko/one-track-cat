@@ -39,6 +39,29 @@ def mel_filters():
 
 MELS = mel_filters()
 HAMMING = np.hamming(WINDOW).astype(np.float32)
+NUM_FRAMES = 496
+_DEFAULT_DITHER = None
+
+
+def _default_dither():
+    global _DEFAULT_DITHER
+    if _DEFAULT_DITHER is None:
+        _DEFAULT_DITHER = np.random.default_rng(42).standard_normal(
+            (NUM_FRAMES, WINDOW), dtype=np.float32
+        )
+    return _DEFAULT_DITHER
+
+
+def _build_mask_weights():
+    weights = np.zeros(CHUNK, dtype=np.float32)
+    squared = HAMMING ** 2
+    for index in range(NUM_FRAMES):
+        start = index * HOP
+        weights[start:start + WINDOW] += squared
+    return weights
+
+
+MASK_WEIGHTS = _build_mask_weights()
 
 
 def deltas(features):
@@ -50,11 +73,13 @@ def features(samples, rng=None):
     value = frames(samples * 32768).copy()
     # Match upstream's unit dither at 16-bit PCM scale; a seeded generator makes
     # comparisons reproducible without silently changing that preprocessing.
-    rng = rng if rng is not None else np.random.default_rng(42)
-    value += rng.standard_normal(value.shape, dtype=np.float32)
+    value += _default_dither() if rng is None else rng.standard_normal(value.shape, dtype=np.float32)
     value -= value.mean(axis=-1, keepdims=True)
-    previous = np.pad(value, ((0, 0), (1, 0)), mode="edge")[:, :-1]
-    value = (value - 0.97 * previous) * HAMMING
+    previous = np.empty_like(value)
+    previous[:, 0] = value[:, 0]
+    previous[:, 1:] = value[:, :-1]
+    value -= np.float32(0.97) * previous
+    value *= HAMMING
     power = np.abs(np.fft.rfft(value, n=2048)).astype(np.float32) ** 2
     bank = np.log(np.maximum(power[:, :-1] @ MELS.T, np.finfo(np.float32).eps))
     first = deltas(bank)
@@ -64,22 +89,26 @@ def features(samples, rng=None):
 def masked_audio(samples, mask):
     if samples.ndim != 2 or samples.shape[0] != CHUNK or samples.shape[1] not in (1, 2):
         raise ValueError("Expected four seconds of mono or stereo audio")
-    if mask.shape != (496, 961) or not np.isfinite(mask).all() or not np.isfinite(samples).all():
+    if mask.shape != (NUM_FRAMES, 961) or not np.isfinite(mask).all() or not np.isfinite(samples).all():
         raise ValueError("Invalid speech mask or audio")
     result = np.zeros_like(samples, dtype=np.float32)
-    weights = np.zeros(CHUNK, dtype=np.float32)
+    span = NUM_FRAMES * HOP
     for channel in range(samples.shape[1]):
         spectrum = np.fft.rfft(frames(samples[:, channel]) * HAMMING)
-        decoded = np.fft.irfft(spectrum * mask, n=WINDOW).astype(np.float32) * HAMMING
-        for index, frame in enumerate(decoded):
-            start = index * HOP
-            result[start:start + WINDOW, channel] += frame
-            if channel == 0:
-                weights[start:start + WINDOW] += HAMMING ** 2
-    return result / weights[:, None]
+        decoded = (np.fft.irfft(spectrum * mask, n=WINDOW).astype(np.float32) * HAMMING).reshape(
+            NUM_FRAMES, 5, HOP
+        )
+        channel_out = result[:, channel]
+        # Accumulate offsets 4,3,2,1,0 so every output hop adds contributing
+        # analysis frames in strictly increasing index order (bit-exact float32).
+        for offset in (4, 3, 2, 1, 0):
+            start = offset * HOP
+            channel_out[start:start + span] += decoded[:, offset, :].reshape(-1)
+    return result / MASK_WEIGHTS[:, None]
 
 
-def separate_audio(source, speech, background, infer, progress=lambda done, total: None):
+def separate_audio(source, speech, background, infer, progress=lambda done, total: None,
+                   *, submit=None, wait=None):
     """Stream overlap-add into opened SoundFiles; working memory is clip-length independent."""
     if source.samplerate != RATE or source.channels not in (1, 2) or source.frames <= 0:
         raise ValueError("Separator input must be nonempty 48 kHz mono/stereo PCM")
@@ -91,30 +120,84 @@ def separate_audio(source, speech, background, infer, progress=lambda done, tota
     pending = np.zeros((CHUNK, source.channels), dtype=np.float32)
     weights = np.zeros(CHUNK, dtype=np.float32)
     total = source.frames
-    for start in range(0, total, STRIDE):
-        source.seek(start)
-        raw = source.read(CHUNK, dtype="float32", always_2d=True)
-        count = len(raw)
-        padded = np.pad(raw, ((0, CHUNK - count), (0, 0)))
-        if not np.isfinite(padded).all():
-            raise ValueError("Source contains nonfinite audio")
-        # Silence bypass avoids hallucinated low-level speech from dither.
-        estimate = np.zeros_like(padded) if not np.any(padded) else masked_audio(
-            padded, np.asarray(infer(features(padded.mean(axis=1))))
-        )
-        pending += estimate * window[:, None]
-        weights += window
+    source.seek(0)
+    raw_buffer = np.zeros((CHUNK, source.channels), dtype=np.float32)
+    in_flight = None
+
+    def retire(item):
+        start, count, raw_slice, padded, mask = item
+        estimate = np.zeros_like(padded) if mask is None else masked_audio(padded, mask)
+        pending[:] += estimate * window[:, None]
+        weights[:] += window
         emitted = min(STRIDE, count)
         vocal = pending[:emitted] / weights[:emitted, None]
         speech.write(vocal)
         # Derive the residual sample-for-sample at the original level, not by
         # independently normalizing two stems or adding the old mix back later.
-        background.write(raw[:emitted] - vocal)
+        background.write(raw_slice - vocal)
         pending[:overlap] = pending[STRIDE:]
         pending[overlap:] = 0
         weights[:overlap] = weights[STRIDE:]
         weights[overlap:] = 0
         progress(min(total, start + emitted), total)
+
+    try:
+        for index, start in enumerate(range(0, total, STRIDE)):
+            if index == 0:
+                chunk_data = source.read(CHUNK, dtype="float32", always_2d=True)
+                count = len(chunk_data)
+                raw_buffer[:count] = chunk_data
+                if count < CHUNK:
+                    raw_buffer[count:] = 0
+            else:
+                raw_buffer[:overlap] = raw_buffer[STRIDE:]
+                tail = source.read(STRIDE, dtype="float32", always_2d=True)
+                tail_count = len(tail)
+                raw_buffer[overlap:overlap + tail_count] = tail
+                if tail_count < STRIDE:
+                    raw_buffer[overlap + tail_count:] = 0
+                count = overlap + tail_count if overlap + tail_count <= total - start else total - start
+                if count <= 0:
+                    break
+            if not np.isfinite(raw_buffer).all():
+                raise ValueError("Source contains nonfinite audio")
+            emitted = min(STRIDE, count)
+            padded = raw_buffer.copy()
+            raw_slice = padded[:emitted]
+            # Silence bypass avoids hallucinated low-level speech from dither.
+            if not np.any(padded):
+                if in_flight is not None:
+                    prev_start, prev_count, prev_raw, prev_padded = in_flight
+                    mask = np.asarray(wait())
+                    in_flight = None
+                    retire((prev_start, prev_count, prev_raw, prev_padded, mask))
+                retire((start, count, raw_slice, padded, None))
+                continue
+            feat = features(padded.mean(axis=1))
+            if submit is not None and wait is not None:
+                if in_flight is not None:
+                    prev_start, prev_count, prev_raw, prev_padded = in_flight
+                    prev_mask = np.asarray(wait())
+                    in_flight = None
+                    submit(feat)
+                    in_flight = (start, count, raw_slice, padded)
+                    retire((prev_start, prev_count, prev_raw, prev_padded, prev_mask))
+                else:
+                    submit(feat)
+                    in_flight = (start, count, raw_slice, padded)
+            else:
+                retire((start, count, raw_slice, padded, np.asarray(infer(feat))))
+        if in_flight is not None:
+            prev_start, prev_count, prev_raw, prev_padded = in_flight
+            prev_mask = np.asarray(wait())
+            in_flight = None
+            retire((prev_start, prev_count, prev_raw, prev_padded, prev_mask))
+    finally:
+        if in_flight is not None and wait is not None:
+            try:
+                wait()
+            except Exception:
+                pass
 
 
 def main():

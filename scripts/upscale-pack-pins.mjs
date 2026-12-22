@@ -5,14 +5,14 @@
 // are derived learned values and are pinned as pack assets below.
 export const releasePins = {
   runtime: {
-    version: '2026.5.0-23457-7d81aad55a5',
-    wheelVersion: '2026.5.0.dev20261014',
-    runtimeNoticeMember: 'openvino-2026.5.0.dev20261014.dist-info/licenses/licensing/runtime-third-party-programs.txt',
-    artifact: 'openvino-2026.5.0.dev20261014-23457-cp311-cp311-manylinux_2_28_x86_64.whl',
-    artifactSha256: '1eb7d70fa7228cf50abcf73ea52d09fd0b5f53c316ae7bdfe1016bf211bf911d',
-    url: 'https://storage.openvinotoolkit.org/wheels/nightly/openvino/openvino-2026.5.0.dev20261014-23457-cp311-cp311-manylinux_2_28_x86_64.whl',
-    gpuSourceRevision: '7d81aad55a539c827049ac9628ba4f8d5abb4539',
-    gpuPatchSha256: '2db5e19d91a111fe8d9803db7ad9eddc9a1a2957dc6d75e179ff47d74839e7c1',
+    version: '2026.5.1-23908-ab249a03430',
+    wheelVersion: '2026.5.1',
+    runtimeNoticeMember: 'openvino-2026.5.1.dist-info/licenses/licensing/runtime-third-party-programs.txt',
+    artifact: 'openvino-2026.5.1-23908-cp311-cp311-manylinux_2_28_x86_64.whl',
+    artifactSha256: 'edbdf0c106b3bd6c303efb890994cb3c9e5d603c0b694aa4b5e18f7205ac99e6',
+    url: 'https://files.pythonhosted.org/packages/da/1b/00c873440a7f4ff2f5b4ea660da005d2c4965d49d37861a1b0ed766981e6/openvino-2026.5.1-23908-cp311-cp311-manylinux_2_28_x86_64.whl',
+    gpuSourceUrl: 'https://github.com/mstasenko/openvino.git',
+    gpuSourceRevision: 'c44848bb646c44fd7dd0e5a08a8043299126a1e4',
     executableCache: 'process-private-weight-descriptors-v1'
   },
   flash: {
@@ -80,13 +80,10 @@ export const flashComplementFiles = [
   'flash_decoder_phased_remote_frame_child_bf16.bin', 'empty-complement'
 ]
 
-// The only accepted cached GPU fast path.  Source-built plugins get a fresh
-// receipt and dynamic fingerprint instead; their bytes are not a release pin.
+// No cached GPU fast path is pinned yet for 2026.5.1; source-built plugins
+// get a fresh receipt and dynamic fingerprint instead.
 export const gpuPluginPath = 'lib/libopenvino_intel_gpu_plugin.so'
-export const gpuPluginPin = {
-  bytes: 44933800,
-  sha256: '10fd499296809c69a165e403a09fd2bd9bcdc6823c34e252c48e1295d2daab48'
-}
+export const gpuPluginPin = null
 
 // Exact bytes used by assembly/verification.  The runtime names are from the
 // pinned wheel; RIFE/model and attribution bytes are reviewed assets, while
@@ -94,10 +91,9 @@ export const gpuPluginPin = {
 // The GPU plugin is intentionally kept out of this table because its source
 // build may have a different, freshly authenticated fingerprint.
 export const payloadPins = {
-  'runtime-source/reorder-cache.patch': { bytes: 7161, sha256: '2db5e19d91a111fe8d9803db7ad9eddc9a1a2957dc6d75e179ff47d74839e7c1' },
-  'lib/libopenvino.so.2650': { bytes: 20726065, sha256: '2bd85cbaa908edb55944fe232fc300523cb8f2eb09593917ea14c5550ebb4c0a' },
-  'lib/libopenvino_ir_frontend.so.2650': { bytes: 648529, sha256: '7d11439b876803bdeda175088164d7066324f5048e53d03ab8a0c5ed4283f316' },
-  'lib/libopenvino_intel_cpu_plugin.so': { bytes: 63770033, sha256: 'd9228361a5cc224734b18a788bcfedd7d49606fa92aa88719119f481d36a23cb' },
+  'lib/libopenvino.so.2651': { bytes: 21222257, sha256: '7c32343688a46f35e9b21ce2e5d5c9cce204a34c977f283b7f4dc059a0b18d33' },
+  'lib/libopenvino_ir_frontend.so.2651': { bytes: 640353, sha256: '5bab4e0efe4eb87c885108da65b794a1c345d1357c10401db5d531ba66264d6d' },
+  'lib/libopenvino_intel_cpu_plugin.so': { bytes: 66521233, sha256: '89986183ada4a0c68fadef464e09d81b4de34b1b6040c10e76dea16d9444a008' },
   'lib/plugins.xml': { bytes: 172, sha256: '88406eb6e5a16c4aee998b61343c6b56e6d09bb6ece2de12ac190452c661cf9b' },
   'lib/libtbb.so.12': { bytes: 369313, sha256: 'ac9518497a4f2cb6729792730f145ee58367316031511923fef263c9ac81ca61' },
   'lib/libtbbbind_2_5.so.3': { bytes: 33025, sha256: '179ebd1223abd20a461dc978f24090d7ef7c1308b8dff14e4adfe4a21d75543f' },
@@ -126,7 +122,7 @@ export const payloadPins = {
 // Keep the runtime inventory stable even though the GPU plugin has dynamic
 // source-build bytes and therefore is not in payloadPins.
 export const runtimeLibraryNames = [
-  'libopenvino.so.2650', 'libopenvino_ir_frontend.so.2650',
+  'libopenvino.so.2651', 'libopenvino_ir_frontend.so.2651',
   'libopenvino_intel_cpu_plugin.so', gpuPluginPath.slice(4),
   'plugins.xml', 'libtbb.so.12', 'libtbbbind_2_5.so.3', 'libtbbmalloc.so.2',
   'libtbbmalloc_proxy.so.2', 'libhwloc.so.15', 'cache.json', 'libcrypto.so.3'

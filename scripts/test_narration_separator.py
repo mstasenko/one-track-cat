@@ -64,6 +64,53 @@ class SeparatorDSPTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "48 kHz"):
             self.run_separation(np.ones((100, 1), np.float32), rate=16000)
 
+    def test_one_slot_async_overlap_matches_synchronous_and_drains_on_error(self):
+        original = np.random.default_rng(19).normal(0, 0.05, (separator.CHUNK * 2 + 73, 2)).astype(np.float32)
+        sync_speech, sync_bg, sync_progress = self.run_separation(original, mask_value=0.45)
+
+        pending = []
+        buffers = [io.BytesIO() for _ in range(3)]
+        sf.write(buffers[0], original, separator.RATE, format="WAV", subtype="FLOAT")
+        buffers[0].seek(0)
+        async_progress = []
+        with sf.SoundFile(buffers[0]) as source, sf.SoundFile(
+                buffers[1], mode="w", samplerate=separator.RATE, channels=2, format="WAV", subtype="FLOAT"
+        ) as speech, sf.SoundFile(
+                buffers[2], mode="w", samplerate=separator.RATE, channels=2, format="WAV", subtype="FLOAT"
+        ) as background:
+            separator.separate_audio(
+                source, speech, background, lambda _: self.fail("sync infer should not run"),
+                lambda done, total: async_progress.append((done, total)),
+                submit=lambda feat: pending.append(np.full((496, 961), 0.45, np.float32)),
+                wait=lambda: pending.pop(0),
+            )
+        buffers[1].seek(0)
+        buffers[2].seek(0)
+        np.testing.assert_array_equal(sf.read(buffers[1], dtype="float32", always_2d=True)[0], sync_speech)
+        np.testing.assert_array_equal(sf.read(buffers[2], dtype="float32", always_2d=True)[0], sync_bg)
+        self.assertEqual(async_progress, sync_progress)
+        self.assertEqual(pending, [])
+
+        # Error during submit must drain any already in-flight slot before exiting.
+        waited = []
+        in_flight = [0]
+        def fail_second(_):
+            if in_flight[0] >= 1:
+                raise RuntimeError("boom")
+            in_flight[0] += 1
+        buffers[0].seek(0)
+        with sf.SoundFile(buffers[0]) as source, sf.SoundFile(
+                io.BytesIO(), mode="w", samplerate=separator.RATE, channels=2, format="WAV", subtype="FLOAT"
+        ) as speech, sf.SoundFile(
+                io.BytesIO(), mode="w", samplerate=separator.RATE, channels=2, format="WAV", subtype="FLOAT"
+        ) as background:
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                separator.separate_audio(
+                    source, speech, background, lambda _: None,
+                    submit=fail_second, wait=lambda: waited.append(1),
+                )
+        self.assertGreaterEqual(len(waited), 1)
+
     @staticmethod
     def run_separation(original, mask_value=1, infer=None, rate=separator.RATE):
         buffers = [io.BytesIO() for _ in range(3)]

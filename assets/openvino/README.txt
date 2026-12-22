@@ -12,20 +12,20 @@ arbitrary binary override.
 Pinned inputs
 -------------
 
+* OpenVINO fork: `https://github.com/mstasenko/openvino.git`
+  (branch `otc-2026.5.1`, upstream tag `2026.5.1` + 1 commit preserving
+  oneDNN reorder weight descriptors across model cache imports)
 * OpenVINO source commit:
-  `7d81aad55a539c827049ac9628ba4f8d5abb4539`
-* OpenVINO build identity: `2026.5.0-23457-7d81aad55a5`
-* SDK wheel: `2026.5.0.dev20261014` (the artifact and SHA are read from
+  `c44848bb646c44fd7dd0e5a08a8043299126a1e4`
+* OpenVINO build identity: `2026.5.1-23908-ab249a03430`
+* SDK wheel: `2026.5.1` (the artifact and SHA are read from
   `scripts/upscale-pack-pins.mjs`)
 * GPU runtime: OpenCL (`GPU_RT_TYPE=OCL`)
-* Checked-in patch: `reorder-cache.patch`
 
-The builder verifies the source commit, rejects unrelated tracked or
-untracked changes, checks the initialized GPU-build submodule revisions
-against the source gitlinks, and applies only this patch to a disposable
-staging copy.  A pristine checkout and a checkout whose only tracked change
-is exactly this patch are both accepted.  It does not inspect or use the
-research worktree or any private absolute path.
+The builder verifies the source commit, rejects any tracked or untracked
+changes, checks the initialized GPU-build submodule revisions against the
+source gitlinks, and stages a clean copy for the build.  It does not inspect
+or use the research worktree or any private absolute path.
 
 Preparing a source checkout
 ---------------------------
@@ -35,9 +35,9 @@ disposable checkout and verify the revision before invoking the builder.
 Recursive submodule initialization is required; the builder then checks the
 GPU-build submodules itself.
 
-    git clone https://github.com/openvinotoolkit/openvino.git openvino-reorder-cache
+    git clone https://github.com/mstasenko/openvino.git openvino-reorder-cache
     git -C openvino-reorder-cache checkout --detach \
-      7d81aad55a539c827049ac9628ba4f8d5abb4539
+      c44848bb646c44fd7dd0e5a08a8043299126a1e4
     git -C openvino-reorder-cache submodule update --init --recursive
     git -C openvino-reorder-cache rev-parse HEAD
 
@@ -52,9 +52,8 @@ Build
 The pinned wheel must already be authenticated and extracted by the pack
 recipe when `--sdk-root` is supplied.  The output is a new regular ELF file;
 the adjacent `.buildreceipt.json` records the actual output SHA and size,
-source/patch/submodule provenance, compiler versions, build flags, and wheel
-pin.  A rebuild is not expected to retain the historical qualified plugin
-SHA.
+source URL/commit/submodule provenance, compiler versions, build flags, and wheel
+pin.  A rebuild is not expected to retain a prior plugin SHA.
 
     python3 scripts/build-openvino-gpu.py \
       --source /path/to/openvino-reorder-cache \
@@ -76,12 +75,11 @@ an unpinned dependency.  The final plugin has only `$ORIGIN` RUNPATH, so its run
 must be staged beside it or otherwise be available through the normal system
 loader policy.
 
-Relocating the historical qualification artifact
---------------------------------------------------
+Relocating a qualified plugin
+------------------------------
 
-For a local, authenticated migration of the historical A770 artifact, the
-optional `--from-plugin` mode accepts only the SHA recorded in
-`native/upscale/flash-assets/flash_attention_provenance.json`, removes its
+When a qualified relocatable plugin is pinned in `scripts/upscale-pack-pins.mjs`,
+the optional `--from-plugin` mode accepts only that exact SHA, removes its
 private build RUNPATH, sets `$ORIGIN`, and emits a new receipt.  The resulting
 SHA is a new artifact identity and still requires fresh qualification before
 publication.
@@ -91,13 +89,13 @@ publication.
       --build dist/upscale-pack-cache/openvino-gpu-relocate \
       --out dist/upscale-pack-cache/artifacts/libopenvino_intel_gpu_plugin-otc-reorder-cache.so
 
-This mode is not a substitute for the source recipe and does not make the
+This mode is not a substitute for the source recipe and does not make a
 historical timing receipt a shipped-product claim.
 
 License and source availability
 -------------------------------
 
 OpenVINO and this narrow source change remain available under the upstream
-Apache-2.0 terms.  Keep the upstream source URL, exact commit, patch, and
-third-party notices with release provenance.  Do not distribute the private
-research checkout or its build tree as a dependency of the application.
+Apache-2.0 terms.  Keep the fork source URL, exact commit, and third-party
+notices with release provenance.  Do not distribute the private research
+checkout or its build tree as a dependency of the application.

@@ -9,7 +9,7 @@ const output = resolve(process.argv[3] ?? 'dist/voice-pack-cache/model-publicati
 const release = 'https://github.com/mstasenko/one-track-cat/releases/download/models-voice-v1/'
 if (!relative(resolve('dist'), output) || relative(resolve('dist'), output).startsWith('..')) throw new Error('Output must be inside dist/')
 const sources = [
-  ['whisper', 'whisper-large-v3-fp16', 'https://huggingface.co/OpenVINO/whisper-large-v3-fp16-ov/resolve/220761e60602a5ca694c409d5f424563b75d6820/'],
+  ['whisper', 'whisper-large-v3-turbo-int8', 'https://huggingface.co/OpenVINO/whisper-large-v3-turbo-int8-ov/resolve/b568445dd5dc8c695bde596f8acbb4694fd6ba64/'],
   ['cleanup', 'qwen3.5-4b-int8', 'https://huggingface.co/OpenVINO/Qwen3.5-4B-int8-ov/resolve/e4d8de7a25bc3007261c28785bc190c97cabd243/'],
   ['voice', 'voxcpm2-fp16', ''], ['separator', 'mossformer2-se-48k-real-reference', ''],
   ['vad', 'silero-vad', 'https://raw.githubusercontent.com/snakers4/silero-vad/066409f3d9db45a30d21dfcbf9147826ffdd7052/src/silero_vad/data/silero_vad_openvino_16k.onnx']

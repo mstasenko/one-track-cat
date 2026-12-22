@@ -15,17 +15,13 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCH_PATH = ROOT / "assets/openvino/reorder-cache.patch"
-PATCH_SHA256 = "2db5e19d91a111fe8d9803db7ad9eddc9a1a2957dc6d75e179ff47d74839e7c1"
-QUALIFICATION_PATH = ROOT / "native/upscale/flash-assets/flash_attention_provenance.json"
 DEFAULT_SOURCE = ROOT / "dist/upscale-pack-cache/openvino-source"
-SOURCE_URL = "https://github.com/openvinotoolkit/openvino.git"
-SOURCE_COMMIT = "7d81aad55a539c827049ac9628ba4f8d5abb4539"
-CI_BUILD_NUMBER = "2026.5.0-23457-7d81aad55a5"
+SOURCE_URL = "https://github.com/mstasenko/openvino.git"
+SOURCE_COMMIT = "c44848bb646c44fd7dd0e5a08a8043299126a1e4"
+CI_BUILD_NUMBER = "2026.5.1-23908-ab249a03430"
 PLUGIN_NAME = "libopenvino_intel_gpu_plugin.so"
 PLUGIN_RELATIVE_PATH = Path("bin/intel64/Release") / PLUGIN_NAME
-PATCH_TARGET = "src/plugins/intel_gpu/src/graph/impls/onednn/reorder_onednn.cpp"
-SDK_CORE_MEMBER = "lib/libopenvino.so.2650"
+SDK_CORE_MEMBER = "lib/libopenvino.so.2651"
 SDK_CORE_NAME = Path(SDK_CORE_MEMBER).name
 RPATH = "$ORIGIN"
 DEFAULT_JOBS = 2
@@ -108,16 +104,6 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _patch_bytes() -> bytes:
-    try:
-        data = PATCH_PATH.read_bytes()
-    except OSError as exc:
-        raise BuildError(f"reviewed source patch is unavailable: {PATCH_PATH}") from exc
-    if hashlib.sha256(data).hexdigest() != PATCH_SHA256:
-        raise BuildError("checked-in OpenVINO source patch has an unexpected SHA")
-    return data
-
-
 def _regular(path: Path, label: str) -> None:
     if path.is_symlink() or not path.is_file():
         raise BuildError(f"{label} must be a regular file: {path}")
@@ -131,31 +117,20 @@ def _inside(path: Path, parent: Path) -> bool:
         return False
 
 
-def _source_state(source: Path) -> tuple[str, dict[str, str]]:
+def _source_state(source: Path) -> dict[str, str]:
     if source.is_symlink() or not source.is_dir():
         raise BuildError(f"source must be a real directory: {source}")
     if _git(source, "rev-parse", "HEAD").strip() != SOURCE_COMMIT:
         raise BuildError(f"source HEAD is not pinned to {SOURCE_COMMIT}")
 
-    patch = _patch_bytes()
     diff = _git(source, "-c", "diff.external=", "diff", "--binary",
-                "--no-ext-diff", "HEAD", "--").encode()
-    if not diff:
-        state = "pristine"
-    elif diff == patch:
-        state = "already-patched"
-    else:
-        raise BuildError("source has tracked changes other than the reviewed patch")
+                "--no-ext-diff", "HEAD", "--")
+    if diff:
+        raise BuildError("source has unexpected tracked changes")
 
     status = [line for line in _git(source, "status", "--porcelain=v1").splitlines() if line]
-    for line in status:
-        code, name = line[:2], line[3:]
-        if name != PATCH_TARGET or code not in {" M", "M ", "MM"}:
-            raise BuildError(f"source has unexpected dirty or untracked entry: {line}")
-    if state == "pristine" and status:
-        raise BuildError("pristine source has unexpected status entries")
-    if state == "already-patched" and not status:
-        raise BuildError("patched source diff is not represented by a tracked status entry")
+    if status:
+        raise BuildError(f"source has unexpected dirty or untracked entry: {status[0]}")
 
     submodules: dict[str, str] = {}
     for relative in REQUIRED_SUBMODULES:
@@ -171,7 +146,7 @@ def _source_state(source: Path) -> tuple[str, dict[str, str]]:
         if _git(path, "status", "--porcelain=v1").strip():
             raise BuildError(f"required submodule is dirty: {relative}")
         submodules[relative] = revision
-    return state, submodules
+    return submodules
 
 
 def _fetch_source(destination: Path) -> Path:
@@ -216,40 +191,17 @@ def _check_internal_links(root: Path) -> None:
             raise BuildError(f"source contains an external symlink: {path}")
 
 
-def _prepare_source(source: Path, build: Path, state: str) -> Path:
+def _prepare_source(source: Path, build: Path) -> Path:
     staged = build / "source"
     shutil.copytree(source, staged, symlinks=True, ignore=_ignore_source)
     _check_internal_links(staged)
-    target = staged / PATCH_TARGET
-    _regular(target, "staged reorder source")
-    tool = shutil.which("patch")
-    if not tool:
-        raise BuildError("GNU patch is required to stage the reviewed source patch")
-
-    def apply(reverse: bool, dry_run: bool) -> None:
-        command = [tool, "--batch", "--fuzz=0"]
-        if dry_run:
-            command.append("--dry-run")
-        if reverse:
-            command.append("--reverse")
-        command.extend(["-p1", "-i", str(PATCH_PATH)])
-        _run(command, cwd=staged)
-
-    try:
-        if state == "already-patched":
-            apply(True, True)
-            apply(True, False)
-        apply(False, True)
-        apply(False, False)
-    except BuildError as exc:
-        raise BuildError(f"could not apply the reviewed source patch: {exc}") from exc
     return staged
 
 
 def _runtime_pin() -> dict[str, object]:
     expression = (
-        "import {releasePins,payloadPins} from './scripts/upscale-pack-pins.mjs'; "
-        f"process.stdout.write(JSON.stringify({{...releasePins.runtime,sdkCore:payloadPins[{SDK_CORE_MEMBER!r}]}}))"
+        "import {releasePins,payloadPins,gpuPluginPin} from './scripts/upscale-pack-pins.mjs'; "
+        f"process.stdout.write(JSON.stringify({{...releasePins.runtime,sdkCore:payloadPins[{SDK_CORE_MEMBER!r}],gpuPluginPin}}))"
     )
     try:
         value = json.loads(_output(["node", "--input-type=module", "-e", expression], cwd=ROOT))
@@ -266,19 +218,21 @@ def _runtime_pin() -> dict[str, object]:
             sdk_core["bytes"] <= 0 or not isinstance(sdk_core.get("sha256"), str) or
             not re.fullmatch(r"[0-9a-f]{64}", sdk_core["sha256"])):
         raise BuildError("runtime pin is incomplete or has an invalid SDK core SHA")
-    if value["version"] != CI_BUILD_NUMBER or value.get("gpuSourceRevision") != SOURCE_COMMIT:
+    if (value["version"] != CI_BUILD_NUMBER or
+            value.get("gpuSourceUrl") != SOURCE_URL or
+            value.get("gpuSourceRevision") != SOURCE_COMMIT):
         raise BuildError("runtime pin does not match the pinned OpenVINO source/build")
     return value
 
 
 def _historical_plugin_sha() -> str:
-    try:
-        record = json.loads(QUALIFICATION_PATH.read_text(encoding="utf-8"))
-        value = record["accepted_a770_1050"]["patched_plugin_sha256"]
-    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise BuildError("historical qualified plugin SHA is unavailable") from exc
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
-        raise BuildError("historical qualified plugin SHA is invalid")
+    runtime = _runtime_pin()
+    pin = runtime.get("gpuPluginPin")
+    if not isinstance(pin, dict) or not isinstance(pin.get("sha256"), str):
+        raise BuildError("no qualified relocatable GPU plugin is pinned for this OpenVINO release")
+    value = pin["sha256"]
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise BuildError("pinned relocatable GPU plugin SHA is invalid")
     return value
 
 
@@ -368,14 +322,14 @@ def _cmake_flags(source: Path, sdk: Path | None) -> list[str]:
 
 
 def _build(source: Path, build: Path, output: Path, sdk: Path | None,
-           state: str, submodules: dict[str, str], jobs: int,
+           submodules: dict[str, str], jobs: int,
            runtime: dict[str, object] | None = None) -> dict[str, object]:
     sdk_core = None
     if sdk is not None:
         if runtime is None or not isinstance(runtime.get("sdkCore"), dict):
             raise BuildError("authenticated SDK core pin is unavailable")
         sdk_core = _verify_sdk_core(sdk, runtime["sdkCore"])
-    staged = _prepare_source(source, build, state)
+    staged = _prepare_source(source, build)
     cmake_build = build / "cmake"
     flags = _cmake_flags(staged, sdk)
     env = dict(os.environ)
@@ -395,8 +349,7 @@ def _build(source: Path, build: Path, output: Path, sdk: Path | None,
     details = {
         "mode": "source",
         "source": {
-            "patchState": state,
-            "patchMaterializedInBuildTree": True,
+            "pristine": True,
             "submodules": submodules,
         },
         "jobs": jobs,
@@ -421,13 +374,12 @@ def _version(command: str) -> str:
 
 
 def _receipt(output: Path, details: dict[str, object], runtime: dict[str, object]) -> dict[str, object]:
-    _patch_bytes()
     return {
         "format": 1,
         "artifact": {"name": output.name, "bytes": output.stat().st_size,
                       "sha256": _sha256(output)},
+        "sourceUrl": SOURCE_URL,
         "sourceRevision": SOURCE_COMMIT,
-        "patchSha256": PATCH_SHA256,
         "build": details,
         "runtimeWheel": {
             "runtimeVersion": runtime["version"], "version": runtime["wheelVersion"],
@@ -498,8 +450,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise BuildError("source and build directories must not contain one another")
             if _inside(output, source) or _inside(output, build):
                 raise BuildError("output must not be inside source or build directories")
-            state, submodules = _source_state(source)
-            details = _build(source, build, output, sdk, state, submodules, args.jobs, runtime)
+            submodules = _source_state(source)
+            details = _build(source, build, output, sdk, submodules, args.jobs, runtime)
             details["source"]["fetchedByRecipe"] = fetched
         receipt = _receipt(output, details, runtime)
         receipt_path = _write_receipt(output, receipt)

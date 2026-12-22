@@ -18,15 +18,15 @@ ASSETS = ROOT / "assets/flashvsr-plus"
 RIFE_ASSETS = ROOT / "assets/rife"  # existing reviewed RIFE/notices source only
 RIFE_WARP_ASSETS = ROOT / "native/upscale/rife-assets"
 NATIVE_ASSETS = ROOT / "native/upscale/flash-assets"
-SDK_CORE_MEMBER = "lib/libopenvino.so.2650"
+SDK_CORE_MEMBER = "lib/libopenvino.so.2651"
 SDK_CORE_NAME = Path(SDK_CORE_MEMBER).name
 CATALOG_SHA256 = "58359ac7e061107de34983e2c0de26232c9fbd8f81987fd65a89ab380a8f8184"
 WHEEL = (
-    "openvino-2026.5.0.dev20261014-23457-cp311-cp311-manylinux_2_28_x86_64.whl",
-    0,  # checked from the authenticated response before publication
-    "1eb7d70fa7228cf50abcf73ea52d09fd0b5f53c316ae7bdfe1016bf211bf911d",
-    "https://storage.openvinotoolkit.org/wheels/nightly/openvino/"
-    "openvino-2026.5.0.dev20261014-23457-cp311-cp311-manylinux_2_28_x86_64.whl",
+    "openvino-2026.5.1-23908-cp311-cp311-manylinux_2_28_x86_64.whl",
+    60598053,
+    "edbdf0c106b3bd6c303efb890994cb3c9e5d603c0b694aa4b5e18f7205ac99e6",
+    "https://files.pythonhosted.org/packages/da/1b/00c873440a7f4ff2f5b4ea660da005d2c4965d49d37861a1b0ed766981e6/"
+    "openvino-2026.5.1-23908-cp311-cp311-manylinux_2_28_x86_64.whl",
 )
 # The wheel hash is the authority; this is only a bounded download guard
 # because the historical receipt did not record the exact wheel byte count.
@@ -214,18 +214,19 @@ def gpu_plugin_provenance(pins, path, mode):
     if mode not in ("qualified-relocation", "source"):
         raise ValueError("unsupported GPU plugin provenance mode")
     runtime = pins["releasePins"]["runtime"]
+    source_url = runtime.get("gpuSourceUrl")
     source_revision = runtime.get("gpuSourceRevision")
-    patch_sha = runtime.get("gpuPatchSha256")
-    if not isinstance(source_revision, str) or not isinstance(patch_sha, str):
+    if not isinstance(source_url, str) or not isinstance(source_revision, str):
         raise ValueError("GPU source provenance is incomplete")
     actual = check(path)
     known = pins["gpuPluginPin"]
     if mode == "qualified-relocation" and (
+            not isinstance(known, dict) or
             actual["bytes"] != known["bytes"] or actual["sha256"] != known["sha256"]):
         raise ValueError("qualified GPU plugin differs from the known fast path")
     record = {
         "bytes": actual["bytes"], "sha256": actual["sha256"],
-        "sourceRevision": source_revision, "patchSha256": patch_sha, "mode": mode,
+        "sourceUrl": source_url, "sourceRevision": source_revision, "mode": mode,
     }
     if mode == "source":
         # Source selection verifies its fresh receipt against this core before packing.
@@ -246,8 +247,9 @@ def _verify_source_receipt(plugin, receipt_path, pins, sdk):
             artifact.get("bytes") != actual["bytes"] or artifact.get("sha256") != actual["sha256"]):
         raise ValueError("fresh GPU source build receipt does not match its artifact")
     runtime = pins["releasePins"]["runtime"]
-    if (receipt.get("format") != 1 or receipt.get("sourceRevision") != runtime.get("gpuSourceRevision") or
-            receipt.get("patchSha256") != runtime.get("gpuPatchSha256")):
+    if (receipt.get("format") != 1 or
+            receipt.get("sourceUrl") != runtime.get("gpuSourceUrl") or
+            receipt.get("sourceRevision") != runtime.get("gpuSourceRevision")):
         raise ValueError("fresh GPU source build receipt source pin differs")
     wheel = receipt.get("runtimeWheel")
     if (not isinstance(wheel, dict) or wheel.get("runtimeVersion") != runtime.get("version") or
@@ -258,7 +260,7 @@ def _verify_source_receipt(plugin, receipt_path, pins, sdk):
     build = receipt.get("build")
     source = build.get("source") if isinstance(build, dict) else None
     if (not isinstance(build, dict) or build.get("mode") != "source" or
-            not isinstance(source, dict) or source.get("patchMaterializedInBuildTree") is not True):
+            not isinstance(source, dict) or source.get("pristine") is not True):
         raise ValueError("fresh GPU build was not a complete source build")
     core_pin = pins["payloadPins"][SDK_CORE_MEMBER]
     core_path = Path(sdk) / "openvino" / "libs" / SDK_CORE_NAME
@@ -314,7 +316,7 @@ def select_gpu_plugin(explicit, work, sdk, pins, prepare_only=False, ci_source_b
         path = Path(explicit)
         gpu_plugin_provenance(pins, path, "qualified-relocation")
         return path, "qualified-relocation"
-    if fastpath.exists() or fastpath.is_symlink():
+    if pins.get("gpuPluginPin") is not None and (fastpath.exists() or fastpath.is_symlink()):
         gpu_plugin_provenance(pins, fastpath, "qualified-relocation")
         return fastpath, "qualified-relocation"
     if prepare_only:

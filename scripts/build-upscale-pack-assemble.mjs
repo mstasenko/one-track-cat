@@ -63,11 +63,11 @@ function checkGpuPlugin(path, record) {
   const actual = { bytes: regular(path, 2 * 1024 ** 3).size, sha256: hash(path) }
   if (!record || !Number.isSafeInteger(record.bytes) || !/^[a-f0-9]{64}$/.test(record.sha256) ||
       record.bytes !== actual.bytes || record.sha256 !== actual.sha256 ||
+      record.sourceUrl !== releasePins.runtime.gpuSourceUrl ||
       record.sourceRevision !== releasePins.runtime.gpuSourceRevision ||
-      record.patchSha256 !== releasePins.runtime.gpuPatchSha256 ||
       !['qualified-relocation', 'source'].includes(record.mode)) fail('GPU plugin provenance differs')
   if (record.mode === 'qualified-relocation' &&
-      (record.bytes !== gpuPluginPin.bytes || record.sha256 !== gpuPluginPin.sha256)) {
+      (!gpuPluginPin || record.bytes !== gpuPluginPin.bytes || record.sha256 !== gpuPluginPin.sha256)) {
     fail('qualified GPU plugin is not the known fast path')
   }
   return actual
@@ -117,8 +117,7 @@ checkGpuPlugin(options['gpu-plugin'], provenance.gpuPlugin)
 for (const [name, pin] of Object.entries(payloadPins)) {
   const source = name.startsWith('lib/') ? join(options.runtime, name) :
     (name === 'rife_warp.cl' || name === 'rife_warp.xml') ? join(root, 'native/upscale/rife-assets', name) :
-    name.startsWith('rife.') ? join(options.rife, name) :
-      name === 'runtime-source/reorder-cache.patch' ? join(root, 'assets/openvino/reorder-cache.patch') : join(options.licenses, name)
+    name.startsWith('rife.') ? join(options.rife, name) : join(options.licenses, name)
   checkPin(source, pin)
 }
 regular(options.worker, 64 * 1024 ** 2)
@@ -139,8 +138,6 @@ for (const name of flashStructuralFiles) copy(join(options.models, name), join(o
 for (const name of flashComplementFiles) copy(join(options.complements, name), join(options.out, 'flash-complements', name), name === 'empty-complement' || name === 'flash_text_bf16.bin')
 copy(options.catalog, join(options.out, 'sources.json'))
 copy(options.provenance, join(options.out, 'flash-provenance.json'))
-checkPin(join(root, 'assets/openvino/reorder-cache.patch'), payloadPins['runtime-source/reorder-cache.patch'])
-copy(join(root, 'assets/openvino/reorder-cache.patch'), join(options.out, 'runtime-source/reorder-cache.patch'))
 copy(options['gpu-plugin'], join(options.out, gpuPluginPath))
 for (const name of ['rife.xml', 'rife.bin']) copy(join(options.rife, name), join(options.out, name))
 for (const name of ['rife_warp.cl', 'rife_warp.xml']) {

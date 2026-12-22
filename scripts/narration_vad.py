@@ -17,6 +17,7 @@ DEFAULT_SPEECH_PAD_SECONDS = 0.5
 DEFAULT_MERGE_GAP_SECONDS = 1.5
 # Keep VAD blocks and Whisper crops within the same bounded working set.
 MAX_REGION_SECONDS = 30
+WHISPER_PACK_GAP_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
@@ -31,7 +32,10 @@ def resample_mono(samples, source_rate):
     """Downmix and resample one bounded audio block to Silero's 16 kHz input."""
     values = np.asarray(samples, dtype=np.float32)
     if values.ndim == 2:
-        values = values.mean(axis=1, dtype=np.float32)
+        if values.shape[1] == 2:
+            values = (values[:, 0] + values[:, 1]) * np.float32(0.5)
+        else:
+            values = values.mean(axis=1, dtype=np.float32)
     if values.ndim != 1 or not np.isfinite(values).all():
         raise ValueError("audio block must be finite mono or finite multi-channel samples")
     if source_rate == SAMPLE_RATE:
@@ -89,21 +93,36 @@ class StreamVAD:
         self.output_port, self.next_state_port = self.compiled.outputs
         self.state = np.zeros((2, 1, 128), dtype=np.float32)
         self.context = np.zeros(CONTEXT_SAMPLES, dtype=np.float32)
+        self._input_buffer = np.zeros((1, FRAME_SAMPLES + CONTEXT_SAMPLES), dtype=np.float32)
+        self._request = (self.compiled.create_infer_request()
+                         if hasattr(self.compiled, "create_infer_request") else None)
         self.pending = np.empty(0, dtype=np.float32)
         self.next_sample = None
         self.active_start = None
         self.silence_start = None
 
     def _infer(self, frame):
-        model_input = np.concatenate((self.context, frame), dtype=np.float32)[None, :]
-        outputs = self.compiled({self.input_port: model_input, self.state_port: self.state})
+        model_input = self._input_buffer
+        model_input[0, :CONTEXT_SAMPLES] = self.context
+        model_input[0, CONTEXT_SAMPLES:] = frame
+        if self._request is not None:
+            outputs = self._request.infer(
+                {self.input_port: model_input, self.state_port: self.state},
+                share_outputs=True,
+            )
+        else:
+            outputs = self.compiled({self.input_port: model_input, self.state_port: self.state})
         probability = float(np.asarray(outputs[self.output_port]).reshape(-1)[0])
         next_state = np.asarray(outputs[self.next_state_port], dtype=np.float32)
         self.context = model_input[0, -CONTEXT_SAMPLES:].copy()
         if (not np.isfinite(probability) or not 0 <= probability <= 1 or
                 next_state.shape != (2, 1, 128) or not np.isfinite(next_state).all()):
             raise ValueError("VAD returned invalid output state")
-        self.state = next_state.copy()
+        # Always retain a distinct state array so request-owned outputs never alias inputs.
+        if self._request is not None:
+            np.copyto(self.state, next_state)
+        else:
+            self.state = next_state.copy()
         return probability
 
     def _process_frame(self, frame, valid):
@@ -209,3 +228,29 @@ def merge_speech_regions(spans, duration, *, pad_seconds=DEFAULT_SPEECH_PAD_SECO
         end = min(float(duration), speech[-1][1] + pad_seconds)
         result.append({"start": start, "end": end, "speech": speech})
     return result
+
+
+def pack_whisper_regions(regions, *, max_seconds=MAX_REGION_SECONDS, gap_seconds=WHISPER_PACK_GAP_SECONDS):
+    """Greedily pack consecutive merged VAD regions up to Whisper's 30 s window.
+
+    Each returned batch is a list of ``(original_index, region)`` pairs so callers
+    preserve per-region overlap ownership and original timeline offsets.
+    """
+    if max_seconds <= 0 or gap_seconds < 0:
+        raise ValueError("invalid Whisper packing bounds")
+    batches = []
+    current = []
+    current_duration = 0.0
+    for index, region in enumerate(regions):
+        duration = max(0.0, float(region["end"]) - float(region["start"]))
+        if current and current_duration + gap_seconds + duration <= max_seconds + 1e-9:
+            current.append((index, region))
+            current_duration += gap_seconds + duration
+        else:
+            if current:
+                batches.append(current)
+            current = [(index, region)]
+            current_duration = duration
+    if current:
+        batches.append(current)
+    return batches

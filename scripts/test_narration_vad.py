@@ -77,7 +77,7 @@ class VadTests(unittest.TestCase):
         stream = vad.StreamVAD(compiled_model=FakeCompiled([0.8] * 100))
         with self.assertRaises(InterruptedError):
             stream.feed(np.zeros(100 * vad.FRAME_SAMPLES, np.float32), cancelled=lambda: True)
-        self.assertFalse(any(isinstance(value, np.ndarray) and value.size > vad.FRAME_SAMPLES
+        self.assertFalse(any(isinstance(value, np.ndarray) and value.size > vad.FRAME_SAMPLES + vad.CONTEXT_SAMPLES
                              for value in stream.__dict__.values()))
 
     def test_probability_and_state_outputs_are_finite_and_copied(self):
@@ -140,6 +140,53 @@ class VadTests(unittest.TestCase):
         self.assertIs(result.compiled, compiled)
         self.assertEqual(calls[0][0], "CPU")
         self.assertEqual(calls[0][1]["INFERENCE_NUM_THREADS"], 1)
+
+    def test_prebound_infer_request_matches_direct_compile_calls(self):
+        class RequestCompiled(FakeCompiled):
+            def __init__(self, probabilities):
+                super().__init__(probabilities)
+                self.infer_calls = []
+
+            def create_infer_request(self):
+                owner = self
+
+                class Req:
+                    def infer(self, feeds, share_outputs=False):
+                        owner.infer_calls.append(share_outputs)
+                        return owner(feeds)
+
+                return Req()
+
+        audio = np.linspace(-0.2, 0.2, 10 * vad.FRAME_SAMPLES, dtype=np.float32)
+        direct = vad.StreamVAD(compiled_model=FakeCompiled([0.8] * 6 + [0.1] * 4))
+        req_compiled = RequestCompiled([0.8] * 6 + [0.1] * 4)
+        prebound = vad.StreamVAD(compiled_model=req_compiled)
+        self.assertEqual(prebound.feed(audio), direct.feed(audio))
+        np.testing.assert_array_equal(prebound.state, direct.state)
+        self.assertTrue(all(req_compiled.infer_calls))
+        self.assertEqual(len(req_compiled.infer_calls), 10)
+
+    def test_pack_whisper_regions_respects_gap_and_thirty_second_cap(self):
+        regions = [
+            {"start": 0.0, "end": 10.0, "speech": [(0.5, 9.5)]},
+            {"start": 12.0, "end": 21.0, "speech": [(12.5, 20.5)]},
+            {"start": 25.0, "end": 35.0, "speech": [(25.5, 34.5)]},
+            {"start": 40.0, "end": 50.0, "speech": [(40.5, 49.5)]},
+            {"start": 55.0, "end": 69.5, "speech": [(55.5, 69.0)]},
+        ]
+        batches = vad.pack_whisper_regions(regions)
+        self.assertEqual([[idx for idx, _ in batch] for batch in batches], [[0, 1, 2], [3, 4]])
+        for batch in batches:
+            total = sum(r["end"] - r["start"] for _, r in batch) + vad.WHISPER_PACK_GAP_SECONDS * (len(batch) - 1)
+            self.assertLessEqual(total, vad.MAX_REGION_SECONDS)
+        exact = [{"start": 0.0, "end": 14.75, "speech": [(0.5, 14.25)]},
+                 {"start": 20.0, "end": 34.75, "speech": [(20.5, 34.25)]}]
+        self.assertEqual(len(vad.pack_whisper_regions(exact)), 1)
+        too_big = [{"start": 0.0, "end": 15.0, "speech": [(0.5, 14.5)]},
+                   {"start": 20.0, "end": 35.0, "speech": [(20.5, 34.5)]}]
+        self.assertEqual(len(vad.pack_whisper_regions(too_big)), 2)
+        with self.assertRaises(ValueError):
+            vad.pack_whisper_regions(regions, max_seconds=0)
 
 
 if __name__ == "__main__":
