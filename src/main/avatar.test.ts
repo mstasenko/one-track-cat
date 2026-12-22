@@ -17,6 +17,7 @@ import { overlayInputArgs } from './export-inputs'
 import { AVATAR_MOTION_HEIGHT, AVATAR_MOTION_WIDTH, analyzeMotionStream, collectMotionRawFrames, flow, mergeMotionChunks } from './avatar-motion'
 import { analyzeSpeechStream } from './avatar-speech-stream'
 import { analyzeAvatarTimeline, buildAvatarAudioArgs, buildAvatarMotionArgs, clearAvatarAnalysisCache, motionSplitPlan } from './avatar-analysis'
+import * as exportEncoder from './export-encoder'
 import {
   buildAvatarEncodeArgs,
   cancelAvatarEncode,
@@ -221,6 +222,35 @@ describe('avatar main-process validation, motion, and alpha export', () => {
     expect(motionSplitPlan([0, 120], 10, 'iGPU')).toBeNull()
     expect(motionSplitPlan([0, 120], 10, 'CPU')).toBeNull()
     expect(motionSplitPlan([0, 120], 10, undefined)).toBeNull()
+  })
+
+  it('falls back through accessible Intel dGPU -> iGPU -> CPU for motion decode', async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), 'otc-avatar-motion-fallback-'))
+    const nodesSpy = vi.spyOn(exportEncoder, 'accessibleIntelDecodeDevices').mockResolvedValue(['/dev/dri/missing-dgpu', '/dev/dri/missing-igpu'])
+    const labelSpy = vi.spyOn(exportEncoder, 'hardwareLabelForRenderNode').mockImplementation((node) =>
+      Promise.resolve(node.includes('dgpu') ? 'dGPU' : 'iGPU')
+    )
+    try {
+      const clipPath = join(tmpDir, 'tiny.mp4')
+      await execFileAsync(ffmpegPath(), [
+        '-y', '-f', 'lavfi', '-i', 'color=c=green:s=128x72:d=0.3:r=25',
+        '-f', 'lavfi', '-i', 'sine=frequency=220:sample_rate=16000:duration=0.3',
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', clipPath
+      ])
+      const req = sampleRequest()
+      if (req.sources[0]) req.sources[0].metadata.path = clipPath
+      req.segments = [{ id: 'seg-1', sourceId: 'source-1', sourceStart: 0, sourceEnd: 0.3 }]
+      clearAvatarAnalysisCache()
+      const analyzed = await analyzeAvatarTimeline(req, [0, 0.3], 'standard')
+      expect(analyzed.motion.frames.length).toBeGreaterThan(2)
+      expect(nodesSpy).toHaveBeenCalledOnce()
+      expect(labelSpy.mock.calls.map(([node]) => node)).toEqual(['/dev/dri/missing-dgpu', '/dev/dri/missing-igpu'])
+    } finally {
+      nodesSpy.mockRestore()
+      labelSpy.mockRestore()
+      clearAvatarAnalysisCache()
+      await rm(tmpDir, { recursive: true, force: true })
+    }
   })
 
   it('resamples before downscaling for single or homogeneous ordinary moving clips', () => {

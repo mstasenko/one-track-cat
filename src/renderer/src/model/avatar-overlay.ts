@@ -6,7 +6,8 @@ import { deletionRange, makeId, timelineDuration } from './timeline'
 import { segmentOutputDuration, segmentPlaybackRate } from '@shared/segment-time'
 import { applyAvatarSettings, performFromRawFrames, type AvatarPerformance } from '../avatar/speech'
 import { controller } from '../avatar/gaming'
-import { createAvatarRenderer } from '../avatar/webgl'
+import { createAvatarRenderer, type AvatarExportSession, type AvatarRenderer } from '../avatar/webgl'
+import { ExportFallbackError } from '../avatar/pixel-pack'
 import {
   avatarRenderDetail,
   avatarRenderFps,
@@ -206,6 +207,101 @@ async function ensureAiModelsForRender(options: RenderAvatarOptions): Promise<vo
   }
 }
 
+interface RenderAttemptOptions {
+  renderer: AvatarRenderer
+  api: NonNullable<typeof window.otc.avatar>
+  width: number
+  height: number
+  fps: number
+  detail: number
+  totalFrames: number
+  poseAt: (i: number) => ReturnType<typeof applyAvatarSettings>
+  useStaticDesk: boolean
+  exportSession: AvatarExportSession | null
+  options: RenderAvatarOptions
+}
+
+async function runAvatarRenderAttempt(params: RenderAttemptOptions): Promise<string> {
+  const { renderer, api, width, height, fps, detail, totalFrames, poseAt, useStaticDesk, exportSession, options } = params
+  let encodeId: string | null = null
+  let queue: SculptQueue | undefined
+  let pendingWrite: Promise<void> | null = null
+  const renderStarted = Date.now()
+  let lastProgressAt = 0
+  let retired = 0
+
+  const flushPendingWrite = async (swallow = false): Promise<void> => {
+    const active = pendingWrite
+    if (!active) return
+    pendingWrite = null
+    if (swallow) await active.catch(() => undefined)
+    else await active
+  }
+
+  const sendFrame = async (frame: Uint8Array): Promise<void> => {
+    await flushPendingWrite()
+    throwIfAborted(options.signal)
+    if (!encodeId) throw new Error('Avatar encoder session is missing')
+    pendingWrite = api.encodeFrame(encodeId, frame)
+    retired += 1
+    const now = Date.now()
+    if (retired === totalFrames || now - lastProgressAt >= 150) {
+      lastProgressAt = now
+      const fraction = retired / totalFrames
+      const elapsed = (now - renderStarted) / 1000
+      const etaSeconds = retired >= 4 && fraction < 1 ? (elapsed / fraction) * (1 - fraction) : undefined
+      options.onProgress?.({
+        phase: 'rendering',
+        fraction,
+        etaSeconds,
+        message: `Rendering avatar: ${Math.round(fraction * 100)}% (${retired}/${totalFrames} frames)`
+      })
+      await new Promise<void>((resolve) => { window.setTimeout(resolve, 0) })
+    }
+  }
+
+  try {
+    encodeId = await api.encodeStart({ width, height, fps })
+    if (totalFrames >= 60 && typeof Worker !== 'undefined') {
+      queue = createSculptQueue(renderer, totalFrames, detail, poseAt, options.signal,
+        useStaticDesk ? { skipStaticDesk: true } : undefined)
+    }
+    for (let i = 0; i < totalFrames; i += 1) {
+      throwIfAborted(options.signal)
+      if (renderer.isContextLost()) throw new Error('WebGL2 context was lost during avatar render')
+      if (queue) await queue.drawNext()
+      else renderer.draw(poseAt(i), detail)
+      if (exportSession) {
+        if (exportSession.asyncPbo && exportSession.pendingCount() >= 2) {
+          await sendFrame(await exportSession.waitFrame(options.signal))
+        }
+        const ready = exportSession.submitFrame()
+        if (ready) await sendFrame(ready)
+      } else {
+        await sendFrame(renderer.readPixelsRgbaView(width, height))
+      }
+    }
+    while (exportSession && exportSession.pendingCount() > 0) {
+      await sendFrame(await exportSession.waitFrame(options.signal))
+    }
+    await flushPendingWrite()
+    options.onProgress?.({ phase: 'finalizing', fraction: 1, message: 'Finalizing transparent avatar video…' })
+    const output = await api.encodeFinish(encodeId)
+    encodeId = null
+    if (options.signal?.aborted) {
+      await api.releaseRendered?.([output]).catch(() => undefined)
+      throw new Error('Avatar rendering cancelled')
+    }
+    return output
+  } catch (error) {
+    await flushPendingWrite(true)
+    if (encodeId) await api.encodeCancel(encodeId).catch(() => undefined)
+    throw error
+  } finally {
+    queue?.dispose()
+  }
+}
+
 export async function renderAvatarToWebm(
   overlay: AvatarOverlay,
   session: EditSession,
@@ -234,9 +330,11 @@ export async function renderAvatarToWebm(
       ? 'Analyzing speech (OpenVINO AI) and motion…'
       : 'Analyzing speech and gameplay motion…'
   })
-  const [defaults, analysis] = await Promise.all([
+  const getGpuDiagnostics = (window.otc as Partial<typeof window.otc>).getGpuDiagnostics
+  const [defaults, analysis, gpuDiag] = await Promise.all([
     api.defaults(),
-    loadAvatarAnalysis(session, overlay.start, overlay.duration, speechMode)
+    loadAvatarAnalysis(session, overlay.start, overlay.duration, speechMode),
+    getGpuDiagnostics ? getGpuDiagnostics().catch(() => undefined) : Promise.resolve(undefined)
   ])
   throwIfAborted(options.signal)
   const [photoUrl, coatUrl] = await Promise.all([
@@ -249,65 +347,29 @@ export async function renderAvatarToWebm(
   canvas.width = width
   canvas.height = height
   const renderer = await createAvatarRenderer(canvas, { photoUrl, coatUrl, preserveDrawingBuffer: true })
-  let encodeId: string | null = null
-  let queue: SculptQueue | undefined
   const box = { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height }
   const poseAt = (i: number) => applyAvatarSettings(performance.pose(i / fps), overlay.avatar, i / fps, overlay.duration, box)
-  // Pipeline one IPC + FFmpeg stdin write with the next WebGL draw using zero-copy ImageData views.
-  let pendingWrite: Promise<void> | null = null
-  const renderStarted = Date.now()
-  let lastProgressAt = 0
+  const softwareWebgl = gpuDiag?.gpuCompositing === 'disabled_off'
+  const useStaticDesk = overlay.avatar.desk === 'gaming' && Boolean(renderer.enableStaticDesk?.())
+  let exportSession: AvatarExportSession | null = softwareWebgl
+    ? null
+    : (renderer.createExportSession?.(width, height, { allowAsyncPbo: true }) ?? null)
   try {
-    encodeId = await api.encodeStart({ width, height, fps })
-    if (totalFrames >= 60 && typeof Worker !== 'undefined') {
-      queue = createSculptQueue(renderer, totalFrames, detail, poseAt, options.signal)
-    }
-    for (let i = 0; i < totalFrames; i += 1) {
-      throwIfAborted(options.signal)
-      if (renderer.isContextLost()) throw new Error('WebGL2 context was lost during avatar render')
-      if (queue) await queue.drawNext()
-      else renderer.draw(poseAt(i), detail)
-      const frame = renderer.readPixelsRgbaView(width, height)
-      if (pendingWrite) {
-        await pendingWrite
-        pendingWrite = null
-      }
-      throwIfAborted(options.signal)
-      pendingWrite = api.encodeFrame(encodeId, frame)
-      const now = Date.now()
-      if (i === totalFrames - 1 || now - lastProgressAt >= 150) {
-        lastProgressAt = now
-        const done = i + 1
-        const fraction = done / totalFrames
-        const elapsed = (now - renderStarted) / 1000
-        const etaSeconds = done >= 4 && fraction < 1 ? (elapsed / fraction) * (1 - fraction) : undefined
-        options.onProgress?.({
-          phase: 'rendering',
-          fraction,
-          etaSeconds,
-          message: `Rendering avatar: ${Math.round(fraction * 100)}% (${done}/${totalFrames} frames)`
-        })
-        await new Promise<void>((resolve) => { window.setTimeout(resolve, 0) })
-      }
-    }
-    if (pendingWrite) {
-      await pendingWrite
-      pendingWrite = null
-    }
-    options.onProgress?.({ phase: 'finalizing', fraction: 1, message: 'Finalizing transparent avatar video…' })
-    const output = await api.encodeFinish(encodeId)
-    encodeId = null
-    if (options.signal?.aborted) {
-      await api.releaseRendered?.([output]).catch(() => undefined)
-      throw new Error('Avatar rendering cancelled')
-    }
-    return output
+    return await runAvatarRenderAttempt({
+      renderer, api, width, height, fps, detail, totalFrames, poseAt, useStaticDesk, exportSession, options
+    })
   } catch (error) {
-    if (pendingWrite) await pendingWrite.catch(() => undefined)
-    if (encodeId) await api.encodeCancel(encodeId).catch(() => undefined)
+    if (error instanceof ExportFallbackError && exportSession?.asyncPbo &&
+      !options.signal?.aborted && !renderer.isContextLost()) {
+      exportSession.dispose()
+      exportSession = null
+      return await runAvatarRenderAttempt({
+        renderer, api, width, height, fps, detail, totalFrames, poseAt, useStaticDesk, exportSession: null, options
+      })
+    }
     throw error
   } finally {
-    queue?.dispose()
+    exportSession?.dispose()
     renderer.dispose()
     canvas.width = 0
     canvas.height = 0

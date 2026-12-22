@@ -33,10 +33,12 @@ export function createSculptQueue(
   total: number,
   detail: number,
   poseAt: (i: number) => Partial<AvatarPose>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { skipStaticDesk?: boolean }
 ): SculptQueue {
   if (!renderer.cat) throw new Error('Missing avatar profile')
   const cat = { ...renderer.cat, source: undefined }
+  const skipStaticDesk = Boolean(options?.skipStaticDesk)
   const cores = typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
     ? navigator.hardwareConcurrency
     : 2
@@ -58,7 +60,7 @@ export function createSculptQueue(
     const pose = poseAt(next++)
     const job = reuse
       ? { pose, vertices: reuse.vertices.buffer, indices: reuse.indices.buffer }
-      : { pose, detail, cat }
+      : { pose, detail, cat, ...(skipStaticDesk ? { skipStaticDesk: true } : {}) }
     pending.push(submit(worker, job))
   }
 

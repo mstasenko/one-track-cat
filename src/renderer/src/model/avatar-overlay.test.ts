@@ -15,6 +15,7 @@ import {
 import { setAppliedAvatarPreview } from './avatar-preview-cache'
 import { restoredEditorState, savedSession, sessionAfterMarkedRemoval } from './store-session'
 import { prepareExportRequest } from './export-request'
+import { ExportFallbackError } from '../avatar/pixel-pack'
 import * as avatarWebgl from '../avatar/webgl'
 
 function makeSession(marks: number[] = [], short = false): EditSession {
@@ -280,6 +281,112 @@ describe('avatar overlay model and RAM cleanup helpers', () => {
       }
     } finally {
       webglSpy.mockRestore()
+      ;(globalThis as unknown as { window: unknown }).window = prevWindow
+      ;(globalThis as unknown as { document: unknown }).document = prevDocument
+      clearAvatarRendererCache()
+    }
+  })
+
+  it('pipelines async PBO export, skips it on software WebGL, and falls back once on ExportFallbackError', async () => {
+    const session = makeSession()
+    const gamingAvatar = {
+      ...defaultAvatarOverlay(session, '/tmp/tilly.jpg'),
+      duration: 0.25, // 6 frames at 24 fps
+      avatar: { ...defaultAvatarSettings, desk: 'gaming' as const, speechMode: 'standard' as const }
+    }
+    const prevWindow = (globalThis as unknown as { window?: unknown }).window
+    const prevDocument = (globalThis as unknown as { document?: unknown }).document
+    const makeEnv = (gpuCompositing: string) => {
+      const encodeStart = vi.fn().mockResolvedValue('enc-gpu')
+      const encodeFrame = vi.fn().mockResolvedValue(undefined)
+      const encodeFinish = vi.fn().mockResolvedValue('/tmp/gpu.webm')
+      const encodeCancel = vi.fn().mockResolvedValue(undefined)
+      ;(globalThis as unknown as { document: unknown }).document = { createElement: () => ({ width: 0, height: 0 }) }
+      ;(globalThis as unknown as { window: unknown }).window = {
+        setTimeout: globalThis.setTimeout.bind(globalThis),
+        otc: {
+          getPathUrl: vi.fn((p: string) => Promise.resolve(`media://${p}`)),
+          getGpuDiagnostics: vi.fn().mockResolvedValue({ gpuCompositing }),
+          avatar: {
+            defaults: vi.fn().mockResolvedValue({ photoPath: '/tmp/tilly.jpg', coatPath: '/tmp/coat.png' }),
+            analyze: vi.fn().mockResolvedValue({ sampleRate: 16000, speechFrames: [], motion: { fps: 25, width: 96, frames: [] } }),
+            encodeStart, encodeFrame, encodeFinish, encodeCancel,
+            releaseRendered: vi.fn().mockResolvedValue(undefined)
+          }
+        }
+      }
+      return { encodeStart, encodeFrame, encodeFinish, encodeCancel }
+    }
+    try {
+      // 1) Hardware WebGL2: enables static desk, uses async PBO session, drains all 6 frames.
+      const pending: Uint8Array[] = []
+      let frameIdx = 0
+      const pboSession = {
+        asyncPbo: true,
+        submitFrame: vi.fn(() => {
+          pending.push(new Uint8Array(4).fill(++frameIdx))
+          return pending.length >= 2 ? (pending.shift() ?? null) : null
+        }),
+        waitFrame: vi.fn(() => Promise.resolve(pending.shift() ?? new Uint8Array(4))),
+        pendingCount: vi.fn(() => pending.length),
+        dispose: vi.fn()
+      }
+      const enableStaticDesk = vi.fn(() => true)
+      const createExportSession = vi.fn(() => pboSession)
+      const readPixelsRgbaView = vi.fn((w = 512, h = 512) => new Uint8Array(w * h * 4))
+      const webglSpy = vi.spyOn(avatarWebgl, 'createAvatarRenderer').mockResolvedValue({
+        cat: null, isContextLost: () => false, setPhoto: vi.fn(), draw: vi.fn(), drawPrepared: vi.fn(),
+        relight: vi.fn(), readPixelsRgba: vi.fn(), readPixelsRgbaView,
+        enableStaticDesk, createExportSession, dispose: vi.fn()
+      })
+      const env1 = makeEnv('enabled')
+      clearAvatarRendererCache()
+      expect(await renderAvatarToWebm(gamingAvatar, session, { forceRender: true })).toBe('/tmp/gpu.webm')
+      expect(enableStaticDesk).toHaveBeenCalledTimes(1)
+      expect(createExportSession).toHaveBeenCalledWith(512, 512, { allowAsyncPbo: true })
+      expect(env1.encodeFrame).toHaveBeenCalledTimes(6)
+      expect(readPixelsRgbaView).not.toHaveBeenCalled()
+      expect(pboSession.dispose).toHaveBeenCalledTimes(1)
+
+      // 2) Software WebGL skips createExportSession and uses readPixelsRgbaView directly.
+      createExportSession.mockClear()
+      const env2 = makeEnv('disabled_off')
+      clearAvatarRendererCache()
+      expect(await renderAvatarToWebm(gamingAvatar, session, { forceRender: true })).toBe('/tmp/gpu.webm')
+      expect(createExportSession).not.toHaveBeenCalled()
+      expect(readPixelsRgbaView).toHaveBeenCalledTimes(6)
+      expect(env2.encodeFrame).toHaveBeenCalledTimes(6)
+
+      // 3) ExportFallbackError on async PBO disposes the session and retries once on sync readback.
+      const failingSession = {
+        asyncPbo: true,
+        submitFrame: vi.fn(() => { throw new ExportFallbackError('fence failed') }),
+        waitFrame: vi.fn(),
+        pendingCount: vi.fn(() => 0),
+        dispose: vi.fn()
+      }
+      createExportSession.mockReturnValue(failingSession)
+      readPixelsRgbaView.mockClear()
+      const env3 = makeEnv('enabled')
+      clearAvatarRendererCache()
+      expect(await renderAvatarToWebm(gamingAvatar, session, { forceRender: true })).toBe('/tmp/gpu.webm')
+      expect(failingSession.dispose).toHaveBeenCalledTimes(1)
+      expect(env3.encodeCancel).toHaveBeenCalledTimes(1)
+      expect(readPixelsRgbaView).toHaveBeenCalledTimes(6)
+
+      // 4) Context loss does NOT trigger a retry.
+      const lostRenderer = {
+        cat: null, isContextLost: () => true, setPhoto: vi.fn(), draw: vi.fn(), drawPrepared: vi.fn(),
+        relight: vi.fn(), readPixelsRgba: vi.fn(), readPixelsRgbaView,
+        enableStaticDesk, createExportSession, dispose: vi.fn()
+      }
+      webglSpy.mockResolvedValueOnce(lostRenderer)
+      const env4 = makeEnv('enabled')
+      clearAvatarRendererCache()
+      await expect(renderAvatarToWebm(gamingAvatar, session, { forceRender: true })).rejects.toThrow(/lost/)
+      expect(env4.encodeStart).toHaveBeenCalledTimes(1)
+      webglSpy.mockRestore()
+    } finally {
       ;(globalThis as unknown as { window: unknown }).window = prevWindow
       ;(globalThis as unknown as { document: unknown }).document = prevDocument
       clearAvatarRendererCache()

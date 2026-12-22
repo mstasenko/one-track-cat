@@ -6,6 +6,12 @@ import stat
 import sys
 
 
+_SYSTEM_INTEL_ICDS = (
+    "/etc/OpenCL/vendors/intel.icd",
+    "/usr/share/OpenCL/vendors/intel.icd",
+)
+
+
 def _intel_icd_library(icd_path="/etc/OpenCL/vendors/intel.icd"):
     """Return the first non-empty ICD library path from intel.icd if it is a regular file."""
     try:
@@ -22,15 +28,24 @@ def _intel_icd_library(icd_path="/etc/OpenCL/vendors/intel.icd"):
     return None
 
 
-def preload_opencl(icd_path="/etc/OpenCL/vendors/intel.icd"):
+def preload_opencl(icd_path=None):
     """Scope OpenCL to Intel's ICD on both ocl-icd and Khronos loaders and prefer system ocl-icd."""
     if sys.platform != "linux":
         return
-    os.environ["OCL_ICD_VENDORS"] = icd_path
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    icd_lib = _intel_icd_library(icd_path)
-    if icd_lib:
-        os.environ["OCL_ICD_FILENAMES"] = icd_lib
+    if icd_path is not None:
+        chosen_icd = icd_path
+        chosen_lib = _intel_icd_library(icd_path)
+        os.environ["OCL_ICD_VENDORS"] = chosen_icd
+        if chosen_lib:
+            os.environ["OCL_ICD_FILENAMES"] = chosen_lib
+    else:
+        for candidate in _SYSTEM_INTEL_ICDS:
+            chosen_lib = _intel_icd_library(candidate)
+            if chosen_lib:
+                os.environ["OCL_ICD_VENDORS"] = candidate
+                os.environ["OCL_ICD_FILENAMES"] = chosen_lib
+                break
     for path in ("/usr/lib/x86_64-linux-gnu/libOpenCL.so.1", "/usr/lib64/libOpenCL.so.1"):
         if os.path.isfile(path):
             try:
@@ -90,6 +105,64 @@ def ov_cache_dir(models_dir, *, root_cache_base=Path("/var/cache/one-track-cat/o
         return None
 
 
+def _load_shaped_model(core, model_or_path, shape):
+    if shape is not None:
+        model = (
+            core.read_model(str(model_or_path))
+            if isinstance(model_or_path, (str, Path))
+            else model_or_path
+        )
+        model.reshape({model.inputs[0].any_name: shape})
+        return model
+    return str(model_or_path) if isinstance(model_or_path, (str, Path)) else model_or_path
+
+
+def _gpu_compile_candidates(static_shape, cache_dir, fallback_static_shape=None):
+    """Build ordered (shape, cache_dir) GPU compile attempts before falling back to CPU."""
+    attempts = [(static_shape, cache_dir)]
+    if fallback_static_shape is not None and fallback_static_shape != static_shape:
+        attempts.append((fallback_static_shape, cache_dir))
+        if cache_dir:
+            attempts.append((fallback_static_shape, None))
+    elif cache_dir:
+        attempts.append((static_shape, None))
+    return attempts
+
+
+def compile_batched_model(
+    core,
+    model_or_path,
+    device,
+    *,
+    batched_shape,
+    single_shape,
+    gpu_precision="f32",
+    cpu_threads=None,
+    cache_dir=None,
+):
+    """Compile batched GPU -> single GPU (cached then uncached) -> variable CPU.
+
+    Returns ``(compiled, used_gpu, batch_size)`` where ``batch_size`` is 0 on CPU.
+    """
+    if device != "CPU":
+        last_err = None
+        for shape, attempt_cache in _gpu_compile_candidates(batched_shape, cache_dir, single_shape):
+            gpu_cfg = {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_PRECISION_HINT": gpu_precision}
+            if attempt_cache:
+                gpu_cfg["CACHE_DIR"] = str(attempt_cache)
+            try:
+                compiled = core.compile_model(_load_shaped_model(core, model_or_path, shape), device, gpu_cfg)
+                return compiled, True, int(shape[0])
+            except Exception as err:
+                last_err = err
+        print(f"Avatar GPU compile fallback to CPU: {last_err}", file=sys.stderr, flush=True)
+
+    cpu_cfg = {"PERFORMANCE_HINT": "LATENCY"}
+    if cpu_threads is not None:
+        cpu_cfg["INFERENCE_NUM_THREADS"] = int(cpu_threads)
+    return core.compile_model(_load_shaped_model(core, model_or_path, None), "CPU", cpu_cfg), False, 0
+
+
 def compile_model(
     core,
     model_or_path,
@@ -100,28 +173,20 @@ def compile_model(
     cache_dir=None,
     static_shape=None,
 ):
-    """Compile on discrete Intel GPU with cache and automatic CPU fallback."""
-    def load_model(use_static):
-        if use_static and static_shape is not None:
-            model = (
-                core.read_model(str(model_or_path))
-                if isinstance(model_or_path, (str, Path))
-                else model_or_path
-            )
-            model.reshape({model.inputs[0].any_name: static_shape})
-            return model
-        return str(model_or_path) if isinstance(model_or_path, (str, Path)) else model_or_path
-
+    """Compile on discrete Intel GPU with cache retry and automatic CPU fallback."""
     if device != "CPU":
-        gpu_cfg = {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_PRECISION_HINT": gpu_precision}
-        if cache_dir:
-            gpu_cfg["CACHE_DIR"] = str(cache_dir)
-        try:
-            return core.compile_model(load_model(True), device, gpu_cfg), True
-        except Exception as err:
-            print(f"Avatar GPU compile fallback to CPU: {err}", file=sys.stderr, flush=True)
+        last_err = None
+        for shape, attempt_cache in _gpu_compile_candidates(static_shape, cache_dir):
+            gpu_cfg = {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_PRECISION_HINT": gpu_precision}
+            if attempt_cache:
+                gpu_cfg["CACHE_DIR"] = str(attempt_cache)
+            try:
+                return core.compile_model(_load_shaped_model(core, model_or_path, shape), device, gpu_cfg), True
+            except Exception as err:
+                last_err = err
+        print(f"Avatar GPU compile fallback to CPU: {last_err}", file=sys.stderr, flush=True)
 
     cpu_cfg = {"PERFORMANCE_HINT": "LATENCY"}
     if cpu_threads is not None:
         cpu_cfg["INFERENCE_NUM_THREADS"] = int(cpu_threads)
-    return core.compile_model(load_model(False), "CPU", cpu_cfg), False
+    return core.compile_model(_load_shaped_model(core, model_or_path, None), "CPU", cpu_cfg), False

@@ -328,6 +328,187 @@ class AvatarAiWorkerTests(unittest.TestCase):
         np.testing.assert_allclose(seen[1][1], 1.0)
         self.assertEqual(vad.shape, (10,))
 
+    def test_preload_opencl_checks_usr_share_fallback_and_compile_batched_ladder(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+        import avatar_ov_gpu
+
+        with tempfile.TemporaryDirectory() as tmp:
+            share_icd = Path(tmp) / "intel.icd"
+            share_icd.write_text("/usr/lib/intel-opencl/libigdrcl.so\n", encoding="utf-8")
+            with patch.object(avatar_ov_gpu.sys, "platform", "linux"), \
+                    patch.object(avatar_ov_gpu, "_SYSTEM_INTEL_ICDS", (str(Path(tmp) / "missing.icd"), str(share_icd))), \
+                    patch.dict(os.environ, {}, clear=True), \
+                    patch.object(avatar_ov_gpu.ctypes, "CDLL"):
+                avatar_ov_gpu.preload_opencl()
+                self.assertEqual(os.environ["OCL_ICD_VENDORS"], str(share_icd))
+                self.assertEqual(os.environ["OCL_ICD_FILENAMES"], "/usr/lib/intel-opencl/libigdrcl.so")
+                self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "")
+
+        class FakeModel:
+            def __init__(self):
+                self.inputs = [type("In", (), {"any_name": "x"})()]
+                self.reshaped = None
+
+            def reshape(self, spec):
+                self.reshaped = spec
+
+        class LadderCore:
+            def __init__(self, fail_until):
+                self.fail_until = fail_until
+                self.attempts = []
+
+            def read_model(self, _path):
+                return FakeModel()
+
+            def compile_model(self, model, device, config):
+                shape = model.reshaped["x"] if isinstance(model, FakeModel) and model.reshaped else None
+                self.attempts.append((device, shape, config.get("CACHE_DIR")))
+                if len(self.attempts) <= self.fail_until:
+                    raise RuntimeError("compile failure")
+                return ("ok", device, shape)
+
+        # B8 fails -> B1 cached fails -> B1 uncached succeeds.
+        c1 = LadderCore(fail_until=2)
+        compiled, used_gpu, batch = avatar_ov_gpu.compile_batched_model(
+            c1, "ser.onnx", "GPU.1", batched_shape=[8, 48000], single_shape=[1, 48000],
+            gpu_precision="f16", cache_dir="/tmp/c"
+        )
+        self.assertTrue(used_gpu)
+        self.assertEqual(batch, 1)
+        self.assertEqual(c1.attempts, [
+            ("GPU.1", [8, 48000], "/tmp/c"),
+            ("GPU.1", [1, 48000], "/tmp/c"),
+            ("GPU.1", [1, 48000], None),
+        ])
+
+        # All GPU attempts fail -> unreshaped variable-length CPU model (never GPU padded).
+        c2 = LadderCore(fail_until=3)
+        compiled, used_gpu, batch = avatar_ov_gpu.compile_batched_model(
+            c2, "ser.onnx", "GPU.1", batched_shape=[8, 48000], single_shape=[1, 48000],
+            gpu_precision="f16", cache_dir="/tmp/c"
+        )
+        self.assertFalse(used_gpu)
+        self.assertEqual(batch, 0)
+        self.assertEqual(c2.attempts[-1], ("CPU", None, None))
+        self.assertEqual(compiled, ("ok", "CPU", None))
+
+    def test_ser_batched_matches_single_window_and_skips_unvoiced(self):
+        rng = np.random.default_rng(7)
+        samples = rng.normal(0.0, 0.2, 13 * worker.SAMPLE_RATE).astype(np.float32)
+        vad = np.ones(1300, dtype=np.float32)
+        vad[300:600] = 0.0  # Mix voiced & unvoiced windows plus a partial batch tail.
+        id2label = {"0": "neu", "1": "hap", "2": "ang", "3": "sad"}
+
+        def score_row(row):
+            mean = float(np.mean(row[:1000]))
+            std = float(np.std(row))
+            return np.array([mean, 1.5 + std, 0.2 - mean, -0.5 + mean * 2.0], dtype=np.float32)
+
+        single = worker.run_ser_windows(samples, vad, lambda b: score_row(b[0]), id2label, 1300, fixed_samples=48000)
+
+        batch_calls = []
+
+        def fake_batch(batch):
+            batch_calls.append(batch.shape)
+            # Poison tail rows with extreme logits to prove tail outputs are ignored.
+            out = np.full((batch.shape[0], 4), 100.0, dtype=np.float32)
+            for idx in range(batch.shape[0]):
+                if np.any(batch[idx]):
+                    out[idx] = score_row(batch[idx])
+            return out
+
+        batched = worker.run_ser_windows(
+            samples, vad, None, id2label, 1300, fixed_samples=48000, batch_size=8, infer_batch_fn=fake_batch
+        )
+        self.assertEqual(len(batch_calls), 2)
+        self.assertTrue(all(shape == (8, 48000) for shape in batch_calls))
+        for actual, expected in zip(batched, single):
+            np.testing.assert_allclose(actual, expected, atol=1e-6)
+
+        # 0 voiced windows produces exact zeros without invoking inference.
+        zero_vad = np.zeros(1300, dtype=np.float32)
+        zero_out = worker.run_ser_windows(
+            samples, zero_vad, None, id2label, 1300, fixed_samples=48000, batch_size=8,
+            infer_batch_fn=lambda _b: (_ for _ in ()).throw(AssertionError("must not infer")),
+        )
+        self.assertTrue(all(float(np.max(curve)) == 0.0 for curve in zero_out))
+
+    def test_ctc_two_request_async_matches_sync_with_zero_cache_and_cancel_drain(self):
+        # 48 s: cores [0..8] speech, [8..16] zero, [16..24] zero, [24..32] speech, [32..40] zero, [40..48] zero
+        # accounting for ±0.5 s CTC context -> 2 speech + 1 cached zero = 3 GPU calls.
+        t = np.arange(48 * worker.SAMPLE_RATE, dtype=np.float32) / worker.SAMPLE_RATE
+        samples = np.zeros_like(t)
+        samples[:6 * worker.SAMPLE_RATE] = 0.2 * np.sin(2.0 * np.pi * 210.0 * t[:6 * worker.SAMPLE_RATE])
+        samples[25 * worker.SAMPLE_RATE : 31 * worker.SAMPLE_RATE] = 0.3 * np.sin(2.0 * np.pi * 310.0 * t[25 * worker.SAMPLE_RATE : 31 * worker.SAMPLE_RATE])
+
+        def fake_logits(batch):
+            steps = batch.shape[1] // 320
+            logits = np.full((steps, 32), -8.0, dtype=np.float32)
+            logits[:, 0] = 6.0
+            if np.any(batch):
+                idx = SAMPLE_VOCAB["A"] if float(np.max(np.abs(batch[:1000]))) > 0.1 else SAMPLE_VOCAB["O"]
+                logits[10, 0] = -8.0
+                logits[10, idx] = 8.0
+                logits[11, 0] = -8.0
+                logits[11, SAMPLE_VOCAB["|"]] = 8.0
+            return logits
+
+        sync_res = worker.run_ctc_windows(samples, fake_logits, SAMPLE_VOCAB, 4800, fixed_samples=144000)
+
+        class FakeAsyncReq:
+            def __init__(self):
+                self.pending = None
+                self.waits = 0
+                self.calls = 0
+
+            def start_async(self, inputs):
+                self.calls += 1
+                self.pending = fake_logits(inputs[0])[None, :, :]
+
+            def wait(self):
+                self.waits += 1
+                if self.pending is None:
+                    raise RuntimeError("double wait")
+
+            def get_output_tensor(self, _idx):
+                return type("Tensor", (), {"data": self.pending})()
+
+        reqs = [FakeAsyncReq(), FakeAsyncReq()]
+        async_res = worker.run_ctc_windows(
+            samples, None, SAMPLE_VOCAB, 4800, fixed_samples=144000, async_requests=reqs
+        )
+        for i in range(4):
+            np.testing.assert_allclose(async_res[i], sync_res[i], atol=1e-6)
+        self.assertEqual(async_res[4], sync_res[4])
+        # 2 speech windows + 1 cached zero shape = 3 total GPU submissions (not 6!).
+        self.assertEqual(sum(r.calls for r in reqs), 3)
+        self.assertEqual(sum(r.waits for r in reqs), 3)
+
+        # Cancellation mid-loop drains in-flight requests cleanly.
+        drained = {"waits": 0}
+
+        class CancelReq:
+            def start_async(self, _inputs):
+                worker.CANCELLED.set()
+
+            def wait(self):
+                drained["waits"] += 1
+
+            def get_output_tensor(self, _idx):
+                return type("Tensor", (), {"data": np.zeros((1, 1, 32), dtype=np.float32)})()
+
+        try:
+            with self.assertRaises(InterruptedError):
+                worker.run_ctc_windows(
+                    samples, None, SAMPLE_VOCAB, 4800, fixed_samples=144000,
+                    async_requests=[CancelReq(), CancelReq()]
+                )
+        finally:
+            worker.CANCELLED.clear()
+        self.assertEqual(drained["waits"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

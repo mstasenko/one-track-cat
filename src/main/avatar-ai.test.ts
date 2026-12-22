@@ -2,9 +2,11 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { ensureAvatarAiModels, getAvatarAiStatus, loadAvatarModelManifest } from './avatar-models'
-import { runAvatarAiWorker, shouldFallbackToCpu } from './avatar-ai-worker'
+import { resolveElevatedAvatarNode, runAvatarAiWorker, shouldFallbackToCpu } from './avatar-ai-worker'
+import * as exportEncoder from './export-encoder'
+import * as intelDevice from './intel-device'
 import { mainNarrationSpans } from './avatar-profanity'
 
 const SOURCES_PATH = join(__dirname, '../../assets/avatar/sources.json')
@@ -148,6 +150,31 @@ send({
       })).rejects.toThrow(/boom/)
     } finally {
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('skips pkexec when an accessible discrete Intel GPU is present and elevates otherwise', async () => {
+    const nodesSpy = vi.spyOn(exportEncoder, 'accessibleIntelDecodeDevices')
+    const labelSpy = vi.spyOn(exportEncoder, 'hardwareLabelForRenderNode')
+    const restrictedSpy = vi.spyOn(intelDevice, 'restrictedIntelRenderNode')
+    try {
+      expect(await resolveElevatedAvatarNode(true)).toBeUndefined()
+      expect(nodesSpy).not.toHaveBeenCalled()
+
+      nodesSpy.mockResolvedValue(['/dev/dri/renderD129', '/dev/dri/renderD128'])
+      labelSpy.mockImplementation((node) => Promise.resolve(node === '/dev/dri/renderD129' ? 'dGPU' : 'iGPU'))
+      restrictedSpy.mockResolvedValue('/dev/dri/renderD130')
+      expect(await resolveElevatedAvatarNode(false)).toBeUndefined()
+      expect(restrictedSpy).not.toHaveBeenCalled()
+
+      // Only iGPU accessible while a discrete node is restricted -> still elevates.
+      nodesSpy.mockResolvedValue(['/dev/dri/renderD128'])
+      expect(await resolveElevatedAvatarNode(false)).toBe('/dev/dri/renderD130')
+      expect(restrictedSpy).toHaveBeenCalledOnce()
+    } finally {
+      nodesSpy.mockRestore()
+      labelSpy.mockRestore()
+      restrictedSpy.mockRestore()
     }
   })
 })

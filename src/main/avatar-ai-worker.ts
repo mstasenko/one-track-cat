@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import type { AvatarAiSpeechTrack } from '../avatar-types'
 import { avatarWorkerScriptPath } from './avatar-models'
 import { detectSwearSpansFromWords, type TimedWord } from './avatar-profanity'
+import { accessibleIntelDecodeDevices, hardwareLabelForRenderNode } from './export-encoder'
 import { restrictedIntelRenderNode } from './intel-device'
 
 const MAX_LINE_BYTES = 64_000_000
@@ -89,6 +90,14 @@ export function shouldFallbackToCpu(
   return Boolean(elevated) && !readyReceived && !aborted && (code === 126 || code === 127)
 }
 
+export async function resolveElevatedAvatarNode(useCpuOnly: boolean): Promise<string | undefined> {
+  if (useCpuOnly) return undefined
+  for (const node of await accessibleIntelDecodeDevices()) {
+    if ((await hardwareLabelForRenderNode(node)) === 'dGPU') return undefined
+  }
+  return restrictedIntelRenderNode()
+}
+
 async function runAvatarAiWorkerAttempt(
   options: AvatarAiAnalyzeOptions,
   cpuFallback: boolean
@@ -98,7 +107,7 @@ async function runAvatarAiWorkerAttempt(
   const useCpuOnly = (options.cpuOnly ?? false) || cpuFallback || process.env.otc_CPU_ONLY === '1'
   const args = ['-B', script, '--pack', options.packDir, '--models', options.modelsDir]
   if (useCpuOnly) args.push('--cpu')
-  const elevated = useCpuOnly ? undefined : await restrictedIntelRenderNode()
+  const elevated = await resolveElevatedAvatarNode(useCpuOnly)
   if (options.signal?.aborted) throw new Error('Avatar AI analysis cancelled')
   const child: ChildProcessWithoutNullStreams = spawn(
     elevated ? '/usr/bin/pkexec' : python,

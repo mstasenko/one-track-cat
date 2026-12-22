@@ -10,7 +10,7 @@ import type { NarrationPhrase } from '../narration-transcript'
 import { segmentOutputDuration, segmentPlaybackRate, timelineDuration } from '../segment-time'
 import { audioTempoFilter } from './segment-audio'
 import { ffmpegPath } from './binaries'
-import { accessibleIntelDecodeDevice, hardwareLabelForRenderNode } from './export-encoder'
+import { accessibleIntelDecodeDevices, hardwareLabelForRenderNode } from './export-encoder'
 import { ffmpegEnvironment } from './ffmpeg-environment'
 import {
   AVATAR_MOTION_HEIGHT,
@@ -389,8 +389,7 @@ async function runMotionExtractPreferred(
   fps: number,
   children: ChildProcess[]
 ): Promise<AvatarAnalysisResult['motion']> {
-  const vaapiDevice = await accessibleIntelDecodeDevice()
-  if (vaapiDevice) {
+  for (const vaapiDevice of await accessibleIntelDecodeDevices()) {
     const split = motionSplitPlan(range, fps, await hardwareLabelForRenderNode(vaapiDevice))
     if (split) {
       const merged = await runParallelVaapiMotion(request, range, fps, vaapiDevice, split, children)
@@ -400,7 +399,7 @@ async function runMotionExtractPreferred(
       const motion = await runMotionExtract(buildAvatarMotionArgs(request, range, fps, vaapiDevice), fps, children)
       if (motion.frames.length > 0) return motion
     } catch {
-      // Unsupported codec or surface format falls back silently to CPU decode.
+      // Unsupported node, codec, or surface format falls through to the next Intel node, then CPU.
     }
   }
   return runMotionExtract(buildAvatarMotionArgs(request, range, fps), fps, children)

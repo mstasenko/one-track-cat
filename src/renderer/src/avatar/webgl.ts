@@ -5,6 +5,9 @@ import { Mesh } from './mesh'
 import { sculpt } from './character'
 import { atlas, shells, vertex, fragment } from './shaders'
 import { backdropVertex, backdropFragment, lightCue, sprites } from './illumination'
+import { getStaticDeskSnapshot } from './desk'
+import { createExportResolveTarget, type ExportResolveTarget } from './export-resolve'
+import { createPixelPackRing, ExportFallbackError, type PixelPackRing } from './pixel-pack'
 import { photoPixels, analyzeCatPhoto } from './photo'
 import type { AvatarPose, CatProfile } from './types'
 
@@ -41,6 +44,14 @@ function compileProgram(gl: WebGL2RenderingContext, vert: string, frag: string):
   return program
 }
 
+export interface AvatarExportSession {
+  readonly asyncPbo: boolean
+  submitFrame: () => Uint8Array | null
+  waitFrame: (signal?: AbortSignal) => Promise<Uint8Array>
+  pendingCount: () => number
+  dispose: () => void
+}
+
 export interface AvatarRenderer {
   readonly cat: CatProfile | null
   isContextLost: () => boolean
@@ -50,7 +61,20 @@ export interface AvatarRenderer {
   relight: (lighting?: AvatarLighting, time?: number) => void
   readPixelsRgba: (target: Uint8Array, width?: number, height?: number) => void
   readPixelsRgbaView: (width?: number, height?: number) => Uint8Array
+  enableStaticDesk?: () => boolean
+  createExportSession?: (width: number, height: number, options?: { allowAsyncPbo?: boolean }) => AvatarExportSession | null
   dispose: () => void
+}
+
+const glHandle = <T>(value: T): T | null => value
+
+function bindMeshLayout(gl: WebGL2RenderingContext): void {
+  let offset = 0
+  for (const [loc, width] of [3, 3, 2, 4, 4].entries()) {
+    gl.enableVertexAttribArray(loc)
+    gl.vertexAttribPointer(loc, width, gl.FLOAT, false, 64, offset)
+    offset += width * 4
+  }
 }
 
 export async function createAvatarRenderer(
@@ -61,6 +85,7 @@ export async function createAvatarRenderer(
     alpha: true,
     premultipliedAlpha: true,
     antialias: false,
+    powerPreference: 'high-performance',
     preserveDrawingBuffer: options.preserveDrawingBuffer ?? false
   })
   if (!context) throw new Error('WebGL2 is required to render the 3D cat avatar')
@@ -70,6 +95,12 @@ export async function createAvatarRenderer(
   let vao: WebGLVertexArrayObject | null = null
   let vbo: WebGLBuffer | null = null
   let ibo: WebGLBuffer | null = null
+  let staticDeskVao: WebGLVertexArrayObject | null = null
+  let staticDeskVbo: WebGLBuffer | null = null
+  let staticDeskIbo: WebGLBuffer | null = null
+  let staticDeskCount = 0
+  let activeExportSession: AvatarExportSession | null = null
+  let activeExportSceneBind: (() => void) | null = null
   let map: WebGLTexture | null = null
   let disposed = false
   let readbackCanvas: HTMLCanvasElement | null = null
@@ -80,10 +111,20 @@ export async function createAvatarRenderer(
   function dispose(): void {
     if (disposed) return
     disposed = true
+    activeExportSession?.dispose()
+    activeExportSession = null
+    activeExportSceneBind = null
     if (map) gl.deleteTexture(map)
     if (vbo) gl.deleteBuffer(vbo)
     if (ibo) gl.deleteBuffer(ibo)
     if (vao) gl.deleteVertexArray(vao)
+    if (staticDeskVbo) gl.deleteBuffer(staticDeskVbo)
+    if (staticDeskIbo) gl.deleteBuffer(staticDeskIbo)
+    if (staticDeskVao) gl.deleteVertexArray(staticDeskVao)
+    staticDeskVao = null
+    staticDeskVbo = null
+    staticDeskIbo = null
+    staticDeskCount = 0
     gl.deleteProgram(program)
     if (backdrop) gl.deleteProgram(backdrop)
     rawReadback = null
@@ -119,12 +160,7 @@ export async function createAvatarRenderer(
     gl.bindVertexArray(vao)
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo)
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo)
-    let offset = 0
-    for (const [loc, width] of [3, 3, 2, 4, 4].entries()) {
-      gl.enableVertexAttribArray(loc)
-      gl.vertexAttribPointer(loc, width, gl.FLOAT, false, 64, offset)
-      offset += width * 4
-    }
+    bindMeshLayout(gl)
     coat = photoPixels(await loadAvatarImage(options.coatUrl), 1024)
     if (coat.width !== 1024 || coat.height !== 1024) throw new Error('Expected a 1024 square coat atlas')
   } catch (error) {
@@ -132,7 +168,7 @@ export async function createAvatarRenderer(
     throw error
   }
   let mesh: Mesh | undefined
-  let uploaded: Pick<PreparedMesh, 'count' | 'opaque' | 'fur' | 'frame'> | undefined
+  let uploaded: Pick<PreparedMesh, 'count' | 'opaque' | 'fur' | 'frame' | 'staticDeskSplit'> | undefined
   let cat: CatProfile | null = null
   let photoVersion = 0
 
@@ -170,9 +206,10 @@ export async function createAvatarRenderer(
 
   function relight(lighting?: AvatarLighting, time?: number): void {
     if (disposed || !uploaded?.count || gl.isContextLost()) return
-    const { count, opaque, fur } = uploaded
+    const { count, opaque, fur, staticDeskSplit } = uploaded
     const cue = lightCue({ lighting, time })
-    gl.viewport(0, 0, canvas.width, canvas.height)
+    if (activeExportSceneBind) activeExportSceneBind()
+    else gl.viewport(0, 0, canvas.width, canvas.height)
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
     if (cue[0]) {
       gl.useProgram(backdrop)
@@ -191,7 +228,15 @@ export async function createAvatarRenderer(
     gl.uniform4fv(lamps, cue)
     gl.uniform4fv(frameLoc, uploaded.frame)
     gl.uniform4fv(viewScaleLoc, viewScale)
-    gl.drawElements(gl.TRIANGLES, opaque, gl.UNSIGNED_INT, 0)
+    if (staticDeskSplit !== undefined && staticDeskVao && staticDeskCount > 0) {
+      gl.drawElements(gl.TRIANGLES, staticDeskSplit, gl.UNSIGNED_INT, 0)
+      gl.bindVertexArray(staticDeskVao)
+      gl.drawElements(gl.TRIANGLES, staticDeskCount, gl.UNSIGNED_INT, 0)
+      gl.bindVertexArray(vao)
+      gl.drawElements(gl.TRIANGLES, opaque - staticDeskSplit, gl.UNSIGNED_INT, staticDeskSplit * 4)
+    } else {
+      gl.drawElements(gl.TRIANGLES, opaque, gl.UNSIGNED_INT, 0)
+    }
     gl.enable(gl.BLEND)
     gl.depthMask(false)
     // Layer zero was already drawn opaque at identical depth (LESS).
@@ -203,17 +248,111 @@ export async function createAvatarRenderer(
     gl.depthMask(true)
   }
 
+  function enableStaticDesk(): boolean {
+    if (disposed || gl.isContextLost()) return false
+    if (staticDeskVao && staticDeskCount > 0) return true
+    try {
+      const snap = getStaticDeskSnapshot()
+      if (!snap.count || !snap.n) return false
+      staticDeskVao = glHandle(gl.createVertexArray())
+      staticDeskVbo = glHandle(gl.createBuffer())
+      staticDeskIbo = glHandle(gl.createBuffer())
+      if (!staticDeskVao || !staticDeskVbo || !staticDeskIbo) {
+        if (staticDeskVbo) gl.deleteBuffer(staticDeskVbo)
+        if (staticDeskIbo) gl.deleteBuffer(staticDeskIbo)
+        if (staticDeskVao) gl.deleteVertexArray(staticDeskVao)
+        staticDeskVao = null
+        staticDeskVbo = null
+        staticDeskIbo = null
+        return false
+      }
+      gl.bindVertexArray(staticDeskVao)
+      gl.bindBuffer(gl.ARRAY_BUFFER, staticDeskVbo)
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, staticDeskIbo)
+      gl.bufferData(gl.ARRAY_BUFFER, snap.vertices, gl.STATIC_DRAW)
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, snap.indices, gl.STATIC_DRAW)
+      bindMeshLayout(gl)
+      gl.bindVertexArray(vao)
+      staticDeskCount = snap.count
+      return true
+    } catch {
+      if (staticDeskVbo) gl.deleteBuffer(staticDeskVbo)
+      if (staticDeskIbo) gl.deleteBuffer(staticDeskIbo)
+      if (staticDeskVao) gl.deleteVertexArray(staticDeskVao)
+      staticDeskVao = null
+      staticDeskVbo = null
+      staticDeskIbo = null
+      staticDeskCount = 0
+      gl.bindVertexArray(vao)
+      return false
+    }
+  }
+
+  function createExportSession(
+    width: number,
+    height: number,
+    sessionOptions: { allowAsyncPbo?: boolean } = {}
+  ): AvatarExportSession | null {
+    if (disposed || gl.isContextLost()) return null
+    activeExportSession?.dispose()
+    const target: ExportResolveTarget | null = createExportResolveTarget(gl, width, height)
+    if (!target) return null
+    const pbo: PixelPackRing | null = sessionOptions.allowAsyncPbo === false
+      ? null
+      : createPixelPackRing(gl, width, height, { slots: 2 })
+    let sessionDisposed = false
+    const session: AvatarExportSession = {
+      asyncPbo: pbo !== null,
+      submitFrame: () => {
+        if (sessionDisposed || disposed || gl.isContextLost()) throw new Error('WebGL2 context was lost during avatar render')
+        target.resolve()
+        if (!pbo) {
+          const frame = target.readSync()
+          target.finishRead()
+          return frame
+        }
+        try {
+          pbo.submit()
+          target.finishRead()
+          return pbo.tryReadReady()
+        } catch (error) {
+          target.finishRead()
+          throw error
+        }
+      },
+      waitFrame: async (signal?: AbortSignal) => {
+        if (!pbo) throw new ExportFallbackError('No pending async pixel pack frame')
+        return pbo.waitNext(signal)
+      },
+      pendingCount: () => (pbo ? pbo.pendingCount() : 0),
+      dispose: () => {
+        if (sessionDisposed) return
+        sessionDisposed = true
+        if (activeExportSession === session) {
+          activeExportSession = null
+          activeExportSceneBind = null
+        }
+        pbo?.dispose()
+        target.dispose()
+      }
+    }
+    activeExportSession = session
+    activeExportSceneBind = target.bindScene
+    return session
+  }
+
   function draw(pose: Partial<AvatarPose>, preview: boolean | number = false): void {
     if (disposed || !cat || gl.isContextLost()) return
     mesh ??= new Mesh()
     mesh.detail = typeof preview === 'number' ? preview : (preview ? 0.5 : 1)
+    mesh.skipStaticDesk = staticDeskVao !== null && staticDeskCount > 0
     drawPrepared(sculpt(mesh, cat, pose), pose)
   }
 
   function drawPrepared(prepared: PreparedMesh, pose: Partial<AvatarPose>): void {
     if (disposed || gl.isContextLost()) throw new Error('WebGL2 context was lost during avatar render')
-    const { vertices, indices, n, count, opaque, fur, frame } = prepared
-    uploaded = { count, opaque, fur, frame }
+    const { vertices, indices, n, count, opaque, fur, frame, staticDeskSplit } = prepared
+    uploaded = { count, opaque, fur, frame, staticDeskSplit }
     updateViewScale(pose.soloDrone ? 'none' : pose.neckwear)
     gl.bindVertexArray(vao)
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo)
@@ -286,6 +425,8 @@ export async function createAvatarRenderer(
     relight,
     readPixelsRgba,
     readPixelsRgbaView,
+    enableStaticDesk,
+    createExportSession,
     dispose
   }
 }

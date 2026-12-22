@@ -123,7 +123,7 @@ const KEYBOARD_ROWS: readonly (readonly number[])[] = [
   [1.25, 1.25, 1.25, 5.25, 1, 1, 1, 1, 1, 1]
 ]
 
-interface DeskSnapshot {
+export interface DeskSnapshot {
   vertices: Float32Array
   indices: Uint32Array
   n: number
@@ -132,7 +132,7 @@ interface DeskSnapshot {
 
 let cachedStaticDesk: DeskSnapshot | null = null
 
-function getStaticDeskSnapshot(): DeskSnapshot {
+export function getStaticDeskSnapshot(): DeskSnapshot {
   if (cachedStaticDesk) return cachedStaticDesk
   const tmp = new Mesh()
   tmp.detail = 1
@@ -217,7 +217,8 @@ export function peripherals(m: Mesh, q: AvatarPose): void {
   m.detail = 1
   const planeAt: Transform3 = ([x, y, h]) => plane([512 + x, y, h])
   slab(m, planeAt, 468, 192, 43, [[1, -10], [0, -6], [2, 0], [5, 2], [191.9, 2]], bed, 80, [-285 + q.mouseX, 4 + q.mouseY, 0, 0])
-  m.appendSnapshot(getStaticDeskSnapshot())
+  if (m.skipStaticDesk) m.staticDeskSplit = m.count
+  else m.appendSnapshot(getStaticDeskSnapshot())
   dynamicKeys(m, q)
   renderMouse(m, q)
   m.detail = detail

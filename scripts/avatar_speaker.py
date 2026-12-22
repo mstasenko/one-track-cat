@@ -42,23 +42,71 @@ def fbank(pcm, bank, window):
     return np.log(np.maximum(power @ bank, np.finfo(np.float32).eps))
 
 
-def encode(samples, spans, compiled, cancelled, speed=1.0):
+def _fill_encode_batch(batch, samples, group, bank, window, speed):
+    for row, (a, b, _, _) in zip(batch, group):
+        pcm = samples[a * 160:b * 160]
+        if speed != 1:
+            pcm = np.interp(np.arange(0, len(pcm), speed), np.arange(len(pcm)), pcm).astype('f')
+        feats = fbank(pcm, bank, window)
+        # The CAM pooling kernel requires 100 frames after stride 2.
+        row[:] = (feats - feats.mean(axis=0))[np.arange(200) % len(feats)]
+    if len(group) < len(batch):
+        batch[len(group):] = 0.0
+
+
+def encode(samples, spans, compiled, cancelled, speed=1.0, *, use_async=False):
     bank = mel_filters()
     window = (np.hanning(400) ** 0.85).astype('f')
-    batch = np.zeros((BATCH, 200, 80), dtype='f')
     vectors = np.empty((len(spans), 192), dtype='f')
-    for pos in range(0, len(spans), BATCH):
-        if cancelled.is_set():
-            raise InterruptedError("Avatar AI analysis cancelled")
-        group = spans[pos:pos + BATCH]
-        for row, (a, b, _, _) in zip(batch, group):
-            pcm = samples[a * 160:b * 160]
-            if speed != 1:
-                pcm = np.interp(np.arange(0, len(pcm), speed), np.arange(len(pcm)), pcm).astype('f')
-            feats = fbank(pcm, bank, window)
-            # The CAM pooling kernel requires 100 frames after stride 2.
-            row[:] = (feats - feats.mean(axis=0))[np.arange(200) % len(feats)]
-        vectors[pos:pos + len(group)] = compiled([batch])[0][:len(group)]
+    request = None
+    if use_async and hasattr(compiled, "create_infer_request"):
+        candidate = compiled.create_infer_request()
+        if hasattr(candidate, "start_async") and hasattr(candidate, "wait"):
+            request = candidate
+    if request is None:
+        batch = np.zeros((BATCH, 200, 80), dtype='f')
+        for pos in range(0, len(spans), BATCH):
+            if cancelled.is_set():
+                raise InterruptedError("Avatar AI analysis cancelled")
+            group = spans[pos:pos + BATCH]
+            _fill_encode_batch(batch, samples, group, bank, window, speed)
+            vectors[pos:pos + len(group)] = compiled([batch])[0][:len(group)]
+        return vectors
+
+    # Double-buffer input batches so host filterbank prep overlaps dGPU CAM++ inference.
+    buffers = (np.zeros((BATCH, 200, 80), dtype='f'), np.zeros((BATCH, 200, 80), dtype='f'))
+    in_flight = None
+    slot = 0
+    try:
+        for pos in range(0, len(spans), BATCH):
+            if cancelled.is_set():
+                raise InterruptedError("Avatar AI analysis cancelled")
+            group = spans[pos:pos + BATCH]
+            buf = buffers[slot]
+            _fill_encode_batch(buf, samples, group, bank, window, speed)
+            if in_flight is not None:
+                prev_pos, prev_count = in_flight
+                in_flight = None
+                request.wait()
+                vectors[prev_pos:prev_pos + prev_count] = np.array(
+                    request.get_output_tensor(0).data[:prev_count], copy=True
+                )
+            request.start_async({0: buf})
+            in_flight = (pos, len(group))
+            slot ^= 1
+        if in_flight is not None:
+            prev_pos, prev_count = in_flight
+            in_flight = None
+            request.wait()
+            vectors[prev_pos:prev_pos + prev_count] = np.array(
+                request.get_output_tensor(0).data[:prev_count], copy=True
+            )
+    finally:
+        if in_flight is not None:
+            try:
+                request.wait()
+            except Exception:
+                pass
     return vectors
 
 
@@ -156,7 +204,7 @@ def envelope(reject):
     return (t * t * (3 - 2 * t)).astype(np.float32)
 
 
-def distinct_voices(samples, spans, sims, compiled, cancelled):
+def distinct_voices(samples, spans, sims, compiled, cancelled, *, use_async=False):
     # A single voice changing register and gain can produce two confident clusters.
     # Veto a split if modest opposing speed shifts make their timbres match.
     main, other = sims.T
@@ -166,7 +214,8 @@ def distinct_voices(samples, spans, sims, compiled, cancelled):
         if len(confident) < 6 or periodicity(samples, confident) < 0.35:
             return False
         probe = confident[np.linspace(0, len(confident) - 1, 16).round().astype(int)]
-        pairs.append([unit(unit(encode(samples, probe, compiled, cancelled, speed)).mean(0))
+        pairs.append([unit(unit(encode(samples, probe, compiled, cancelled, speed, use_async=use_async)
+                                if use_async else encode(samples, probe, compiled, cancelled, speed)).mean(0))
                       for speed in (0.85, 1.15)])
     return all(x @ y < 0.60 for x, y in zip(pairs[0], reversed(pairs[1])))
 
@@ -197,7 +246,7 @@ def speaker_gate(samples, vad, spans, sims):
     return envelope(reject | (padded & (margin == 0)))
 
 
-def track(samples, vad, model_path, cancelled, device="CPU", cache_dir=None):
+def track(samples, vad, model_path, cancelled, device="CPU", cache_dir=None, *, use_async=False):
     if not model_path.is_file() or np.count_nonzero(vad > 0.5) < 1600:
         return None
     spans = np.asarray(list(windows(vad)))
@@ -210,13 +259,17 @@ def track(samples, vad, model_path, cancelled, device="CPU", cache_dir=None):
     core = ov.Core()
     model = core.read_model(model_path)
     model.reshape([BATCH, 200, 80])
-    compiled, _ = avatar_ov_gpu.compile_model(
+    compiled, on_gpu = avatar_ov_gpu.compile_model(
         core, model, device, gpu_precision="f16", cpu_threads=8, cache_dir=cache_dir
     )
     del model
+    async_gpu = bool(use_async and on_gpu)
     try:
-        sims = split(encode(samples, spans, compiled, cancelled), spans, vad, level)
-        if sims is None or not distinct_voices(samples, spans, sims, compiled, cancelled):
+        vectors = (encode(samples, spans, compiled, cancelled, use_async=True)
+                   if async_gpu else encode(samples, spans, compiled, cancelled))
+        sims = split(vectors, spans, vad, level)
+        if sims is None or not (distinct_voices(samples, spans, sims, compiled, cancelled, use_async=True)
+                                if async_gpu else distinct_voices(samples, spans, sims, compiled, cancelled)):
             return None
     finally:
         del compiled, core

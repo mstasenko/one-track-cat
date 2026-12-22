@@ -122,18 +122,24 @@ async function renderDevices(): Promise<RenderDevice[]> {
   }
 }
 
-/** Returns the highest-ranked accessible Intel VAAPI render node (dGPU first, then iGPU). */
-export async function accessibleIntelDecodeDevice(): Promise<string | undefined> {
-  if (process.platform !== 'linux' || process.env.otc_CPU_ONLY === '1') return undefined
+/** Returns all accessible Intel VAAPI render nodes ordered dGPU first, then iGPU. */
+export async function accessibleIntelDecodeDevices(): Promise<string[]> {
+  if (process.platform !== 'linux' || process.env.otc_CPU_ONLY === '1') return []
+  const accessible: string[] = []
   for (const device of await renderDevices()) {
     try {
       await access(device.path, constants.R_OK | constants.W_OK)
-      return device.path
+      accessible.push(device.path)
     } catch {
       // Skip restricted nodes so callers never trigger elevation prompts for decode.
     }
   }
-  return undefined
+  return accessible
+}
+
+/** Returns the highest-ranked accessible Intel VAAPI render node (dGPU first, then iGPU). */
+export async function accessibleIntelDecodeDevice(): Promise<string | undefined> {
+  return (await accessibleIntelDecodeDevices())[0]
 }
 
 const decodeProbeCache = new Map<string, boolean>()

@@ -11,6 +11,7 @@ bounded:
 Protocol: line-delimited JSON on stdin/stdout; diagnostics go to stderr.
 """
 import argparse
+from collections import deque
 import contextlib
 import gc
 import json
@@ -39,6 +40,7 @@ CTC_CORE_SECONDS = 8.0
 CTC_CONTEXT_SECONDS = 0.5
 SER_WINDOW_SECONDS = 3.0
 SER_STRIDE_SECONDS = 1.0
+SER_BATCH_SIZE = 8
 MAX_WORDS = 40_000
 
 PROTOCOL = sys.stdout
@@ -209,49 +211,124 @@ def decode_ctc_window(logits, win_start_s, win_dur_s, core_start_s, core_end_s, 
     )
 
 
-def run_ctc_windows(samples, infer_fn, vocab, total_frames, fixed_samples=0):
+def _append_ctc_decoded(decoded, all_t, all_seal, all_open, all_spread, all_round, words):
+    t_v, s_v, o_v, sp_v, r_v, w_v = decoded
+    all_t.extend(t_v)
+    all_seal.extend(s_v)
+    all_open.extend(o_v)
+    all_spread.extend(sp_v)
+    all_round.extend(r_v)
+    for ws, we, text in w_v:
+        if len(words) < MAX_WORDS:
+            words.append(dict(start=round(ws, 3), end=round(we, 3), text=text))
+
+
+def _create_async_requests(compiled, count=2):
+    if not hasattr(compiled, "create_infer_request"):
+        return None
+    reqs = []
+    for _ in range(count):
+        req = compiled.create_infer_request()
+        if not (hasattr(req, "start_async") and hasattr(req, "wait")):
+            return None
+        reqs.append(req)
+    return reqs
+
+
+def run_ctc_windows(samples, infer_fn, vocab, total_frames, fixed_samples=0, *, async_requests=None):
     tables = build_ctc_viseme_tables(vocab)
     dur_s = samples.size / SAMPLE_RATE
     all_t, all_seal, all_open, all_spread, all_round = [], [], [], [], []
     words = []
     zero_logits = {}
-    core_start = 0.0
-    while core_start < dur_s - 1e-4:
-        if CANCELLED.is_set():
-            raise InterruptedError("Avatar AI analysis cancelled")
-        core_end = min(dur_s, core_start + CTC_CORE_SECONDS)
-        win_start = max(0.0, core_start - CTC_CONTEXT_SECONDS)
-        win_end = min(dur_s, core_end + CTC_CONTEXT_SECONDS)
-        s0 = int(round(win_start * SAMPLE_RATE))
-        s1 = int(round(win_end * SAMPLE_RATE))
-        seg = samples[s0:s1]
-        if seg.size >= 400:
-            norm = normalize_wave(seg)
-            if fixed_samples > 0 and norm.size != fixed_samples:
-                norm = np.pad(norm, (0, fixed_samples - norm.size)) if norm.size < fixed_samples else norm[:fixed_samples]
-                win_dur_s = fixed_samples / SAMPLE_RATE
-            else:
-                win_dur_s = seg.size / SAMPLE_RATE
-            if not np.any(norm):
+    free_slots = deque(range(len(async_requests))) if async_requests else deque()
+    pending = deque()
+
+    def retire_one():
+        entry = pending.popleft()
+        if entry[0] == "cached":
+            _, win_start, win_dur_s, core_start, core_end, zkey = entry
+            logits = zero_logits[zkey]
+        else:
+            _, slot, req, _host_buf, win_start, win_dur_s, core_start, core_end, cache_zero = entry
+            try:
+                req.wait()
+                logits = np.array(req.get_output_tensor(0).data[0], copy=True)
+            finally:
+                free_slots.append(slot)
+            if cache_zero is not None:
+                zero_logits[cache_zero] = np.array(logits, copy=True)
+        decoded = decode_ctc_window(logits, win_start, win_dur_s, core_start, core_end, tables)
+        _append_ctc_decoded(decoded, all_t, all_seal, all_open, all_spread, all_round, words)
+        progress("Analyzing speech phonemes", 0.25 + 0.50 * min(1.0, core_end / max(0.01, dur_s)))
+
+    try:
+        core_start = 0.0
+        while core_start < dur_s - 1e-4:
+            if CANCELLED.is_set():
+                raise InterruptedError("Avatar AI analysis cancelled")
+            core_end = min(dur_s, core_start + CTC_CORE_SECONDS)
+            win_start = max(0.0, core_start - CTC_CONTEXT_SECONDS)
+            win_end = min(dur_s, core_end + CTC_CONTEXT_SECONDS)
+            s0 = int(round(win_start * SAMPLE_RATE))
+            s1 = int(round(win_end * SAMPLE_RATE))
+            seg = samples[s0:s1]
+            if seg.size >= 400:
+                norm = normalize_wave(seg)
+                if fixed_samples > 0 and norm.size != fixed_samples:
+                    norm = np.pad(norm, (0, fixed_samples - norm.size)) if norm.size < fixed_samples else norm[:fixed_samples]
+                    win_dur_s = fixed_samples / SAMPLE_RATE
+                else:
+                    win_dur_s = seg.size / SAMPLE_RATE
+                is_zero = not np.any(norm)
                 zkey = norm.shape
-                if zkey not in zero_logits:
-                    zero_logits[zkey] = np.array(infer_fn(norm[None, :]), copy=True)
-                logits = zero_logits[zkey]
-            else:
-                logits = infer_fn(norm[None, :])
-            t_v, s_v, o_v, sp_v, r_v, w_v = decode_ctc_window(
-                logits, win_start, win_dur_s, core_start, core_end, tables
-            )
-            all_t.extend(t_v)
-            all_seal.extend(s_v)
-            all_open.extend(o_v)
-            all_spread.extend(sp_v)
-            all_round.extend(r_v)
-            for ws, we, text in w_v:
-                if len(words) < MAX_WORDS:
-                    words.append(dict(start=round(ws, 3), end=round(we, 3), text=text))
-        core_start = core_end
-        progress("Analyzing speech phonemes", 0.25 + 0.50 * min(1.0, core_start / max(0.01, dur_s)))
+                if not async_requests:
+                    if is_zero:
+                        if zkey not in zero_logits:
+                            zero_logits[zkey] = np.array(infer_fn(norm[None, :]), copy=True)
+                        logits = zero_logits[zkey]
+                    else:
+                        logits = infer_fn(norm[None, :])
+                    decoded = decode_ctc_window(logits, win_start, win_dur_s, core_start, core_end, tables)
+                    _append_ctc_decoded(decoded, all_t, all_seal, all_open, all_spread, all_round, words)
+                    progress("Analyzing speech phonemes", 0.25 + 0.50 * min(1.0, core_end / max(0.01, dur_s)))
+                elif is_zero and zkey in zero_logits:
+                    pending.append(("cached", win_start, win_dur_s, core_start, core_end, zkey))
+                    if not free_slots:
+                        retire_one()
+                else:
+                    if is_zero:
+                        # Finish earlier work once for an unseen zero shape so consecutive
+                        # silent windows reuse the cached logits without duplicate GPU runs.
+                        while pending:
+                            retire_one()
+                    while not free_slots:
+                        retire_one()
+                    slot = free_slots.popleft()
+                    req = async_requests[slot]
+                    host_buf = np.array(norm[None, :], copy=True)
+                    try:
+                        req.start_async({0: host_buf})
+                    except Exception:
+                        free_slots.append(slot)
+                        raise
+                    pending.append(("live", slot, req, host_buf, win_start, win_dur_s, core_start, core_end,
+                                    zkey if is_zero else None))
+                    if is_zero:
+                        retire_one()
+            core_start = core_end
+            if seg.size < 400:
+                progress("Analyzing speech phonemes", 0.25 + 0.50 * min(1.0, core_start / max(0.01, dur_s)))
+        while pending:
+            retire_one()
+    finally:
+        while pending:
+            entry = pending.popleft()
+            if entry[0] == "live":
+                try:
+                    entry[2].wait()
+                except Exception:
+                    pass
 
     grid = np.arange(total_frames, dtype=np.float32) / FRAME_RATE
     if not all_t:
@@ -266,19 +343,11 @@ def run_ctc_windows(samples, infer_fn, vocab, total_frames, fixed_samples=0):
     return seal, open_c, spread, round_c, words
 
 
-def run_ser_windows(samples, vad, infer_fn, id2label, total_frames, fixed_samples=0):
-    """Run SUPERB emotion priors only on voiced windows (mean VAD >= 0.40)."""
-    hap = np.zeros(total_frames, dtype=np.float32)
-    ang = np.zeros(total_frames, dtype=np.float32)
-    sad = np.zeros(total_frames, dtype=np.float32)
+def _select_ser_windows(samples, vad, total_frames):
     dur_s = samples.size / SAMPLE_RATE
+    centers, voiced = [], []
     if dur_s < 0.8:
-        return hap, ang, sad
-    label_idx = {str(v).lower(): int(k) for k, v in id2label.items()}
-    hap_i = label_idx.get("hap", 1)
-    ang_i = label_idx.get("ang", 2)
-    sad_i = label_idx.get("sad", 3)
-    centers, h_vals, a_vals, s_vals = [], [], [], []
+        return centers, voiced
     start = 0.0
     while start < dur_s - 0.5:
         if CANCELLED.is_set():
@@ -289,29 +358,78 @@ def run_ser_windows(samples, vad, infer_fn, id2label, total_frames, fixed_sample
             f1 = min(total_frames, int(end * FRAME_RATE))
             voiced_ratio = float(np.mean(vad[f0:f1])) if f1 > f0 else 0.0
             center = 0.5 * (start + end)
+            center_idx = len(centers)
+            centers.append(center)
             if voiced_ratio >= 0.40:
-                seg = samples[int(start * SAMPLE_RATE) : int(end * SAMPLE_RATE)]
-                norm = normalize_wave(seg)
-                if fixed_samples > 0 and norm.size != fixed_samples:
-                    norm = np.pad(norm, (0, fixed_samples - norm.size)) if norm.size < fixed_samples else norm[:fixed_samples]
-                logits = infer_fn(norm[None, :])
-                probs = softmax_last(logits.astype(np.float32))
-                centers.append(center)
-                h_vals.append(float(probs[hap_i]) if hap_i < probs.size else 0.0)
-                a_vals.append(float(probs[ang_i]) if ang_i < probs.size else 0.0)
-                s_vals.append(float(probs[sad_i]) if sad_i < probs.size else 0.0)
-            else:
-                centers.append(center)
-                h_vals.append(0.0)
-                a_vals.append(0.0)
-                s_vals.append(0.0)
+                voiced.append((center_idx, start, end))
         start += SER_STRIDE_SECONDS
-        progress("Analyzing speech emotion", 0.78 + 0.20 * min(1.0, start / max(0.01, dur_s)))
-    if centers:
-        grid = np.arange(total_frames, dtype=np.float32) / FRAME_RATE
-        hap = np.interp(grid, centers, h_vals).astype(np.float32)
-        ang = np.interp(grid, centers, a_vals).astype(np.float32)
-        sad = np.interp(grid, centers, s_vals).astype(np.float32)
+    return centers, voiced
+
+
+def _prepare_ser_segment(samples, start, end, fixed_samples):
+    norm = normalize_wave(samples[int(start * SAMPLE_RATE) : int(end * SAMPLE_RATE)])
+    if fixed_samples > 0 and norm.size != fixed_samples:
+        return np.pad(norm, (0, fixed_samples - norm.size)) if norm.size < fixed_samples else norm[:fixed_samples]
+    return norm
+
+
+def run_ser_windows(samples, vad, infer_fn, id2label, total_frames, fixed_samples=0,
+                    *, batch_size=1, infer_batch_fn=None):
+    """Run SUPERB emotion priors only on voiced windows (mean VAD >= 0.40)."""
+    hap = np.zeros(total_frames, dtype=np.float32)
+    ang = np.zeros(total_frames, dtype=np.float32)
+    sad = np.zeros(total_frames, dtype=np.float32)
+    centers, voiced = _select_ser_windows(samples, vad, total_frames)
+    if not centers:
+        return hap, ang, sad
+    if not voiced:
+        progress("Analyzing speech emotion", 0.98)
+        return hap, ang, sad
+    label_idx = {str(v).lower(): int(k) for k, v in id2label.items()}
+    hap_i = label_idx.get("hap", 1)
+    ang_i = label_idx.get("ang", 2)
+    sad_i = label_idx.get("sad", 3)
+    h_vals = [0.0] * len(centers)
+    a_vals = [0.0] * len(centers)
+    s_vals = [0.0] * len(centers)
+    dur_s = max(0.01, samples.size / SAMPLE_RATE)
+    use_batch = batch_size > 1 and infer_batch_fn is not None and fixed_samples > 0
+    if use_batch:
+        batch = np.zeros((batch_size, fixed_samples), dtype=np.float32)
+        for pos in range(0, len(voiced), batch_size):
+            if CANCELLED.is_set():
+                raise InterruptedError("Avatar AI analysis cancelled")
+            group = voiced[pos : pos + batch_size]
+            for row_idx, (_, start, end) in enumerate(group):
+                batch[row_idx] = _prepare_ser_segment(samples, start, end, fixed_samples)
+            if len(group) < batch_size:
+                batch[len(group) :] = 0.0
+            logits_batch = np.asarray(infer_batch_fn(batch), dtype=np.float32)
+            if logits_batch.ndim != 2 or logits_batch.shape[0] < len(group):
+                raise RuntimeError("SER batched output shape mismatch")
+            probs_batch = softmax_last(logits_batch[: len(group)])
+            for row_idx, (center_idx, _, _) in enumerate(group):
+                probs = probs_batch[row_idx]
+                h_vals[center_idx] = float(probs[hap_i]) if hap_i < probs.size else 0.0
+                a_vals[center_idx] = float(probs[ang_i]) if ang_i < probs.size else 0.0
+                s_vals[center_idx] = float(probs[sad_i]) if sad_i < probs.size else 0.0
+            last_end = group[-1][2]
+            progress("Analyzing speech emotion", 0.78 + 0.20 * min(1.0, last_end / dur_s))
+    else:
+        for center_idx, start, end in voiced:
+            if CANCELLED.is_set():
+                raise InterruptedError("Avatar AI analysis cancelled")
+            norm = _prepare_ser_segment(samples, start, end, fixed_samples)
+            logits = infer_fn(norm[None, :])
+            probs = softmax_last(logits.astype(np.float32))
+            h_vals[center_idx] = float(probs[hap_i]) if hap_i < probs.size else 0.0
+            a_vals[center_idx] = float(probs[ang_i]) if ang_i < probs.size else 0.0
+            s_vals[center_idx] = float(probs[sad_i]) if sad_i < probs.size else 0.0
+            progress("Analyzing speech emotion", 0.78 + 0.20 * min(1.0, end / dur_s))
+    grid = np.arange(total_frames, dtype=np.float32) / FRAME_RATE
+    hap = np.interp(grid, centers, h_vals).astype(np.float32)
+    ang = np.interp(grid, centers, a_vals).astype(np.float32)
+    sad = np.interp(grid, centers, s_vals).astype(np.float32)
     return hap, ang, sad
 
 
@@ -325,6 +443,18 @@ def _make_infer_fn(compiled):
 
         return infer
     return lambda batch: compiled([batch])[0][0]
+
+
+def _make_batch_infer_fn(compiled):
+    if hasattr(compiled, "create_infer_request"):
+        req = compiled.create_infer_request()
+
+        def infer(batch):
+            req.infer({0: batch})
+            return np.array(req.get_output_tensor(0).data, copy=True)
+
+        return infer
+    return lambda batch: np.asarray(compiled([batch])[0], dtype=np.float32)
 
 
 def separate_with_module(samples, mod, infer, *, submit=None, wait=None):
@@ -462,7 +592,8 @@ def analyze_request(request, args, device="CPU"):
 
     progress("Identifying main voice", 0.20)
     try:
-        gate = avatar_speaker.track(samples, vad, models_dir / "speaker/model_fp16.onnx", CANCELLED, device, cache_dir)
+        gate = avatar_speaker.track(samples, vad, models_dir / "speaker/model_fp16.onnx",
+                                    CANCELLED, device, cache_dir, use_async=True)
     except InterruptedError:
         raise
     except Exception as err:
@@ -481,8 +612,10 @@ def analyze_request(request, args, device="CPU"):
         core, ctc_path, device, gpu_precision="f32", cache_dir=cache_dir, static_shape=[1, ctc_samples]
     )
     try:
+        ctc_async = _create_async_requests(ctc_model, 2) if ctc_gpu else None
         seal, open_c, spread, round_c, words = run_ctc_windows(
-            samples, _make_infer_fn(ctc_model), vocab, total_frames, ctc_samples if ctc_gpu else 0
+            samples, _make_infer_fn(ctc_model), vocab, total_frames,
+            ctc_samples if ctc_gpu else 0, async_requests=ctc_async
         )
     finally:
         del ctc_model
@@ -497,21 +630,54 @@ def analyze_request(request, args, device="CPU"):
     ser_path, ser_cfg = models_dir / "ser/model_fp16.onnx", models_dir / "ser/config.json"
     ser_gpu = False
     if use_ser and ser_path.is_file() and ser_cfg.is_file():
-        id2label = json.loads(ser_cfg.read_text(encoding="utf-8")).get("id2label", {})
-        ser_samples = int(round(SER_WINDOW_SECONDS * SAMPLE_RATE))
-        ser_model, ser_gpu = avatar_ov_gpu.compile_model(
-            core, ser_path, device, gpu_precision="f16", cache_dir=cache_dir, static_shape=[1, ser_samples]
-        )
-        try:
-            hap, ang, sad = run_ser_windows(
-                samples, vad, _make_infer_fn(ser_model), id2label, total_frames, ser_samples if ser_gpu else 0
-            )
-        finally:
-            del ser_model
-            gc.collect()
-        if gate is not None:
-            for curve in (hap, ang, sad):
-                curve *= gate
+        _, voiced_ser = _select_ser_windows(samples, vad, total_frames)
+        if voiced_ser:
+            id2label = json.loads(ser_cfg.read_text(encoding="utf-8")).get("id2label", {})
+            ser_samples = int(round(SER_WINDOW_SECONDS * SAMPLE_RATE))
+            if device != "CPU" and len(voiced_ser) >= 4:
+                ser_model, ser_gpu, ser_batch = avatar_ov_gpu.compile_batched_model(
+                    core, ser_path, device, batched_shape=[SER_BATCH_SIZE, ser_samples],
+                    single_shape=[1, ser_samples], gpu_precision="f16", cache_dir=cache_dir
+                )
+            else:
+                ser_model, ser_gpu = avatar_ov_gpu.compile_model(
+                    core, ser_path, device, gpu_precision="f16", cache_dir=cache_dir, static_shape=[1, ser_samples]
+                )
+                ser_batch = 1 if ser_gpu else 0
+            try:
+                if ser_batch > 1:
+                    try:
+                        hap, ang, sad = run_ser_windows(
+                            samples, vad, None, id2label, total_frames, ser_samples,
+                            batch_size=ser_batch, infer_batch_fn=_make_batch_infer_fn(ser_model)
+                        )
+                    except InterruptedError:
+                        raise
+                    except Exception as err:
+                        print(f"Avatar SER batched fallback to B1: {err}", file=sys.stderr, flush=True)
+                        del ser_model
+                        gc.collect()
+                        ser_model, ser_gpu = avatar_ov_gpu.compile_model(
+                            core, ser_path, device, gpu_precision="f16", cache_dir=cache_dir,
+                            static_shape=[1, ser_samples]
+                        )
+                        hap, ang, sad = run_ser_windows(
+                            samples, vad, _make_infer_fn(ser_model), id2label, total_frames,
+                            ser_samples if ser_gpu else 0
+                        )
+                else:
+                    hap, ang, sad = run_ser_windows(
+                        samples, vad, _make_infer_fn(ser_model), id2label, total_frames,
+                        ser_samples if ser_gpu else 0
+                    )
+            finally:
+                del ser_model
+                gc.collect()
+            if gate is not None:
+                for curve in (hap, ang, sad):
+                    curve *= gate
+        else:
+            progress("Analyzing speech emotion", 0.98)
 
     progress("Finalizing avatar speech track", 1.0)
     return dict(

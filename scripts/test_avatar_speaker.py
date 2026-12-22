@@ -108,6 +108,64 @@ class SpeakerTests(unittest.TestCase):
         self.assertIsNotNone(sims_fg)
         self.assertTrue(np.all(sims_fg[~opener, 0] > sims_fg[~opener, 1]))
 
+    def test_encode_async_double_buffer_matches_sync_and_drains_on_cancel(self):
+        import threading
+
+        def fake_embed(batch):
+            return np.stack([
+                np.full(192, float(np.mean(row)), dtype=np.float32) + np.arange(192, dtype=np.float32) * 1e-4
+                for row in batch
+            ])
+
+        spans = self.spans[:19]  # 2 full batches of 8 + 1 partial tail batch of 3.
+        cancelled = threading.Event()
+        sync_out = speaker.encode(self.audio, spans, lambda inputs: [fake_embed(inputs[0])], cancelled)
+
+        class FakeReq:
+            def __init__(self):
+                self.pending = None
+                self.submits = 0
+                self.waits = 0
+
+            def start_async(self, inputs):
+                self.submits += 1
+                self.pending = fake_embed(inputs[0].copy())
+
+            def wait(self):
+                self.waits += 1
+
+            def get_output_tensor(self, _idx):
+                return type("Tensor", (), {"data": self.pending})()
+
+        req = FakeReq()
+        fake_compiled = type("Compiled", (), {"create_infer_request": lambda _self: req})()
+        async_out = speaker.encode(self.audio, spans, fake_compiled, cancelled, use_async=True)
+        np.testing.assert_allclose(async_out, sync_out, atol=1e-6)
+        self.assertEqual(req.submits, 3)
+        self.assertEqual(req.waits, 3)
+
+        # Cancellation after first async submit drains the in-flight request cleanly.
+        cancel_event = threading.Event()
+
+        class CancelReq:
+            def __init__(self):
+                self.waits = 0
+
+            def start_async(self, _inputs):
+                cancel_event.set()
+
+            def wait(self):
+                self.waits += 1
+
+            def get_output_tensor(self, _idx):
+                return type("Tensor", (), {"data": np.zeros((speaker.BATCH, 192), dtype=np.float32)})()
+
+        creq = CancelReq()
+        cancel_compiled = type("Compiled", (), {"create_infer_request": lambda _self: creq})()
+        with self.assertRaises(InterruptedError):
+            speaker.encode(self.audio, spans, cancel_compiled, cancel_event, use_async=True)
+        self.assertEqual(creq.waits, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

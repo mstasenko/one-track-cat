@@ -74,6 +74,8 @@ export class Mesh {
   count = 0
   fur = 0
   opaque = 0
+  skipStaticDesk = false
+  staticDeskSplit: number | undefined = undefined
   frame = new Float32Array(20)
   vertices = new Float32Array(285000 * 16)
   indices = new Uint32Array(1450000)
@@ -83,6 +85,7 @@ export class Mesh {
     this.count = 0
     this.fur = 0
     this.opaque = 0
+    this.staticDeskSplit = undefined
     return this
   }
 
