@@ -313,8 +313,7 @@ class FlashAttentionSession::Impl final {
         const auto count = std::min(kQueries, windows_ - start);
         fillFlashDirectOrderedIds(plan, start, count, kQueries, capacity_, packedIds_.data());
         auto device = flashDeviceTensor(context_, ov::element::i32, ids_.get_shape());
-        device.as<ov::RemoteTensor>().copy_from(
-            ov::Tensor(ov::element::i32, ids_.get_shape(), packedIds_.data()));
+        ov::Tensor(ov::element::i32, ids_.get_shape(), packedIds_.data()).copy_to(device);
         table.push_back(std::move(device));
       }
       if (directTables_.size() >= 2U) directTables_.erase(directTables_.begin());

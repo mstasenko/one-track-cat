@@ -28,6 +28,7 @@ DEFAULT_JOBS = 2
 MAX_JOBS = 64
 REQUIRED_SUBMODULES = (
     "src/plugins/intel_gpu/thirdparty/onednn_gpu",
+    "src/plugins/intel_gpu/thirdparty/TernOCL",
     "thirdparty/ocl/cl_headers",
     "thirdparty/ocl/clhpp_headers",
     "thirdparty/ocl/icd_loader",

@@ -17,14 +17,14 @@ add_library(face-blur-core STATIC
   tracker.cpp
 )
 target_include_directories(face-blur-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_compile_options(face-blur-core PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(face-blur-core PRIVATE -Wall -Wextra -Wpedantic -ffp-contract=off)
 
 if(FACE_BLUR_MATH_ONLY OR FACE_BLUR_BUILD_TESTS)
   enable_testing()
   add_executable(face-blur-resize-tests resize_bgr_tests.cpp)
   target_link_libraries(face-blur-resize-tests PRIVATE face-blur-core)
   target_include_directories(face-blur-resize-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-  target_compile_options(face-blur-resize-tests PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(face-blur-resize-tests PRIVATE -Wall -Wextra -Wpedantic -ffp-contract=off)
   add_test(NAME face-blur-resize COMMAND face-blur-resize-tests)
 endif()
 

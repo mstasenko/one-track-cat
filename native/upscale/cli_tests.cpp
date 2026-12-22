@@ -363,16 +363,16 @@ void checkMovingSameSizeFramesAndEndpointSelection() {
 
   const otc::upscale::RgbFrame first{1, 1, {1U, 2U, 3U}};
   const otc::upscale::RgbFrame second{1, 1, {4U, 5U, 6U}};
-  otc::upscale::RgbFrame generated;
+  std::shared_ptr<otc::upscale::RgbFrame> generated;
   auto* selected = otc::upscale::processBaseFrame(
       first, second, 0.0, false, nullptr, generated);
-  assert(selected == &first && generated.pixels.empty());
+  assert(selected == &first && !generated);
   selected = otc::upscale::processBaseFrame(
       first, second, 1.0, false, nullptr, generated);
-  assert(selected == &second && generated.pixels.empty());
+  assert(selected == &second && !generated);
   selected = otc::upscale::processBaseFrame(
       first, second, 0.5, false, nullptr, generated);
-  assert(selected == &second && generated.pixels.empty());
+  assert(selected == &second && !generated);
 }
 
 void checkRifeReshapeAndResume() {
@@ -386,9 +386,9 @@ void checkRifeReshapeAndResume() {
   otc::upscale::RifeSession session(core, std::move(model), "CPU", 4, 4);
   const otc::upscale::RgbFrame first{4, 4, std::vector<std::uint8_t>(48, 42)};
   const otc::upscale::RgbFrame second{4, 4, std::vector<std::uint8_t>(48, 99)};
-  assert(session.infer(first, second, .5F).pixels == first.pixels);
+  assert(session.inferPooled(first, second, .5F)->pixels == first.pixels);
   session.suspend();
-  assert(session.infer(first, second, .5F).pixels == first.pixels);
+  assert(session.inferPooled(first, second, .5F)->pixels == first.pixels);
 }
 
 }  // namespace

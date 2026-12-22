@@ -3,6 +3,7 @@
 #include "flash-assets/flash_decoder_assets.hpp"
 #include "flash_decoder_frame.hpp"
 #include "flash_decoder_model.hpp"
+#include "flash_model.hpp"
 #include "flash_stream.hpp"
 
 #include <openvino/runtime/intel_gpu/remote_properties.hpp>

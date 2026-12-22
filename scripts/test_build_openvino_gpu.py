@@ -44,6 +44,7 @@ class OpenVinoGpuRecipeTests(unittest.TestCase):
         # OpenCL development files select the pinned ICD-loader fallback.
         self.assertIn("thirdparty/xbyak", recipe.REQUIRED_SUBMODULES)
         self.assertIn("thirdparty/ocl/icd_loader", recipe.REQUIRED_SUBMODULES)
+        self.assertIn("src/plugins/intel_gpu/thirdparty/TernOCL", recipe.REQUIRED_SUBMODULES)
 
     def test_source_state_accepts_pristine_fixture(self):
         with tempfile.TemporaryDirectory(prefix="openvino-source-fixture-") as directory:
