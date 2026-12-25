@@ -135,7 +135,7 @@ describe('prepareExportRequest', () => {
         id: 'avatar-1', type: 'avatar', name: 'Cat 1', path: 'builtin:tilly',
         start: 0, duration: 2, zIndex: 1, x: 0.6, y: 0.6, width: 0.3, height: 0.3, opacity: 1,
         avatar: {
-          hat: 'none', glasses: 'none', neckwear: 'none', desk: 'gaming', lighting: 'studio',
+          hat: 'none', glasses: 'none', neckwear: 'none', pet: 'none', desk: 'gaming', lighting: 'studio',
           expressionStrength: 1, headMotion: 1, pawReactivity: 1, fluffiness: 1
         }
       },
@@ -160,7 +160,7 @@ describe('prepareExportRequest', () => {
       type: 'avatar' as const, name: 'Cat', path: 'builtin:tilly', zIndex: 1,
       x: 0.6, y: 0.6, width: 0.3, height: 0.3, opacity: 1,
       avatar: {
-        hat: 'none' as const, glasses: 'none' as const, neckwear: 'none' as const,
+        hat: 'none' as const, glasses: 'none' as const, neckwear: 'none' as const, pet: 'none' as const,
         desk: 'gaming' as const, lighting: 'studio' as const,
         expressionStrength: 1, headMotion: 1, pawReactivity: 1, fluffiness: 1
       }

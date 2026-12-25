@@ -5,6 +5,7 @@ import {
   type ShortFrameMove,
   type ShortFramePoint
 } from './types'
+import { smoothstep } from './focus-zoom'
 
 const center = 0.5
 const epsilon = 0.0001
@@ -15,10 +16,6 @@ export function isShortCanvas(canvas: ProjectCanvas): boolean {
 
 function clampPosition(position: number): number {
   return Math.max(0, Math.min(1, position))
-}
-
-function smoothstep(progress: number): number {
-  return progress * progress * (3 - 2 * progress)
 }
 
 function number(value: number): string {
@@ -65,8 +62,7 @@ export function shortFramePositionAtTime(
     const next = timeline[index]
     if (!previous || !next) continue
     if (safeTime < next.time) {
-      const progress = Math.max(0, Math.min(1, (safeTime - previous.time) / (next.time - previous.time)))
-      return previous.position + (next.position - previous.position) * smoothstep(progress)
+      return previous.position + (next.position - previous.position) * smoothstep((safeTime - previous.time) / (next.time - previous.time))
     }
   }
   return timeline.at(-1)?.position ?? clampPosition(initialPosition)

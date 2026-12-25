@@ -70,16 +70,19 @@ function FaceBlurControl({
 }): React.JSX.Element {
   return (
     <label className="control-row">
-      <span>{label} <output>{percentage(value)}</output></span>
-      <input
-        aria-label={label}
-        type="range"
-        min="0"
-        max="1"
-        step="0.01"
-        value={value}
-        onChange={(event) => onChange(clamp01(Number(event.target.value)))}
-      />
+      <span>{label}</span>
+      <span className="range-value">
+        <input
+          aria-label={label}
+          type="range"
+          min="0"
+          max="1"
+          step="0.01"
+          value={value}
+          onChange={(event) => onChange(clamp01(Number(event.target.value)))}
+        />
+        <output>{percentage(value)}</output>
+      </span>
     </label>
   )
 }
@@ -130,7 +133,7 @@ export function FaceBlurPanel(props: FaceBlurPanelProps): React.JSX.Element {
   return (
     <section className="asset-panel effect-menu face-blur-menu">
       <div className="panel-heading">
-        <button onClick={props.onBack}>← Back</button>
+        <button className="btn-quiet" onClick={props.onBack}>← Back</button>
         <strong>Blur faces</strong>
       </div>
       <FacePackNotice status={packStatus} />
@@ -158,9 +161,9 @@ export function FaceBlurPanel(props: FaceBlurPanelProps): React.JSX.Element {
           <option value="mask">Solid mask</option>
         </select>
       </label>
-      <button className="wide-button face-blur-apply" disabled={cannotApply} onClick={apply}>Apply face blur</button>
+      <button className="wide-button face-blur-apply btn-action" disabled={cannotApply} onClick={apply}>Apply face blur</button>
       {selectedEffect ? (
-        <button aria-label="Remove face blur" onClick={() => props.onRemove(selectedEffect.id)}>Remove</button>
+        <button className="wide-button btn-danger" aria-label="Remove face blur" onClick={() => props.onRemove(selectedEffect.id)}>Remove</button>
       ) : null}
     </section>
   )

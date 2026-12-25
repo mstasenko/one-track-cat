@@ -10,6 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(face-blur-core STATIC
+  anchors.cpp
   detection_cache.cpp
   effects.cpp
   face_types.cpp
@@ -19,27 +20,22 @@ add_library(face-blur-core STATIC
 target_include_directories(face-blur-core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_options(face-blur-core PRIVATE -Wall -Wextra -Wpedantic -ffp-contract=off)
 
+# SDK-free tests: npm run test:native builds them alone (FACE_BLUR_MATH_ONLY), the face pack build beside the worker.
 if(FACE_BLUR_MATH_ONLY OR FACE_BLUR_BUILD_TESTS)
   enable_testing()
-  add_executable(face-blur-resize-tests resize_bgr_tests.cpp)
-  target_link_libraries(face-blur-resize-tests PRIVATE face-blur-core)
-  target_include_directories(face-blur-resize-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-  target_compile_options(face-blur-resize-tests PRIVATE -Wall -Wextra -Wpedantic -ffp-contract=off)
-  add_test(NAME face-blur-resize COMMAND face-blur-resize-tests)
+  function(face_blur_test name source)
+    add_executable(face-blur-${name}-tests ${source})
+    target_link_libraries(face-blur-${name}-tests PRIVATE face-blur-core)
+    target_compile_options(face-blur-${name}-tests PRIVATE -Wall -Wextra -Wpedantic ${ARGN})
+    add_test(NAME face-blur-${name} COMMAND face-blur-${name}-tests)
+  endfunction()
+  face_blur_test(resize resize_bgr_tests.cpp -ffp-contract=off)
+  face_blur_test(math face_math_tests.cpp)
+  face_blur_test(detection-cache detection_cache_tests.cpp)
+  face_blur_test(tracker tracker_tests.cpp)
+  face_blur_test(anchors anchors_tests.cpp)
 endif()
-
 if(FACE_BLUR_MATH_ONLY)
-  enable_testing()
-  add_executable(face-blur-math-tests face_math_tests.cpp)
-  target_link_libraries(face-blur-math-tests PRIVATE face-blur-core)
-  target_include_directories(face-blur-math-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-  target_compile_options(face-blur-math-tests PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME face-blur-math COMMAND face-blur-math-tests)
-  add_executable(face-blur-detection-cache-tests detection_cache_tests.cpp)
-  target_link_libraries(face-blur-detection-cache-tests PRIVATE face-blur-core)
-  target_include_directories(face-blur-detection-cache-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-  target_compile_options(face-blur-detection-cache-tests PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME face-blur-detection-cache COMMAND face-blur-detection-cache-tests)
   return()
 endif()
 
@@ -90,18 +86,4 @@ if(FACE_BLUR_BUILD_SMOKE)
     INSTALL_RPATH "$ORIGIN/lib"
     BUILD_WITH_INSTALL_RPATH TRUE
   )
-endif()
-
-if(FACE_BLUR_BUILD_TESTS)
-  enable_testing()
-  add_executable(face-blur-math-tests face_math_tests.cpp)
-  target_link_libraries(face-blur-math-tests PRIVATE face-blur-core)
-  target_include_directories(face-blur-math-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-  target_compile_options(face-blur-math-tests PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME face-blur-math COMMAND face-blur-math-tests)
-  add_executable(face-blur-detection-cache-tests detection_cache_tests.cpp)
-  target_link_libraries(face-blur-detection-cache-tests PRIVATE face-blur-core)
-  target_include_directories(face-blur-detection-cache-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-  target_compile_options(face-blur-detection-cache-tests PRIVATE -Wall -Wextra -Wpedantic)
-  add_test(NAME face-blur-detection-cache COMMAND face-blur-detection-cache-tests)
 endif()

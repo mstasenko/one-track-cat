@@ -51,6 +51,7 @@ vi.mock('./face-export', () => ({
   encodeWithFaces: vi.fn(),
   decoderCommand: upscalePipeline.decoderCommand,
   faceEffectRows: upscalePipeline.faceEffectRows,
+  rawRgbVideoEncoder: (encoder: unknown) => encoder,
   rawVideoEncoderCommand: upscalePipeline.rawVideoEncoderCommand
 }))
 vi.mock('./face-process', () => ({ runFacePipeline: upscalePipeline.runFacePipeline, FaceAuthorizationError: class extends Error {} }))
@@ -155,7 +156,7 @@ describe('AI input crop graph', () => {
     expect(segment).toContain('scale=1080:1920:force_original_aspect_ratio=increase')
     expect(segment).toContain("crop=1080:1920:x='(iw-ow)*(if(lt(t,1),0.6+(0.3)*")
     expect(segment.indexOf('scale=')).toBeLessThan(segment.indexOf('crop='))
-    expect(filter.graph.indexOf('crop=1080:1920')).toBeLessThan(filter.graph.indexOf('[vseg0]null[basev]'))
+    expect(filter.graph.indexOf('crop=1080:1920')).toBeLessThan(filter.graph.indexOf('[vseg0]settb=AVTB,setpts=round(N*1000000/30),fps=30,settb=AVTB[basev]'))
     expect(filter.videoLabel).toBe('basev')
   })
 
@@ -166,7 +167,7 @@ describe('AI input crop graph', () => {
     if (!segment) throw new Error('The timeline segment filter was not emitted')
     expect(segment).toContain('scale=3840:2160:force_original_aspect_ratio=increase,crop=3840:2160')
     expect(segment).not.toContain("x='")
-    expect(filter.graph.indexOf('crop=3840:2160')).toBeLessThan(filter.graph.indexOf('[vseg0]null[basev]'))
+    expect(filter.graph.indexOf('crop=3840:2160')).toBeLessThan(filter.graph.indexOf('[vseg0]settb=AVTB,setpts=round(N*1000000/60),fps=60,settb=AVTB[basev]'))
   })
 
   it('keeps moving crop time global across a transitioned portrait timeline', () => {
@@ -214,7 +215,7 @@ describe('AI input crop graph', () => {
     expect(decoder?.args).toEqual(expect.arrayContaining(['-filter_complex']))
     const graph = decoder?.args[decoder.args.indexOf('-filter_complex') + 1] ?? ''
     expect(graph).toContain("crop=1080:1920:x='(iw-ow)*(if(lt(t,1),0.6+(0.3)*")
-    expect(graph.indexOf('crop=1080:1920')).toBeLessThan(graph.indexOf('[vseg0]null[basev]'))
+    expect(graph.indexOf('crop=1080:1920')).toBeLessThan(graph.indexOf('[vseg0]settb=AVTB,setpts=round(N*1000000/30.000845094228005),fps=30.000845094228005,settb=AVTB[basev]'))
     expect(upscaleWorker).toMatchObject({ executable: '/upscale-worker' })
     expect(upscaleWorker?.args).toEqual(expect.arrayContaining([
       '--mode', mode, '--width', '1080', '--height', '1920',

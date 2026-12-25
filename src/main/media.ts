@@ -4,6 +4,7 @@ import { lstat, mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { app } from 'electron'
+import { proxyRecipeRevision } from '../cache-revisions'
 import type { AssetMetadata, MediaMetadata } from '../types'
 import { ffmpegPath, ffprobePath } from './binaries'
 import { jobs } from './jobs'
@@ -30,6 +31,12 @@ interface ProbeStream {
   avg_frame_rate?: string
   r_frame_rate?: string
   duration?: string
+  pix_fmt?: string
+  bits_per_raw_sample?: string
+  color_transfer?: string
+  color_primaries?: string
+  color_space?: string
+  color_range?: string
   tags?: { rotate?: string }
   side_data_list?: { rotation?: number }[]
 }
@@ -67,12 +74,11 @@ export function firstPositiveNumber(...values: unknown[]): number {
   return 0
 }
 
-export function firstFrameRate(...values: unknown[]): number {
-  for (const value of values) {
-    const parsed = parseRate(typeof value === 'string' ? value : undefined)
-    if (Number.isFinite(parsed) && parsed > 0) return parsed
-  }
-  return 0
+/** The nominal rate when the average is close to it: fragmented MP4 averages the frames over the longer audio track. */
+export function videoFrameRate(average?: string, base?: string): number {
+  const [mean = 0, nominal = 0] = [parseRate(average), parseRate(base)].map((rate) => Number.isFinite(rate) && rate > 0 ? rate : 0)
+  if (mean > 0 && nominal > 0 && Math.abs(mean - nominal) < 0.03 * nominal) return nominal
+  return mean > 0 ? mean : nominal
 }
 
 export function proxyVideoFilter(): string {
@@ -143,17 +149,40 @@ export function displayDimensions(width: number, height: number, rotation: numbe
     : { width, height }
 }
 
+const BIT_DEPTH_PATTERNS: readonly [RegExp, number][] = [
+  [/(?:16|p016)/i, 16],
+  [/(?:12|p012)/i, 12],
+  [/(?:10|p010|rgb30|gbrp10)/i, 10]
+]
+
+function deriveBitDepth(video: ProbeStream): number | undefined {
+  const raw = Number(video.bits_per_raw_sample)
+  if ([8, 9, 10, 12, 14, 16].includes(raw)) return raw
+  const fmt = video.pix_fmt ?? ''
+  return BIT_DEPTH_PATTERNS.find(([pattern]) => pattern.test(fmt))?.[1] ?? (fmt ? 8 : undefined)
+}
+
+function colorMetadata(video: ProbeStream): Pick<MediaMetadata, 'pixFmt' | 'bitDepth' | 'colorTransfer' | 'colorPrimaries' | 'colorSpace' | 'colorRange'> {
+  const bitDepth = deriveBitDepth(video)
+  const fields: Partial<MediaMetadata> = {}
+  if (bitDepth !== undefined) fields.bitDepth = bitDepth
+  for (const [src, dest] of [
+    ['pix_fmt', 'pixFmt'], ['color_transfer', 'colorTransfer'],
+    ['color_primaries', 'colorPrimaries'], ['color_space', 'colorSpace'], ['color_range', 'colorRange']
+  ] as const) {
+    if (video[src]) fields[dest] = video[src]
+  }
+  return fields
+}
+
 export async function probeMedia(path: string): Promise<MediaMetadata> {
   const result = await readProbe(path)
   const video = stream(result, 'video')
   if (!video) throw new Error('This file is not a video.')
   const audio = stream(result, 'audio')
   const fileStat = await stat(path)
-  const dimensions = displayDimensions(
-    firstPositiveNumber(video.width),
-    firstPositiveNumber(video.height),
-    rotationOf(video)
-  )
+  const rotation = ((Math.round(rotationOf(video)) % 360) + 360) % 360
+  const dimensions = displayDimensions(firstPositiveNumber(video.width), firstPositiveNumber(video.height), rotation)
   const duration = firstPositiveNumber(result.format.duration, video.duration)
   if (Math.min(dimensions.width, dimensions.height) === 0) {
     throw new Error('This video has no usable frames.')
@@ -167,9 +196,11 @@ export async function probeMedia(path: string): Promise<MediaMetadata> {
     duration,
     width: dimensions.width,
     height: dimensions.height,
-    fps: firstFrameRate(video.avg_frame_rate, video.r_frame_rate),
+    fps: videoFrameRate(video.avg_frame_rate, video.r_frame_rate),
     videoCodec: video.codec_name ?? 'unknown',
-    hasAudio: Boolean(audio)
+    hasAudio: Boolean(audio),
+    ...colorMetadata(video),
+    ...(rotation ? { rotation } : {})
   }
 }
 
@@ -185,7 +216,7 @@ export async function probeAsset(path: string): Promise<AssetMetadata> {
 
 export function proxyCacheKey(metadata: MediaMetadata): string {
   return createHash('sha256')
-    .update(`${metadata.path}\0${metadata.size}\0${metadata.modifiedAt}\0${metadata.duration}`)
+    .update(`${metadata.path}\0${metadata.size}\0${metadata.modifiedAt}\0${metadata.duration}\0r${proxyRecipeRevision}`)
     .digest('hex')
     .slice(0, 24)
 }

@@ -1,4 +1,5 @@
 import type { AudioFadeDuration, GameAudioLevel, Overlay } from './types'
+import { smoothstep } from './focus-zoom'
 import { narrationSampleRate } from './narration'
 
 export const DUCK_ATTACK = 0.08
@@ -42,11 +43,6 @@ export function isAudioEnabledOverlay(overlay: Overlay): overlay is AudioEnabled
 
 function clamp(value: number, min = 0, max = 1): number {
   return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min
-}
-
-function smoothstep(progress: number): number {
-  const value = clamp(progress)
-  return value * value * (3 - 2 * value)
 }
 
 export function effectiveFadeDurations(

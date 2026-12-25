@@ -2,6 +2,7 @@
 #include "detection_pipeline.hpp"
 #include "detection_cache.hpp"
 #include "retinaface.hpp"
+#include "stage_timers.hpp"
 #include "tracker.hpp"
 
 #include <cmath>
@@ -228,6 +229,7 @@ int main(int argc, char** argv) {
       }
     }
 
+    StageTimers timers;
     std::unique_ptr<RetinaFaceDetector> detector;
     auto ensureDetector = [&]() -> RetinaFaceDetector& {
       if (detector) return *detector;
@@ -237,7 +239,7 @@ int main(int argc, char** argv) {
       for (const std::string& candidate : candidates) {
         if (stopRequested != 0) break;
         try {
-          detector = std::make_unique<RetinaFaceDetector>(options.model, candidate);
+          timers.timed(StageTimers::compile, [&] { detector = std::make_unique<RetinaFaceDetector>(options.model, candidate); });
           device = candidate;
           break;
         } catch (const std::exception& error) {
@@ -308,10 +310,15 @@ int main(int argc, char** argv) {
       if (options.emitDetections) {
         (void)writeDetectionRow(std::cerr, gFrame, detections, options.width, options.height);
       }
-      const std::vector<Box> boxes = tracker.update(detections, ts, eff == nullptr ? 0.0F : eff->holdSeconds,
-                                                     options.width, options.height);
-      if (eff != nullptr) renderEffects(buffer, options.width, options.height, boxes, eff->style, eff->strength);
-      std::cout.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+      const std::vector<Box> boxes = timers.timed(StageTimers::track, [&] {
+        return tracker.update(detections, ts, eff == nullptr ? 0.0F : eff->holdSeconds, options.width, options.height);
+      });
+      if (eff != nullptr) {
+        timers.timed(StageTimers::render, [&] { renderEffects(buffer, options.width, options.height, boxes, eff->style, eff->strength); });
+      }
+      timers.timed(StageTimers::write, [&] {
+        std::cout.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+      });
       if (!std::cout) throw std::runtime_error("output pipe closed");
       previousEffect = effIndex;
     };
@@ -322,7 +329,10 @@ int main(int argc, char** argv) {
           : faceScoreThresholdForSensitivity(pending.effect->sensitivity);
       std::vector<Detection> detections;
       try {
-        detections = ensureDetector().finishSingleFrame(pending.slot, options.width, options.height, threshold);
+        RetinaFaceDetector& activeDetector = ensureDetector();
+        detections = timers.timed(StageTimers::detect, [&] {
+          return activeDetector.finishSingleFrame(pending.slot, options.width, options.height, threshold);
+        });
       } catch (...) {
         pending.active = false;
         throw;
@@ -332,13 +342,14 @@ int main(int argc, char** argv) {
                     detections, false);
     };
     try {
-      while (stopRequested == 0 && readFrame(std::cin, frame)) {
+      while (stopRequested == 0 && timers.timed(StageTimers::read, [&] { return readFrame(std::cin, frame); })) {
         if (static_cast<std::uint64_t>(frameIndex) > std::numeric_limits<std::uint64_t>::max() - options.frameOffset) {
           throw std::runtime_error("frame index exceeds the bounded global frame range");
         }
         const std::uint64_t globalFrame = options.frameOffset + static_cast<std::uint64_t>(frameIndex);
-        const std::optional<std::vector<Detection>> cachedDetections =
-            detectionCache ? detectionCache->lookup(globalFrame) : std::nullopt;
+        const std::optional<std::vector<Detection>> cachedDetections = timers.timed(StageTimers::lookup, [&] {
+          return detectionCache ? detectionCache->lookup(globalFrame) : std::nullopt;
+        });
         if (cachedDetections) {
           cacheHits += 1U;
         }
@@ -356,7 +367,9 @@ int main(int argc, char** argv) {
           if (options.emitDetections && cachedDetections) {
             (void)writeDetectionRow(std::cerr, globalFrame, *cachedDetections, options.width, options.height);
           }
-          std::cout.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+          timers.timed(StageTimers::write, [&] {
+            std::cout.write(reinterpret_cast<const char*>(frame.data()), static_cast<std::streamsize>(frame.size()));
+          });
           if (!std::cout) throw std::runtime_error("output pipe closed");
           frameIndex += 1U;
           continue;
@@ -373,7 +386,9 @@ int main(int argc, char** argv) {
         if (!effect->detail && activeDetector.supportsAsyncSingleFrame()) {
           // Submit frame k+1 before waiting on k so GPU inference overlaps tracking/blur/write.
           if (pending.frame.size() != frameBytes) pending.frame.resize(frameBytes);
-          const std::size_t nextSlot = activeDetector.submitSingleFrame(frame, options.width, options.height);
+          const std::size_t nextSlot = timers.timed(StageTimers::detect, [&] {
+            return activeDetector.submitSingleFrame(frame, options.width, options.height);
+          });
           try {
             drainPending();
           } catch (...) {
@@ -393,7 +408,9 @@ int main(int argc, char** argv) {
         drainPending();
         if (stopRequested != 0) break;
         // Pass unmodified input frame before renderEffects mutates it in place.
-        const std::vector<Detection> detections = detectFrame(activeDetector, frame, options.width, options.height, effect);
+        const std::vector<Detection> detections = timers.timed(StageTimers::detect, [&] {
+          return detectFrame(activeDetector, frame, options.width, options.height, effect);
+        });
         finalizeFrame(frame, globalFrame, timestamp, effectIndex, effect, detections, false);
         frameIndex += 1U;
       }
@@ -407,6 +424,7 @@ int main(int argc, char** argv) {
     if (stopRequested == 0 && options.emitDetections) {
       std::cerr << "otc-face-blur: cache_hits=" << cacheHits << " detections=" << detectedFrames << '\n';
     }
+    if (stopRequested == 0) timers.print(std::cerr, frameIndex, detectedFrames);
     return stopRequested != 0 ? 130 : 0;
   } catch (const std::exception& error) {
     if (stopRequested != 0) return 130;

@@ -43,6 +43,19 @@ describe('audio export filters', () => {
     expect(expression).toContain('(0.400000-t)/0.200000')
   })
 
+  it('passes audio under the limit unchanged and on time', () => {
+    const filters: string[] = []
+    addAudioOverlayFilters(filters, [], 1)
+    const result = spawnSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i',
+      "aevalsrc='0.5*eq(n,24000)':s=48000:d=1", '-filter_complex', `[0:a:0]anull[basea];${filters.join(';')}`,
+      '-map', '[aout]', '-f', 'f32le', '-ac', '1', 'pipe:1'], { encoding: 'buffer', maxBuffer: 8 * 1024 * 1024 })
+    const pcm = new Float32Array(result.stdout.buffer, result.stdout.byteOffset, result.stdout.byteLength / 4)
+    const peak = pcm.reduce((best, value, index) => Math.abs(value) > Math.abs(pcm[best] ?? 0) ? index : best, 0)
+    expect(pcm).toHaveLength(48000)
+    expect(peak).toBe(24000)
+    expect(pcm[peak]).toBeCloseTo(0.5, 4)
+  })
+
   it('ducks the base on output time and mixes only audible overlay streams', () => {
     const filters: string[] = []
     const mutedVideo: Extract<Overlay, { type: 'video' }> = {

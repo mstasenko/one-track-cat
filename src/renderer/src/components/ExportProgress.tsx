@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { JobProgress } from '@shared/types'
+import { formatEta } from './dialog-helpers'
 
 function activeExportJob(job: JobProgress | null): JobProgress | null {
   return job?.kind === 'export' && (job.state === 'queued' || job.state === 'running') ? job : null
@@ -36,17 +37,6 @@ function progressPhase(job: JobProgress | null): string {
   }
 }
 
-function formatEta(job: JobProgress | null): string {
-  const seconds = job?.etaSeconds
-  if (seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return 'Estimating time remaining…'
-  if (seconds < 1) return 'Less than a second remaining'
-  const rounded = Math.ceil(seconds)
-  if (rounded < 60) return `${rounded}s remaining`
-  const minutes = Math.floor(rounded / 60)
-  const remainder = rounded % 60
-  return remainder === 0 ? `${minutes}m remaining` : `${minutes}m ${remainder}s remaining`
-}
-
 export function ExportProgress({ exporting, job, title, onCancel }: {
   exporting: boolean
   job: JobProgress | null
@@ -59,7 +49,7 @@ export function ExportProgress({ exporting, job, title, onCancel }: {
   const cancelling = activeJob !== null && cancellingId === activeJob.id
   return (
     <div className="modal-backdrop export-backdrop">
-      <div className="export-dialog" role="dialog" aria-modal="true" aria-labelledby="export-progress-title">
+      <div className="hud-dialog export-dialog" role="dialog" aria-modal="true" aria-labelledby="export-progress-title">
         <h2 id="export-progress-title">{title ?? 'Exporting video'}</h2>
         <div className="export-progress-track">
           {activeJob
@@ -72,16 +62,20 @@ export function ExportProgress({ exporting, job, title, onCancel }: {
         <p>{cancelling ? 'Cancelling… waiting for processing to stop safely.' : progressMessage(activeJob)}</p>
         <div className="export-status" aria-live="polite">
           <span data-testid="export-phase">Phase: {cancelling ? 'Stopping' : progressPhase(activeJob)}</span>
-          <span data-testid="export-eta">{cancelling ? 'Releasing processing resources…' : `Stage ETA: ${formatEta(activeJob)}`}</span>
+          <span data-testid="export-eta">{cancelling ? 'Releasing processing resources…' : `Stage ETA: ${formatEta(activeJob?.etaSeconds)}`}</span>
         </div>
-        <button autoFocus disabled={!activeJob || cancelling} onClick={() => {
-          if (!activeJob) return
-          setCancellingId(activeJob.id)
-          if (onCancel) onCancel()
-          else void window.otc.cancelJob(activeJob.id).catch(() => {
-            setCancellingId((id) => id === activeJob.id ? null : id)
-          })
-        }}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>
+        <div className="dialog-actions">
+          <button autoFocus disabled={!activeJob || cancelling} onClick={() => {
+            if (!activeJob) return
+            setCancellingId(activeJob.id)
+            if (onCancel) onCancel()
+            else {
+              // false: nothing held the id (the job just ended or never ran), so Cancel stays usable.
+              const retry = (): void => { setCancellingId((id) => id === activeJob.id ? null : id) }
+              void window.otc.cancelJob(activeJob.id).then((accepted) => { if (!accepted) retry() }, retry)
+            }
+          }}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>
+        </div>
       </div>
     </div>
   )

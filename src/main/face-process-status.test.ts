@@ -6,7 +6,7 @@ interface MockWindow { webContents: { send: (...args: unknown[]) => void } }
 const electronMock = vi.hoisted(() => ({ windows: [] as MockWindow[] }))
 vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => electronMock.windows } }))
 
-import { runFacePipeline, type FaceCommand, type FacePipelineOptions } from './face-process'
+import { cancelFaceExport, runFacePipeline, type FaceCommand, type FacePipelineOptions } from './face-process'
 import type { JobProgress } from '../types'
 
 const node = (source: string): FaceCommand => ({ executable: process.execPath, args: ['-e', source] })
@@ -265,4 +265,52 @@ describe('elevated face worker status', () => {
       await pending
     }
   }, 6000)
+
+  it('stops the ordinary remuxer behind an elevated encoder that reads its graph on stdin', async () => {
+    // Hybrid VAAPI route: the elevated encoder is never signalled, so Cancel must stop the remuxer it writes to.
+    const send = vi.fn((_channel: unknown, report: unknown) => {
+      if ((report as JobProgress).progress > 0) cancelFaceExport('hybrid-cancel')
+    })
+    electronMock.windows = [{ webContents: { send } }]
+    const encoder: FaceCommand = {
+      ...node([
+        "process.stdout.on('error', () => process.exit(0))",
+        'process.stdin.resume()',
+        "process.stdin.on('end', () => { let frames = 0; const timer = setInterval(() => { process.stdout.write('f'); " +
+          'if (++frames === 100) { clearInterval(timer); process.stdout.end() } }, 20) })'
+      ].join(';')),
+      elevated: true,
+      input: 'graph'
+    }
+    const remuxer = node("let bytes = 0; process.stdin.on('data', (chunk) => { bytes += chunk.length; " +
+      "process.stdout.write(`out_time_us=${bytes * 10000}\\n`) })")
+    await expect(runFacePipeline([encoder, remuxer], 'hybrid-cancel', 1, { phase: 'encoding' })).rejects.toThrow('Job cancelled')
+    expect(Math.max(...progressReports(send).map((report) => report.progress))).toBeLessThan(0.5)
+  }, 6000)
+
+  it('reports the encoder cause, not the upscale error it provokes upstream', async () => {
+    // The encoder stops first; the pipeline then stops the decoder and the worker reports its cut-off input.
+    const error = await runFacePipeline([
+      node("const block = Buffer.alloc(65536); process.stdout.on('error', () => undefined); const next = () => process.stdout.write(block, next); next()"),
+      node([
+        "process.stdout.on('error', () => undefined)",
+        "process.stdin.on('data', (chunk) => process.stdout.write(chunk))",
+        "process.stdin.on('end', () => { process.stderr.write('otc-upscale: error=source ended before the requested duration\\n'); process.exit(1) })"
+      ].join(';')),
+      node("process.stdin.resume(); process.stderr.write('No space left on device\\n'); process.exit(1)")
+    ], 'encoder-disk-full', 1, { phase: 'upscaling' }).catch((failure: unknown) => failure)
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toContain('No space left on device')
+    expect((error as Error).message).not.toContain('otc-upscale: error=')
+  })
+
+  it('never takes a closed upscale output pipe for the cause', async () => {
+    // Elevated route: worker and encoder run in one process and share its stderr, so the worker's consequence comes first.
+    const error = await runFacePipeline([
+      node("process.stdout.write('frame'); setInterval(() => undefined, 1000)"),
+      node("process.stdin.resume(); process.stderr.write('otc-upscale: error=output pipe closed\\nVAAPI driver lost the device\\n', () => process.exit(1))"),
+      node('process.stdin.resume()')
+    ], 'encoder-pipe-closed', 1, { phase: 'upscaling' }).catch((failure: unknown) => failure)
+    expect((error as Error).message).toContain('VAAPI driver lost the device')
+  })
 })

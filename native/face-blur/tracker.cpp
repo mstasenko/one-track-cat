@@ -71,13 +71,15 @@ std::vector<Box> FaceTracker::update(const std::vector<Detection>& detections,
 
     if (best != detections.size()) {
       const Box observed = clipBox(detections[best].box, width, height);
-      const float observedDelta = static_cast<float>(std::max(delta, 1.0 / 240.0));
-      const float nextVelocityX = (centerX(observed) - centerX(track.box)) / observedDelta;
-      const float nextVelocityY = (centerY(observed) - centerY(track.box)) / observedDelta;
+      const float observedDelta = static_cast<float>(std::max(timestampSeconds - track.observedTimestamp, 1.0 / 240.0));
+      const float nextVelocityX = (centerX(observed) - centerX(track.observedBox)) / observedDelta;
+      const float nextVelocityY = (centerY(observed) - centerY(track.observedBox)) / observedDelta;
       const float maxVelocity = static_cast<float>(std::max(width, height)) * 0.75F;
       track.velocityX = std::clamp(nextVelocityX, -maxVelocity, maxVelocity);
       track.velocityY = std::clamp(nextVelocityY, -maxVelocity, maxVelocity);
       track.box = observed;
+      track.observedBox = observed;
+      track.observedTimestamp = timestampSeconds;
       track.missedSeconds = 0.0;
       track.lastTimestamp = timestampSeconds;
       used[best] = true;
@@ -94,7 +96,7 @@ std::vector<Box> FaceTracker::update(const std::vector<Detection>& detections,
     if (used[index]) continue;
     const Box box = clipBox(detections[index].box, width, height);
     if (!validBox(box)) continue;
-    next.push_back({box, 0.0F, 0.0F, timestampSeconds, 0.0});
+    next.push_back({box, box, timestampSeconds, 0.0F, 0.0F, timestampSeconds, 0.0});
     used[index] = true;
   }
   for (std::size_t index = 0; index < detections.size(); ++index) {

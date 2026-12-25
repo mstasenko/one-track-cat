@@ -3,7 +3,16 @@ import { BrowserWindow } from 'electron'
 import type { HardwareLabel, JobPhase, JobProgress } from '../types'
 import { estimateEtaSeconds, ffmpegProgress } from './progress'
 import { ffmpegEnvironment } from './ffmpeg-environment'
+import { lineReader, type LineReader } from './line-reader'
 import { cleanupFaceInputBuffer, spawnFaceProcess, type FaceProcess } from './face-process-stream'
+import { throwIfLatchCancelled } from './cancel-latch'
+import type { UpscaleProgressTracker } from './upscale-progress'
+import {
+  appendStderrDetail, cachedFaceMessage, elevatedPreparationMessage, faceAnalysisMessage,
+  faceDetectionMessage, phaseForLabel, preparationMarker, upscaleDeviceMarker, upscaleProgressMarker,
+  upscaleStartupMarker, videoPreparationMessage, workerCacheMarker, workerDeviceMarker,
+  workerHardwareLabel, workerInferenceMarker, workerStartupMarker, workerStatusLineLimit
+} from './face-process-status'
 
 export interface FaceCommand {
   executable: string
@@ -11,6 +20,10 @@ export interface FaceCommand {
   elevated?: boolean
   /** Keep native/GPU contexts on cooperative EOF instead of signalling them. */
   gpuWorker?: boolean
+  /** Parse worker startup/device/progress markers from stderr even as child 0. */
+  workerStatus?: boolean
+  /** Written to child 0's stdin before EOF; ignored for later children, which read their predecessor. */
+  input?: string
 }
 
 export class FaceAuthorizationError extends Error {
@@ -32,6 +45,18 @@ export interface FacePipelineOptions {
   onCancel?: () => Promise<void>
   preparationStart?: number
   preparationEnd?: number
+  /** Optional cost-weighted tracker for selective/span upscaling progress & ETA. */
+  progressTracker?: UpscaleProgressTracker
+  /** Starting global frame index for local span progress mapping. */
+  progressStartFrame?: number
+  /** Total frames covered by this pipeline invocation (defaults to duration * fps). */
+  progressFrameCount?: number
+  /** Ignore unscaled local worker progress lines (used when global remux time drives progress). */
+  ignoreWorkerProgress?: boolean
+  /** Suppress interim "Finalizing audio…" broadcast on intermediate video spans. */
+  suppressFinalizing?: boolean
+  /** Suppress terminal failure broadcast when an outer export owner reports the final outcome. */
+  suppressTerminal?: boolean
 }
 
 export type FacePipelineCommands =
@@ -42,48 +67,9 @@ export type FacePipelineCommands =
 const active = new Map<string, () => void>()
 const pending = new Map<string, Promise<void>>()
 let shutdownRequested = false
-const workerStartupMarker = 'otc-face-blur: starting'
-const workerDeviceMarker = 'otc-face-blur: device='
-const workerCacheMarker = 'otc-face-blur: mode=cached'
-const workerInferenceMarker = 'otc-face-blur: mode=inference'
-const upscaleStartupMarker = 'otc-upscale: starting'
-const upscaleDeviceMarker = /^otc-upscale: (?:flash-|rife-)?device=/
-const upscaleProgressMarker = /^otc-upscale: progress=(0(?:\.\d+)?|1(?:\.0+)?)$/
-const workerStatusLineLimit = 4096
-const preparationMarker = 'showinfo@otc_prepare'
-const elevatedPreparationMessage = 'Preparing video; authorize GPU access if prompted…'
-const videoPreparationMessage = 'Preparing video frames…'
-const faceDetectionMessage = 'Masking faces…'
-const cachedFaceMessage = 'Applying cached face analysis'
-
-function phaseForLabel(label: string): JobPhase {
-  return label.toLowerCase().includes('encod') ? 'encoding' : 'masking'
-}
-
-function workerHardwareLabel(line: string): HardwareLabel | undefined {
-  const explicit = /\bhardware=(CPU|iGPU|dGPU)(?:\s|$)/.exec(line)?.[1]
-  if (explicit === 'CPU' || explicit === 'iGPU' || explicit === 'dGPU') return explicit
-  return /\bdevice=CPU(?:\s|$)/.test(line) ? 'CPU' : undefined
-}
-
-function faceAnalysisMessage(hardware: HardwareLabel | undefined): string {
-  return hardware ? `Detecting faces using ${hardware}` : 'Detecting faces'
-}
 
 function report(progress: JobProgress): void {
   for (const window of BrowserWindow.getAllWindows()) window.webContents.send('job:progress', progress)
-}
-
-function appendStderrDetail(detail: string, chunk: string): string {
-  return `${detail}${chunk}`.split(/\r?\n/).filter((line, index, lines) =>
-    // A status prefix may span chunks. Filter only complete lines, flushing
-    // the final unterminated diagnostic when the child closes.
-    index === lines.length - 1 ||
-    (!line.startsWith('RCFACE1 ') && line !== workerStartupMarker && !line.startsWith(workerDeviceMarker)
-      && !line.startsWith(workerCacheMarker) && !line.startsWith(workerInferenceMarker)
-      && line !== upscaleStartupMarker && !upscaleProgressMarker.test(line)
-      && (!upscaleDeviceMarker.test(line) || line.includes(' failed ')))
-  ).join('\n').slice(-8000)
 }
 
 export function cancelFaceExport(id: string): boolean {
@@ -108,6 +94,7 @@ export async function shutdownFaceExports(): Promise<void> {
 export async function runFacePreparation(id: string, action: (signal: AbortSignal,
   progress: (message: string, fraction: number, etaSeconds?: number) => void) => Promise<void>): Promise<void> {
   if (shutdownRequested || active.has(id)) throw new Error('Job cancelled')
+  throwIfLatchCancelled(id)
   const controller = new AbortController()
   active.set(id, () => controller.abort())
   const task = Promise.resolve().then(() => action(controller.signal, (message, progress, etaSeconds) => {
@@ -138,6 +125,7 @@ export async function runFacePipeline(
   options: FacePipelineOptions = {}
 ): Promise<void> {
   if (shutdownRequested) throw new Error('Job cancelled')
+  throwIfLatchCancelled(id)
   const label = options.label ?? 'Masking faces'
   const prefix = options.message ? `${options.message} ` : ''
   const upscaling = options.phase === 'upscaling'
@@ -167,15 +155,21 @@ export async function runFacePipeline(
     let stderrCapture: Promise<void> | undefined
     let cancelNotification: Promise<void> | undefined
     let finishStarted = false
-    const statusCarry: string[] = []
-    const discardStatusLine: boolean[] = []
+    const wrapperEntered: boolean[] = []
+    // Status lines per pipeline stage; a line over the limit is not a status line.
+    const statusLines: LineReader[] = []
     let reportedVideoPreparation = false
+    const tracker = options.progressTracker
+    const progressStartFrame = options.progressStartFrame ?? 0
+    const progressFrameCount = options.progressFrameCount
+    const mapFraction = (fraction: number): { progress: number; etaSeconds?: number } => {
+      if (!tracker || !progressFrameCount) return { progress: fraction }
+      return tracker.update(progressStartFrame + fraction * progressFrameCount)
+    }
     let lastAnalysisStatus: 'cached' | 'detected' | undefined
     let inferenceHardwareLabel = options.hardwareLabel
     let latestProgress = 0
     let maskingStarted = false
-    let preparationCarry = ''
-    let discardPreparationLine = false
     let lastPreparationPts: number | undefined
     let lastPreparationProgress = 0
     let reportedPreparationProgress = false
@@ -207,7 +201,7 @@ export async function runFacePipeline(
         ? 0
         : Math.max(0, Math.min(1, (progress.progress - phaseStartProgress) / (1 - phaseStartProgress)))
       const etaSeconds = progress.state === 'running'
-        ? estimateEtaSeconds(phaseProgress, phaseStartedAt)
+        ? (progress.etaSeconds ?? estimateEtaSeconds(phaseProgress, phaseStartedAt))
         : undefined
       const emitted: JobProgress = { ...progress, phase }
       if (hardwareLabel === undefined) delete emitted.hardwareLabel
@@ -243,41 +237,20 @@ export async function runFacePipeline(
         message: `Preparing video frames: ${Math.round(progress * 100)}%`, phase: 'preparing'
       })
     }
-    const observePreparationStderr = (chunk: string): void => {
-      if (!preparationEnabled || settled || cancelled) return
-      const text = `${preparationCarry}${chunk}`
-      let start = 0
-      let end = text.indexOf('\n', start)
-      while (end >= 0) {
-        const line = text.slice(start, end).endsWith('\r') ? text.slice(start, end - 1) : text.slice(start, end)
-        if (!discardPreparationLine && line.length <= workerStatusLineLimit) reportPreparationLine(line)
-        start = end + 1
-        discardPreparationLine = false
-        end = text.indexOf('\n', start)
-      }
-      const remainder = text.slice(start)
-      if (discardPreparationLine) preparationCarry = ''
-      else if (remainder.length > workerStatusLineLimit) {
-        preparationCarry = ''
-        discardPreparationLine = true
-      } else preparationCarry = remainder
-    }
-    const flushPreparationStderr = (): void => {
-      if (!discardPreparationLine && preparationCarry) reportPreparationLine(preparationCarry.replace(/\r$/, ''))
-      preparationCarry = ''
-      discardPreparationLine = false
-    }
+    const preparationLines = lineReader(reportPreparationLine, workerStatusLineLimit)
     const reportWorkerLine = (line: string): void => {
-      // An encoder may fail first on EOF after an upstream AI failure.
-      // Keep the worker's explicit cause instead of that downstream symptom.
-      if (/^otc-(?:upscale|face-blur): error=/.test(line)) workerError ??= new Error(line)
-      const upscaleProgress = upscaling ? upscaleProgressMarker.exec(line) : null
+      // An encoder may fail first on EOF after an upstream AI failure: keep the worker's explicit cause instead of that
+      // symptom. A worker error after another child failed, or a closed output pipe, is itself the symptom.
+      if (!failure && /^otc-(?:upscale|face-blur): error=(?!output pipe closed$)/.test(line)) workerError ??= new Error(line)
+      const upscaleProgress = upscaling && !options.ignoreWorkerProgress ? upscaleProgressMarker.exec(line) : null
       if (upscaleProgress) {
+        const mapped = mapFraction(Math.min(1, Number(upscaleProgress[1])))
         // Model work can advance before the first encoded frame. Never move
         // backwards when the downstream encoder subsequently catches up.
-        latestProgress = Math.max(latestProgress, Math.min(0.99, Number(upscaleProgress[1])))
+        latestProgress = Math.max(latestProgress, Math.min(0.99, mapped.progress))
         emit({ id, kind: 'export', state: 'running', progress: latestProgress, phase: 'upscaling',
-          message: `${prefix}${upscaleLabel}: ${Math.round(latestProgress * 100)}%` })
+          message: `${prefix}${upscaleLabel}: ${Math.round(latestProgress * 100)}%`,
+          ...(mapped.etaSeconds === undefined ? {} : { etaSeconds: mapped.etaSeconds }) })
       } else if (upscaling && upscaleDeviceMarker.test(line)) {
         if (line.includes(' failed ')) return
         const hardware = workerHardwareLabel(line)
@@ -285,13 +258,16 @@ export async function runFacePipeline(
         emit({ id, kind: 'export', state: 'running', progress: latestProgress,
           message: `${prefix}${upscaleLabel}: ${Math.round(latestProgress * 100)}%`,
           phase: 'upscaling', hardwareLabel: hardware })
-      } else if ((line === workerStartupMarker || line === upscaleStartupMarker) && hasElevated && !reportedVideoPreparation && !maskingStarted) {
-        reportedVideoPreparation = true
-        // Do not include time spent waiting for the authorization agent in
-        // the preparation-stage estimate.
-        phaseStartedAt = Date.now()
-        phaseStartProgress = latestProgress
-        emit({ id, kind: 'export', state: 'running', progress: latestProgress, message: videoPreparationMessage, phase: 'preparing' })
+      } else if (line === workerStartupMarker || line === upscaleStartupMarker) {
+        wrapperEntered[currentStatusChild] = true
+        if (hasElevated && !reportedVideoPreparation && !maskingStarted) {
+          reportedVideoPreparation = true
+          // Do not include time spent waiting for the authorization agent in
+          // the preparation-stage estimate.
+          phaseStartedAt = Date.now()
+          phaseStartProgress = latestProgress
+          emit({ id, kind: 'export', state: 'running', progress: latestProgress, message: videoPreparationMessage, phase: 'preparing' })
+        }
       } else if (!upscaling && line.startsWith(workerCacheMarker) && (!commands[1].elevated || reportedVideoPreparation) && lastAnalysisStatus !== 'cached') {
         lastAnalysisStatus = 'cached'
         emit({
@@ -309,25 +285,14 @@ export async function runFacePipeline(
         })
       }
     }
+    let currentStatusChild = 0
     const observeWorkerStderr = (chunk: string, currentDetail: string, index: number): string => {
+      currentStatusChild = index
       const nextDetail = appendStderrDetail(currentDetail, chunk)
-      if (index === 0 || index === commands.length - 1 || settled || cancelled) return nextDetail
-      const text = `${statusCarry[index] ?? ''}${chunk}`
-      let start = 0
-      let end = text.indexOf('\n', start)
-      while (end >= 0) {
-        const line = text.slice(start, end).endsWith('\r') ? text.slice(start, end - 1) : text.slice(start, end)
-        if (!discardStatusLine[index] && line.length <= workerStatusLineLimit) reportWorkerLine(line)
-        start = end + 1
-        discardStatusLine[index] = false
-        end = text.indexOf('\n', start)
-      }
-      const remainder = text.slice(start)
-      if (discardStatusLine[index]) statusCarry[index] = ''
-      else if (remainder.length > workerStatusLineLimit) {
-        statusCarry[index] = ''
-        discardStatusLine[index] = true
-      } else statusCarry[index] = remainder
+      const parseStatus = Boolean(commands[index]?.workerStatus) || (index > 0 && index < commands.length - 1)
+      if (!parseStatus || settled || cancelled) return nextDetail
+      statusLines[index] ??= lineReader(reportWorkerLine, workerStatusLineLimit)
+      statusLines[index].push(chunk)
       return nextDetail
     }
     const finish = (): void => {
@@ -343,13 +308,17 @@ export async function runFacePipeline(
           if (workerError && !cancelled && !(failure instanceof FaceAuthorizationError)) failure = workerError
           const authorizationMessage = !cancelled && failure instanceof FaceAuthorizationError ? options.authorizationMessage : undefined
           const authorizationPendingRetry = authorizationMessage !== undefined
-          emit({
-            id, kind: 'export', state: cancelled || authorizationPendingRetry ? cancelled ? 'cancelled' : 'running' : 'failed', progress: 0,
-            message: cancelled ? failure.message : authorizationMessage ?? failure.message
-          })
+          if (cancelled || authorizationPendingRetry || !options.suppressTerminal) {
+            emit({
+              id, kind: 'export', state: cancelled || authorizationPendingRetry ? cancelled ? 'cancelled' : 'running' : 'failed', progress: 0,
+              message: cancelled ? failure.message : authorizationMessage ?? failure.message
+            })
+          }
           reject(failure)
         } else {
-          emit({ id, kind: 'export', state: 'running', progress: 0.99, message: `${prefix}Finalizing audio…`, phase: 'finalizing' })
+          if (!options.suppressFinalizing) {
+            emit({ id, kind: 'export', state: 'running', progress: 0.99, message: `${prefix}Finalizing audio…`, phase: 'finalizing' })
+          }
           resolve()
         }
       })
@@ -367,10 +336,14 @@ export async function runFacePipeline(
       // Elevated GPU processes must see EOF and drain their stdout so they can
       // release the device context normally. Only ordinary CPU children get
       // signal escalation; signalling a pkexec child can orphan its root
-      // descendant and leave the render node occupied.
+      // descendant and leave the render node occupied. Child 1 is the worker,
+      // except behind an encoder that reads its graph on stdin: there it is the
+      // ordinary remuxer, and stopping it lets the encoder unwind on its pipe.
+      const cooperative = (index: number): boolean => (index === 1 && commands[0].input === undefined) ||
+        commands[index]?.elevated === true || commands[index]?.gpuWorker === true
       for (const [index, child] of children.entries()) {
         if (child?.exitCode !== null) continue
-        if (index === 1 || commands[index]?.elevated || commands[index]?.gpuWorker) {
+        if (cooperative(index)) {
           child.stdin?.end()
           child.stdout.resume()
         } else {
@@ -379,9 +352,7 @@ export async function runFacePipeline(
       }
       timer ??= setTimeout(() => {
         for (const [index, child] of children.entries()) {
-          if (child?.exitCode === null && index !== 1 && !commands[index]?.elevated && !commands[index]?.gpuWorker) {
-            child.kill('SIGKILL')
-          }
+          if (child?.exitCode === null && !cooperative(index)) child.kill('SIGKILL')
         }
       }, 3000)
       timer.unref()
@@ -418,10 +389,10 @@ export async function runFacePipeline(
       let detail = ''
       child.stderr.setEncoding('utf8')
       child.stderr.on('data', (chunk: string) => {
-        if (index === 0) observePreparationStderr(chunk)
+        if (index === 0 && preparationEnabled) preparationLines.push(chunk)
         detail = observeWorkerStderr(chunk, detail, index)
       })
-      if (index === 0) child.stderr.once('end', flushPreparationStderr)
+      if (index === 0) child.stderr.once('end', preparationLines.end)
       if (index === 1 && options.onWorkerStderr) {
         stderrCapture = Promise.resolve().then(() => options.onWorkerStderr?.(child.stderr)).then(() => undefined).catch(() => {
           child.stderr.on('error', () => undefined)
@@ -434,10 +405,10 @@ export async function runFacePipeline(
         if (error.code !== 'EPIPE') fail(authorizationError(command, error) ?? error)
       })
       child.once('close', (code, signal) => {
-        if (index === 0) flushPreparationStderr()
+        if (index === 0) preparationLines.end()
         if (code !== 0) {
           const diagnostic = appendStderrDetail(detail, '\n').trim()
-          fail(authorizationError(command, code) ?? new Error(diagnostic ||
+          fail(authorizationError(command, code, Boolean(wrapperEntered[index])) ?? new Error(diagnostic ||
             `Video processing stopped unexpectedly (${signal ?? `exit ${code}`})`))
         }
         remaining -= 1
@@ -449,7 +420,7 @@ export async function runFacePipeline(
       return
     }
     const connectedChildren = children as FaceProcess[]
-    requiredChild(connectedChildren, 0).stdin?.end()
+    requiredChild(connectedChildren, 0).stdin?.end(commands[0].input)
     for (let index = 0; index < connectedChildren.length - 1; index += 1) {
       const source = requiredChild(connectedChildren, index)
       const destination = requiredChild(connectedChildren, index + 1)
@@ -459,34 +430,30 @@ export async function runFacePipeline(
         if (destination.stdin) source.stdout.pipe(upscaleInputBuffer).pipe(destination.stdin)
       } else if (destination.stdin) source.stdout.pipe(destination.stdin)
     }
-    let progressBuffer = ''
     const progressStream = requiredChild(connectedChildren, connectedChildren.length - 1).stdout.setEncoding('utf8')
-    progressStream.on('data', (chunk: string) => {
-      const lines = `${progressBuffer}${chunk}`.split(/\r?\n/)
-      progressBuffer = (lines.pop() ?? '').slice(-1000)
-      for (const line of lines) {
-        const encodedProgress = ffmpegProgress(line, duration)
-        if (encodedProgress !== null) {
-          const progress = upscaling ? Math.max(latestProgress, encodedProgress) : encodedProgress
-          latestProgress = progress
-          maskingStarted = true
-          // Encoding-context callers provide the final encoder label. Detection
-          // hardware remains diagnostic and must not replace that label.
-          const processingLabel = (upscaling ? upscaleLabel : encodingProcessingLabel)
-            ?? (lastAnalysisStatus === 'cached' ? cachedFaceMessage
-              : lastAnalysisStatus === 'detected' ? faceAnalysisMessage(inferenceHardwareLabel) : label)
-          emit({ id, kind: 'export', state: 'running', progress, message: `${prefix}${processingLabel}: ${Math.round(progress * 100)}%`, phase: defaultPhase })
-        }
-      }
-    })
+    progressStream.on('data', lineReader((line) => {
+      const encodedProgress = ffmpegProgress(line, duration)
+      if (encodedProgress === null) return
+      const mapped = mapFraction(encodedProgress)
+      const progress = upscaling ? Math.max(latestProgress, mapped.progress) : mapped.progress
+      latestProgress = progress
+      maskingStarted = true
+      // Encoding-context callers provide the final encoder label. Detection
+      // hardware remains diagnostic and must not replace that label.
+      const processingLabel = (upscaling ? upscaleLabel : encodingProcessingLabel)
+        ?? (lastAnalysisStatus === 'cached' ? cachedFaceMessage
+          : lastAnalysisStatus === 'detected' ? faceAnalysisMessage(inferenceHardwareLabel) : label)
+      emit({ id, kind: 'export', state: 'running', progress, message: `${prefix}${processingLabel}: ${Math.round(progress * 100)}%`, phase: defaultPhase,
+        ...(mapped.etaSeconds === undefined ? {} : { etaSeconds: mapped.etaSeconds }) })
+    }, 1000).push)
     finish()
   })
   pending.set(id, pipeline)
   return pipeline.finally(() => pending.delete(id))
 }
 
-function authorizationError(command: FaceCommand, status: number | string | Error | null): FaceAuthorizationError | undefined {
-  if (!command.elevated) return undefined
+function authorizationError(command: FaceCommand, status: number | string | Error | null, entered = false): FaceAuthorizationError | undefined {
+  if (!command.elevated || entered) return undefined
   if (status === 126 || status === 127 || (status instanceof Error && (status as NodeJS.ErrnoException).code === 'ENOENT')) {
     return new FaceAuthorizationError('GPU worker authorization was denied, cancelled, or unavailable')
   }

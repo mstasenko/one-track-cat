@@ -182,7 +182,8 @@ describe('CPU face export pipeline', () => {
           '[0:a:0]atrim=start=0.5:end=1.0,asetpts=PTS-STARTPTS[aout]', videoLabel: 'vout', audioLabel: 'aout'
       }
       const selectedRequest: ExportRequest = {
-        ...request, outputPath: join(directory, 'selected.mp4'), faceBlurs: [{ ...effect, start: 0, duration: 0.5 }]
+        // Effect times are on the timeline clock, as the range preview passes them: frame 1 is the selected range.
+        ...request, outputPath: join(directory, 'selected.mp4'), faceBlurs: [{ ...effect, start: 0.5, duration: 0.5 }]
       }
       await encodeWithFaces(
         selectedRequest, inputArgs, selectedFilter, directory, selectedRequest.outputPath, 0.5, 'real-face-selected',

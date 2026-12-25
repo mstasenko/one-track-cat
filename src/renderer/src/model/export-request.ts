@@ -4,9 +4,9 @@ import { renderTextBitmap } from './text-render'
 import { fitVideoRangeTransition } from '@shared/video-range-transition'
 import { narrationSubtitleVisible } from './narration-subtitles'
 import {
-  avatarRenderKey,
-  avatarTimelineKey,
+  avatarFullPreviewKey,
   getAppliedAvatarPreview,
+  isPersistedAvatarPath,
   renderAvatarToWebm,
   type AvatarRenderProgress
 } from './avatar-overlay'
@@ -45,26 +45,25 @@ async function prepareOverlay(
   materializeAvatars: boolean,
   rasterizeVisuals: boolean,
   newlyRenderedAvatars: string[],
-  avatarOptions?: { onProgress?: (progress: AvatarRenderProgress) => void; signal?: AbortSignal }
+  avatarOptions?: { onProgress?: (progress: AvatarRenderProgress) => void; signal?: AbortSignal; leaseId?: string }
 ): Promise<Overlay[]> {
   if (overlay.type === 'audio') return [overlay]
   if (overlay.type === 'avatar') {
     if (!materializeAvatars) return [overlay]
-    const speechMode = overlay.avatar.speechMode ?? 'ai'
-    const key = avatarRenderKey(avatarTimelineKey(session, overlay.start, overlay.duration, speechMode), overlay)
-    const reused = getAppliedAvatarPreview(overlay.id, key)
+    const key = avatarFullPreviewKey(session, overlay)
+    const reused = window.otc.avatar?.lookupCached ? null : getAppliedAvatarPreview(overlay.id, key)
     const expanded = avatarExpandedBox(overlay, overlay.avatar.neckwear)
     let mainOverlay: Overlay
     if (reused) {
       mainOverlay = { ...overlay, ...expanded, renderedVideoPath: reused.path }
     } else {
       const renderedPath = await renderAvatarToWebm(overlay, session, avatarOptions)
-      newlyRenderedAvatars.push(renderedPath)
+      if (!isPersistedAvatarPath(renderedPath)) newlyRenderedAvatars.push(renderedPath)
       mainOverlay = { ...overlay, ...expanded, renderedVideoPath: renderedPath }
     }
     const roam = await renderDroneRoamToWebm(overlay, session, avatarOptions)
     if (!roam) return [mainOverlay]
-    newlyRenderedAvatars.push(roam.path)
+    if (!isPersistedAvatarPath(roam.path)) newlyRenderedAvatars.push(roam.path)
     return [mainOverlay, {
       ...overlay,
       id: `${overlay.id}-drone`,
@@ -98,6 +97,68 @@ function overlayInPreviewRange(overlay: Overlay, previewRange: readonly [number,
   return overlay.start + overlay.duration > previewRange[0] && overlay.start < previewRange[1]
 }
 
+export interface PreparedExportRequest {
+  request: ExportRequest
+  dispose: () => Promise<void>
+}
+
+export async function prepareExportRequestWithCleanup(
+  session: EditSession,
+  outputPath: string,
+  options: {
+    materializeAvatars?: boolean
+    rasterizeVisuals?: boolean
+    previewRange?: readonly [number, number]
+    onAvatarProgress?: (progress: AvatarRenderProgress) => void
+    signal?: AbortSignal
+  } = {}
+): Promise<PreparedExportRequest> {
+  const materializeAvatars = options.materializeAvatars ?? false
+  const rasterizeVisuals = options.rasterizeVisuals ?? true
+  const leaseId = materializeAvatars ? globalThis.crypto.randomUUID() : undefined
+  const avatarOptions = options.onAvatarProgress || options.signal || leaseId
+    ? { onProgress: options.onAvatarProgress, signal: options.signal, leaseId }
+    : undefined
+  const overlays: Overlay[] = []
+  const newlyRenderedAvatars: string[] = []
+  let disposed = false
+  const dispose = async (): Promise<void> => {
+    if (disposed) return
+    disposed = true
+    if (newlyRenderedAvatars.length > 0) {
+      await window.otc.avatar?.releaseRendered?.(newlyRenderedAvatars).catch(() => undefined)
+    }
+    if (leaseId) {
+      await window.otc.avatar?.releaseCacheLease?.(leaseId).catch(() => undefined)
+    }
+  }
+  try {
+    // Rasterize one overlay at a time to avoid keeping many full-size canvases live together.
+    for (const overlay of session.overlays) {
+      if (narrationSubtitleVisible(overlay, session.overlays) && overlayInPreviewRange(overlay, options.previewRange)) {
+        overlays.push(...await prepareOverlay(overlay, session, materializeAvatars, rasterizeVisuals, newlyRenderedAvatars, avatarOptions))
+      }
+    }
+  } catch (error) {
+    await dispose()
+    throw error
+  }
+  return {
+    request: {
+      canvas: session.canvas,
+      sources: session.sources.map(({ id, metadata }) => ({ id, metadata })),
+      outputPath,
+      segments: session.segments,
+      overlays,
+      focusZooms: session.focusZooms,
+      shortFramePoints: session.shortFramePoints,
+      videoTransitions: session.videoTransitions?.map(fitVideoRangeTransition),
+      faceBlurs: session.faceBlurs
+    },
+    dispose
+  }
+}
+
 export async function prepareExportRequest(
   session: EditSession,
   outputPath: string,
@@ -109,36 +170,6 @@ export async function prepareExportRequest(
     signal?: AbortSignal
   } = {}
 ): Promise<ExportRequest> {
-  const materializeAvatars = options.materializeAvatars ?? false
-  const rasterizeVisuals = options.rasterizeVisuals ?? true
-  const avatarOptions = options.onAvatarProgress || options.signal
-    ? { onProgress: options.onAvatarProgress, signal: options.signal }
-    : undefined
-  const overlays: Overlay[] = []
-  const newlyRenderedAvatars: string[] = []
-  try {
-    // Rasterize one overlay at a time to avoid keeping many full-size canvases live together.
-    for (const overlay of session.overlays) {
-      if (narrationSubtitleVisible(overlay, session.overlays) && overlayInPreviewRange(overlay, options.previewRange)) {
-        overlays.push(...await prepareOverlay(overlay, session, materializeAvatars, rasterizeVisuals, newlyRenderedAvatars, avatarOptions))
-      }
-    }
-  } catch (error) {
-    // Release ONLY newly created export renders so pinned applied previews stay intact (H4).
-    if (newlyRenderedAvatars.length > 0) {
-      await window.otc.avatar?.releaseRendered?.(newlyRenderedAvatars).catch(() => undefined)
-    }
-    throw error
-  }
-  return {
-    canvas: session.canvas,
-    sources: session.sources.map(({ id, metadata }) => ({ id, metadata })),
-    outputPath,
-    segments: session.segments,
-    overlays,
-    focusZooms: session.focusZooms,
-    shortFramePoints: session.shortFramePoints,
-    videoTransitions: session.videoTransitions?.map(fitVideoRangeTransition),
-    faceBlurs: session.faceBlurs
-  }
+  const { request } = await prepareExportRequestWithCleanup(session, outputPath, options)
+  return request
 }

@@ -162,7 +162,7 @@ async function applyEditedSettings(page: Page): Promise<void> {
   await page.getByRole('slider', { name: 'Sensitivity' }).fill('0.42')
   const smallFaces = page.getByRole('checkbox', { name: 'Small faces (slower)' })
   await expect(smallFaces).toBeChecked()
-  await smallFaces.setChecked(true, { force: true })
+  await smallFaces.setChecked(true)
   await page.getByRole('spinbutton', { name: 'Hold missed faces seconds' }).fill('0.55')
   await page.getByRole('slider', { name: 'Strength' }).fill('0.81')
   await page.getByRole('combobox', { name: 'Style' }).selectOption('mask')

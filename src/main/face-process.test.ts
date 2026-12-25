@@ -12,6 +12,8 @@ import { cancelFaceExport, FaceAuthorizationError, hasActiveFaceExports, runFace
 const node = (source: string): FaceCommand => ({ executable: process.execPath, args: ['-e', source] })
 const relay = node('process.stdin.pipe(process.stdout)')
 const consume = node('process.stdin.resume()')
+const writeTo = (path: string): FaceCommand =>
+  node(`process.stdin.pipe(require('fs').createWriteStream(${JSON.stringify(path)})); process.stdout.write('out_time_us=500000\\n')`)
 let directory: string | undefined
 afterEach(async () => {
   electronMock.windows = []
@@ -180,12 +182,17 @@ describe('bounded face process pipeline', () => {
   it('streams complete frames through the worker and waits for all children', async () => {
     directory = await mkdtemp(join(tmpdir(), 'otc-face-pipe-'))
     const path = join(directory, 'frames.rgb')
-    await runFacePipeline([
-      node('process.stdout.write(Buffer.alloc(1024 * 1024, 73))'), relay,
-      node(`process.stdin.pipe(require('fs').createWriteStream(${JSON.stringify(path)})); process.stdout.write('out_time_us=500000\\n')`)
-    ], 'stream', 1)
+    await runFacePipeline([node('process.stdout.write(Buffer.alloc(1024 * 1024, 73))'), relay, writeTo(path)], 'stream', 1)
     expect((await readFile(path)).equals(Buffer.alloc(1024 * 1024, 73))).toBe(true)
     expect(cancelFaceExport('stream')).toBe(false)
+  })
+
+  it('writes the first command\'s input to its stdin before EOF', async () => {
+    directory = await mkdtemp(join(tmpdir(), 'otc-face-input-'))
+    const path = join(directory, 'graph.txt')
+    const graph = 'g'.repeat(200 * 1024)
+    await runFacePipeline([{ ...relay, input: graph }, writeTo(path)], 'input', 1)
+    expect(await readFile(path, 'utf8')).toBe(graph)
   })
 
   it('round-trips a large synthetic upscaling stream exactly', async () => {

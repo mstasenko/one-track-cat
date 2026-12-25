@@ -78,6 +78,7 @@ function bridge(): void {
     value: {
       onJobProgress: vi.fn(() => () => undefined),
       onOpenPath: vi.fn(() => () => undefined),
+      openReady: vi.fn().mockResolvedValue(null),
       onResetProject: vi.fn(() => () => undefined),
       onSaveRequest: vi.fn(() => () => undefined),
       previewFaces: vi.fn().mockResolvedValue('preview-url'),

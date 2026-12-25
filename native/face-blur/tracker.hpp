@@ -27,6 +27,10 @@ class FaceTracker {
  private:
   struct Track {
     Box box;
+    // The last detected box and its time: velocity is measured between observations, never against a box that
+    // was itself predicted through a miss run (that would feed the prediction error back as speed).
+    Box observedBox;
+    double observedTimestamp = 0.0;
     float velocityX = 0.0F;
     float velocityY = 0.0F;
     double lastTimestamp = 0.0;

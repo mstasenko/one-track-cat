@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ExportRequest } from '../types'
+import type { ExportRequest, FaceBlurEffect } from '../types'
 
 const mocks = vi.hoisted(() => ({
   userData: '',
@@ -349,6 +349,65 @@ describe('face detection cache sessions', () => {
     await second.cleanup()
   })
 
+  // FB-08: rows of frames whose effect still detects with the same settings survive range edits; the rest re-detect.
+  const rows = (from: number, to: number): string => Array.from({ length: to - from }, (_, index) => `RCFACE1 ${from + index} 0\n`).join('')
+  const publish = async (source: ExportRequest, text: string): Promise<void> => {
+    const session = await prepareFaceDetectionCache(source, 0)
+    await session.onWorkerStderr?.(Readable.from([text]))
+    await session.commit()
+    await session.cleanup()
+  }
+  const servedRows = async (source: ExportRequest): Promise<string | undefined> => {
+    const session = await prepareFaceDetectionCache(source, 0)
+    const input = session.workerArgs[0] === '--detections-cache' ? session.workerArgs[1] : undefined
+    const text = input === undefined ? undefined : await readFile(input, 'utf8')
+    await session.cleanup()
+    return text
+  }
+  const withEffects = (...changes: Partial<FaceBlurEffect>[]): ExportRequest => {
+    const source = request()
+    const effect = source.faceBlurs?.[0]
+    if (!effect) throw new Error('expected a face effect')
+    source.faceBlurs = changes.map((change, index) => ({ ...effect, id: `face-${index}`, ...change }))
+    return source
+  }
+
+  it.each([
+    { label: 'extended', effects: [{ duration: 1.5 }], served: rows(0, 30) },
+    { label: 'trimmed', effects: [{ duration: 0.5 }], served: rows(0, 15) },
+    { label: 'split', effects: [{ duration: 0.5 }, { start: 0.5, duration: 0.5 }], served: rows(0, 30) },
+    { label: 'given a new sensitivity in its second half', effects: [{ duration: 0.5 }, { start: 0.5, duration: 0.5, sensitivity: 0.6 }],
+      served: rows(0, 15) }
+  ])('serves the rows that still match when an effect is $label', async ({ effects, served }) => {
+    mocks.snapshot.mockImplementation((value) => Promise.resolve(JSON.stringify(value)))
+    await publish(request(), rows(0, 30))
+    expect(await servedRows(withEffects(...effects))).toBe(served)
+  })
+
+  // The worker applies an effect from the first frame n with n / fps >= start. For these marks Math.ceil(start * fps)
+  // is mark + 1, one frame late, which served the marked frame's Standard row to Small detection.
+  it.each([[30, 249], [30000 / 1001, 249], [24000 / 1001, 118]])('starts policies and coverage on the worker frame (%s fps)', async (fps, mark) => {
+    mocks.snapshot.mockImplementation((value) => Promise.resolve(JSON.stringify(value)))
+    const timed = (...effects: Partial<FaceBlurEffect>[]): ExportRequest => ({ ...withEffects(...effects), canvas: { ...request().canvas, fps } })
+    const small = { start: mark / fps, duration: 300 / fps - mark / fps }
+    await publish(timed({ detail: 'standard', duration: 300 / fps }), rows(0, 300))
+    expect(await servedRows(timed({ detail: 'standard', duration: mark / fps }, small))).toBe(rows(0, mark))
+    await publish(timed(small), rows(mark + 1, 300))
+    const session = await prepareFaceDetectionCache(timed(small), 0)
+    expect(session.hasCompleteDetections).toBe(false)
+    await session.cleanup()
+  })
+
+  it('does not serve the rows of a removed effect when it comes back', async () => {
+    mocks.snapshot.mockImplementation((value) => Promise.resolve(JSON.stringify(value)))
+    await publish(withEffects({}, { start: 2, duration: 1 }), rows(0, 30) + rows(60, 90))
+    // The export without the first effect re-emits only the rows it was given.
+    const remaining = withEffects({ start: 2, duration: 1 })
+    expect(await servedRows(remaining)).toBe(rows(60, 90))
+    await publish(remaining, rows(60, 90))
+    expect(await servedRows(withEffects({ sensitivity: 0.6 }, { start: 2, duration: 1 }))).toBe(rows(60, 90))
+  })
+
   it('rejects cached rows when the face range is moved', async () => {
     mocks.snapshot.mockImplementation((value) => Promise.resolve(JSON.stringify(value)))
     const first = await prepareFaceDetectionCache(request(), 0)
@@ -405,6 +464,23 @@ describe('face detection cache sessions', () => {
     if (!path) throw new Error('expected a cache path')
     await expect(stat(path)).rejects.toThrow()
     expect(detectionCacheMaximumBytes).toBe(64 * 1024 * 1024)
+  })
+
+  it.each([['a few rows', 4], ['no rows', 0]])('keeps the wider cache when a failed attempt re-emitted %s', async (_label, rows) => {
+    const rowsUpTo = (count: number): string[] => Array.from({ length: count }, (_, frame) => `RCFACE1 ${frame} 0\n`)
+    const first = await prepareFaceDetectionCache(request(), 0)
+    await first.onWorkerStderr?.(Readable.from(rowsUpTo(31)))
+    await first.commit()
+    await first.cleanup()
+    const failed = await prepareFaceDetectionCache(request(), 0)
+    expect(failed.hasCompleteDetections).toBe(true)
+    // The worker re-emits cached rows only as it reaches them; a failed attempt ends early.
+    await failed.onWorkerStderr?.(Readable.from(rowsUpTo(rows)))
+    await failed.commit('retry')
+    await failed.cleanup()
+    const retry = await prepareFaceDetectionCache(request(), 0)
+    expect(retry.hasCompleteDetections).toBe(true)
+    await retry.cleanup()
   })
 
   it('becomes a no-op when Electron userData is unavailable', async () => {

@@ -239,19 +239,6 @@ void runFixture(RetinaFaceDetector& detector,
   renderChecks(label, image, detections, boxes);
 }
 
-std::vector<std::uint8_t> copyRegionRgb(const Image& image, const Region& region) {
-  const std::size_t rowBytes = static_cast<std::size_t>(region.width) * 3U;
-  std::vector<std::uint8_t> tile(rowBytes * static_cast<std::size_t>(region.height));
-  for (int y = 0; y < region.height; ++y) {
-    const std::size_t source =
-        (static_cast<std::size_t>(region.y + y) * static_cast<std::size_t>(image.width) +
-         static_cast<std::size_t>(region.x)) * 3U;
-    const std::size_t destination = static_cast<std::size_t>(y) * rowBytes;
-    std::copy_n(image.rgb.data() + source, rowBytes, tile.data() + destination);
-  }
-  return tile;
-}
-
 void requireDetectionVectorsEqual(const std::string& label,
                                   const std::vector<Detection>& expected,
                                   const std::vector<Detection>& actual) {
@@ -271,86 +258,15 @@ void requireDetectionVectorsEqual(const std::string& label,
   }
 }
 
-std::vector<Detection> expectedRegionDetections(RetinaFaceDetector& detector,
-                                                const Image& image,
-                                                const std::vector<Region>& regions,
-                                                float threshold,
-                                                std::size_t& cropDetections) {
-  std::vector<Detection> expected;
-  cropDetections = 0U;
-  for (std::size_t index = 0; index < regions.size(); ++index) {
-    const Region& region = regions[index];
-    const std::vector<std::uint8_t> tile = copyRegionRgb(image, region);
-    const std::vector<Detection> local =
-        detector.detect(tile, region.width, region.height, threshold);
-    if (index > 0U) cropDetections += local.size();
-    for (Detection detection : local) {
-      detection.box.x1 += static_cast<float>(region.x);
-      detection.box.x2 += static_cast<float>(region.x);
-      detection.box.y1 += static_cast<float>(region.y);
-      detection.box.y2 += static_cast<float>(region.y);
-      detection.box = clipBox(detection.box, image.width, image.height);
-      expected.push_back(detection);
-    }
+// The detail pass finds the small face and leaves no state behind that changes a later standard request.
+void runDetailPassChecks(RetinaFaceDetector& detector, const Image& large, const Image& small, float threshold) {
+  const std::vector<Detection> largeBefore = detector.detect(large.rgb, large.width, large.height, threshold);
+  if (detector.detectDetailed(small.rgb, small.width, small.height, threshold).empty()) {
+    fail("small fixture detail pass found no face");
   }
-  return expected;
-}
-
-void requireInvalidRegionThrows(RetinaFaceDetector& detector,
-                                const Image& image,
-                                const Region& region,
-                                float threshold,
-                                const std::string& label) {
-  bool threw = false;
-  try {
-    (void)detector.detectRegions(image.rgb, image.width, image.height, {region}, threshold);
-  } catch (const std::runtime_error& error) {
-    if (std::string(error.what()) == "invalid detection region") threw = true;
-    else throw;
-  }
-  if (!threw) fail(label + " invalid region did not throw");
-}
-
-void runRegionChecks(RetinaFaceDetector& detector,
-                     const Image& large,
-                     const Image& small,
-                     float threshold) {
-  const std::vector<Detection> largeBefore =
-      detector.detect(large.rgb, large.width, large.height, threshold);
-  const Region fullFrame{0, 0, small.width, small.height};
-  const Region firstCrop{256, 256, 512, 512};
-  const Region secondCrop{384, 384, 512, 512};
-  const std::vector<Region> oddRegions{fullFrame, firstCrop, secondCrop};
-  const std::vector<Region> evenRegions{fullFrame, firstCrop};
-
-  std::size_t cropDetections = 0U;
-  const std::vector<Detection> expectedOdd =
-      expectedRegionDetections(detector, small, oddRegions, threshold, cropDetections);
-  const std::vector<Detection> actualOdd =
-      detector.detectRegions(small.rgb, small.width, small.height, oddRegions, threshold);
-  requireDetectionVectorsEqual("three-region request", expectedOdd, actualOdd);
-  if (cropDetections == 0U) fail("small region crops found no face");
-
-  std::size_t ignoredCropDetections = 0U;
-  const std::vector<Detection> expectedEven =
-      expectedRegionDetections(detector, small, evenRegions, threshold, ignoredCropDetections);
-  const std::vector<Detection> actualEven =
-      detector.detectRegions(small.rgb, small.width, small.height, evenRegions, threshold);
-  requireDetectionVectorsEqual("two-region request", expectedEven, actualEven);
-
-  if (!detector.detectRegions(small.rgb, small.width, small.height, {}, threshold).empty()) {
-    fail("empty region request was not empty");
-  }
-  requireInvalidRegionThrows(detector, small, {-1, 0, 512, 512}, threshold, "negative region");
-  requireInvalidRegionThrows(detector, small, {700, 700, 512, 512}, threshold, "out-of-frame region");
-  requireInvalidRegionThrows(detector, small, {0, 0, 0, 512}, threshold, "zero-size region");
-
-  const std::vector<Detection> largeAfter =
-      detector.detect(large.rgb, large.width, large.height, threshold);
-  requireDetectionVectorsEqual("large post-region request", largeBefore, largeAfter);
-  std::cout << "fixture=small region_requests=3,2 crop_detections=" << cropDetections
-            << " empty=1 invalid=3\n";
-  std::cout << "fixture=large post_region_standard=1\n";
+  const std::vector<Detection> largeAfter = detector.detect(large.rgb, large.width, large.height, threshold);
+  requireDetectionVectorsEqual("large post-detail request", largeBefore, largeAfter);
+  std::cout << "fixture=large post_detail_standard=1\n";
 }
 
 }  // namespace
@@ -364,7 +280,7 @@ int main(int argc, char** argv) {
     const Image large = readPpm(options.largeFixture);
     const Image small = readPpm(options.smallFixture);
     RetinaFaceDetector detector(options.model, options.device);
-    runRegionChecks(detector, large, small, options.threshold);
+    runDetailPassChecks(detector, large, small, options.threshold);
     const float sensitivity = sensitivityForThreshold(options.threshold);
     const Effect standard{0.0, 1.0, sensitivity, false, 0.5F, 1.0F, 0};
     const Effect detail{0.0, 1.0, sensitivity, true, 0.5F, 1.0F, 0};

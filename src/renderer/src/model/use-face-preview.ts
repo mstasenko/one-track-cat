@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { EditSession, FaceBlurEffect, FacePreviewResult, JobProgress } from '@shared/types'
-import { prepareExportRequest } from './export-request'
+import { prepareExportRequest, prepareExportRequestWithCleanup } from './export-request'
 import { deletionRange, timelineDuration } from './timeline'
 
 // The preview IPC handler replaces this transport-only field with its app-owned cache path.
@@ -241,14 +241,16 @@ export function useFacePreview(
       .filter((preview) => previewMatchesFaceBlurs(preview, currentFaceBlurs))
       .filter(({ result }) => !samePreviewRange(result, capturedRange)))
     setRendering(true)
+    let disposePrepared: (() => Promise<void>) | undefined
     try {
-      const request = await prepareExportRequest(current, previewOutputPath, {
+      const prepared = await prepareExportRequestWithCleanup(current, previewOutputPath, {
         materializeAvatars: true,
         ...(requestRange ? { previewRange: requestRange } : {})
       })
+      disposePrepared = prepared.dispose
       if (currentGeneration !== generation.current) return
       const mediaUrl = await window.otc.previewFaces({
-        ...request,
+        ...prepared.request,
         previewRange: requestRange
       })
       if (currentGeneration === generation.current && renderKey(sessionRef.current) === currentOutputKey) {
@@ -263,6 +265,7 @@ export function useFacePreview(
         errorRef.current(`OneTrackCat could not render the face-blur preview. ${String(error).slice(0, 800)}`)
       }
     } finally {
+      await disposePrepared?.()
       if (activeGeneration.current === currentGeneration) {
         activeGeneration.current = null
         activePreviewRange.current = null

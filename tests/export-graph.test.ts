@@ -113,7 +113,7 @@ describe('FFmpeg export graph', () => {
     expect(args).toEqual([
       '-ss', '2.000000', '-t', '5.000000', '-threads', '1', '-i', '/game.mp4',
       '-ss', '10.000000', '-t', '4.000000', '-threads', '1', '-i', '/game.mp4',
-      '-ss', '16.000000', '-t', '1', '-threads', '1', '-i', '/game.mp4'
+      '-ss', '15.991667', '-t', '1', '-threads', '1', '-i', '/game.mp4' // half a frame before frame 960
     ])
     expect(prepared.sources.map((item) => item.id)).toEqual([
       'export-segment-0', 'export-segment-1', 'export-segment-2'
@@ -347,6 +347,23 @@ describe('FFmpeg export graph', () => {
     expect(graph.match(/crop=1080:1920/g)).toHaveLength(1)
   })
 
+  it('blurs a dissolve on the frames its mix covers', () => {
+    // 1.01 s and 0.35 s at 24 fps: the mix covers frames 24 to 31, so the blur ramps from 1 s over 8 frames, as on VAAPI.
+    const source = { path: '/s.mp4', name: 's.mp4', size: 1, modifiedAt: 1, duration: 5, width: 320, height: 180, fps: 24, videoCodec: 'h264', hasAudio: false }
+    const request: ExportRequest = {
+      canvas: { width: 320, height: 180, fps: 24, fit: 'contain' },
+      sources: [{ id: 'source', metadata: source }],
+      outputPath: '/dissolve.mp4',
+      segments: [
+        { id: 'a', sourceId: 'source', sourceStart: 0, sourceEnd: 1.01 },
+        { id: 'b', sourceId: 'source', sourceStart: 2, sourceEnd: 4, transition: { effect: 'dissolve', duration: 0.35 } }
+      ],
+      overlays: []
+    }
+    const blur = buildFilterGraph(request, []).graph.split(';').find((filter) => filter.includes('gblur@clipdissolve='))
+    expect(blur).toContain('-1.000000)/0.333333')
+  })
+
   it('keeps duration while transitioning into and back from an inserted clip', () => {
     const source = {
       path: '/source.mp4', name: 'source.mp4', size: 100, modifiedAt: 1, duration: 5,
@@ -376,19 +393,19 @@ describe('FFmpeg export graph', () => {
     const graph = buildFilterGraph(request, []).graph
     expect(graph).toContain('trim=start=0.000000:end=2.350000')
     expect(graph).toContain('[vseg0]split=2[vprefix1][voutgoing1]')
-    expect(graph).toContain('[vprefix1]trim=end=2.000000,setpts=PTS-STARTPTS,settb=AVTB[vprefix1trimmed]')
-    expect(graph).toContain('[voutgoing1]trim=start=2.000000:duration=0.350000,setpts=PTS-STARTPTS,settb=AVTB,fps=24[voutgoing1trimmed]')
+    expect(graph).toContain('[vprefix1]trim=end_frame=48,setpts=PTS-STARTPTS,settb=AVTB[vprefix1trimmed]')
+    expect(graph).toContain('[voutgoing1]trim=start_frame=48:end_frame=56,setpts=PTS-STARTPTS,settb=AVTB,fps=24[voutgoing1trimmed]')
     expect(graph).toContain("[voutgoing1trimmed][vincoming1trimmed]blend@vfade1=all_mode=normal:c0_opacity=1:c1_opacity=1:c2_opacity=1:c3_opacity=1:shortest=1:enable='gt(")
     expect(graph).toContain("sendcmd=c='0 [expr] blend@vfade1")
     expect(graph).toContain('format=yuv420p[vmixed1]')
-    expect(graph).toContain('[vprefix1trimmed][vmixed1][vremainder1trimmed]concat=n=3:v=1:a=0[vjoin1]')
+    expect(graph).toContain('[vprefix1trimmed][vmixed1][vremainder1trimmed]concat=n=3:v=1:a=0[vjoinraw1]')
     expect(graph).toContain('[vjoin1]split=2[vprefix2][voutgoing2]')
-    expect(graph).toContain('[voutgoing2trimmed][vincoming2trimmed]xfade=transition=circleopen:duration=0.650000:offset=0[vmixed2]')
+    expect(graph).toContain('[voutgoing2trimmed][vincoming2trimmed]xfade=transition=circleopen:duration=0.666667:offset=0[vmixed2]')
     expect(graph).toContain('[vprefix2trimmed][vmixed2][vremainder2trimmed]concat=n=3:v=1:a=0[vjoin2]')
     expect(graph).not.toContain('offset=2.000000')
     expect(graph).not.toContain('offset=3.000000')
     expect(graph).not.toContain('vtail')
-    expect(graph).toContain('[vjoin2]null[basev]')
+    expect(graph).toContain('[vjoin2]settb=AVTB,setpts=round(N*1000000/24),fps=24,settb=AVTB[basev]')
     expect(graph).toContain('concat=n=3:v=0:a=1')
     expect(graph).toContain('afade=t=out:st=1.990000:d=0.010000[aseg0]')
     expect(graph).toContain('afade=t=in:st=0:d=0.010000,afade=t=out:st=0.990000:d=0.010000[aseg1]')
@@ -410,7 +427,7 @@ describe('FFmpeg export graph', () => {
       overlays: []
     }, []).graph
 
-    expect(graph).toContain('[vseg1]trim=duration=1.000000,setpts=PTS-STARTPTS,settb=AVTB,fps=24[vincoming1trimmed]')
+    expect(graph).toContain('[vseg1]trim=end_frame=24,setpts=PTS-STARTPTS,settb=AVTB,fps=24[vincoming1trimmed]')
     expect(graph).toContain('[vprefix1trimmed][vmixed1]concat=n=2:v=1:a=0[vjoin1]')
     expect(graph).not.toContain('[vseg1]split=2[vincoming1][vremainder1]')
     expect(graph).not.toContain('[vremainder1]')

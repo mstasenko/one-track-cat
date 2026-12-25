@@ -22,6 +22,7 @@ import {
   type ModelDownloadProgress,
   type ModelManifest
 } from './model-download'
+import { installModelManifest } from './model-install'
 
 const fetchMock = vi.fn<typeof fetch>()
 let directory: string
@@ -407,5 +408,30 @@ describe('pinned model downloads', () => {
       { name: 'sr.xml', ...firstManifestArtifact, destination: join(root, 'sr.xml') },
       { name: 'sr.bin', ...secondManifestArtifact, destination: join(root, 'sr.bin') }
     ])).toBe(0)
+  })
+
+  it('installs a manifest only when the missing files, extra output and reserve fit on the disk', async () => {
+    const data = bytes('weights')
+    const pin = { path: 'model.bin', url: 'https://models.example.test/model.bin', bytes: data.byteLength,
+      sha256: createHash('sha256').update(data).digest('hex') }
+    const manifest: ModelManifest = { format: 1, modelId: 'test-model', artifacts: [pin] }
+    const signal = new AbortController().signal
+    const spaceError = (required: number): string => `need ${required}`
+    const huge = 2 ** 52
+    await expect(installModelManifest(manifest, directory, signal, { reserveBytes: huge, spaceError }))
+      .rejects.toThrow(`need ${huge + data.byteLength}`)
+    expect(fetchMock).not.toHaveBeenCalled()
+
+    fetchMock.mockResolvedValueOnce(response(data))
+    expect(await installModelManifest(manifest, directory, signal, { reserveBytes: 1, spaceError })).toBe(data.byteLength)
+    expect(await readFile(join(directory, 'model.bin'), 'utf8')).toBe('weights')
+    // Complete files need no space; extra output (an assembly) still does; an emptied manifest is allowed.
+    expect(await installModelManifest(manifest, directory, signal, { reserveBytes: huge, spaceError })).toBe(0)
+    await expect(installModelManifest({ ...manifest, artifacts: [] }, directory, signal, { extraBytes: 1, reserveBytes: huge, spaceError }))
+      .rejects.toThrow('need')
+    const cancelled = new AbortController()
+    cancelled.abort()
+    await expect(installModelManifest(manifest, directory, cancelled.signal, { reserveBytes: 1, spaceError })).rejects.toThrow('cancelled')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })

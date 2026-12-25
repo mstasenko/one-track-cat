@@ -2,7 +2,7 @@ import { basename } from 'node:path'
 import { validateNarrationOverlay } from './narration-validation'
 import { validateAvatarOverlay, validateAvatarVisual } from './avatar-validation'
 import { focusZoomMaxTransitionDuration, focusZoomMinTransitionDuration } from '../focus-zoom'
-import { record, text, identifier, number, boolean, oneOf, validateUniqueIds, type UnknownRecord } from './validation-values'
+import { record, evenSavedCanvas, text, identifier, number, timeNumber, timeTolerance, boolean, oneOf, validateUniqueIds, parseOptionalMediaColorMetadata, validateOptionalBitmapDimensions, type UnknownRecord } from './validation-values'
 import { parseShortFraming } from './short-frame-validation'
 import {
   audioFadeDurations,
@@ -31,6 +31,7 @@ import type {
 } from '../types'
 import { timelineDuration } from '../segment-time'
 import { fitVideoRangeTransition } from '../video-range-transition'
+import { currentId } from '../renamed-ids'
 
 export function parseUpscaleMode(value: unknown): UpscaleOptions['mode'] {
   return value === undefined ? undefined : oneOf(value, ['turbo', 'base'] as const, 'Upscaling mode')
@@ -38,13 +39,20 @@ export function parseUpscaleMode(value: unknown): UpscaleOptions['mode'] {
 
 function parseUpscale(value: unknown): UpscaleOptions {
   const input = record(value, 'Upscaling')
-  const unknown = Object.keys(input).find((key) => key !== 'mode')
+  const unknown = Object.keys(input).find((key) => key !== 'mode' && key !== 'scope')
   if (unknown) throw new Error(`Upscaling field ${unknown} is not supported`)
   if (Object.prototype.hasOwnProperty.call(input, 'mode') && input.mode === undefined) {
     throw new Error('Upscaling mode is not supported')
   }
+  if (Object.prototype.hasOwnProperty.call(input, 'scope') && input.scope === undefined) {
+    throw new Error('Upscaling scope is not supported')
+  }
   const mode = parseUpscaleMode(input.mode)
-  return mode === undefined ? {} : { mode }
+  const scope = input.scope === undefined ? undefined : oneOf(input.scope, ['all', 'effects', 'interpolate'] as const, 'Upscaling scope')
+  if (scope === 'interpolate' && mode !== undefined) {
+    throw new Error('Upscaling cannot combine interpolate scope with a spatial mode')
+  }
+  return { ...(mode === undefined ? {} : { mode }), ...(scope === undefined ? {} : { scope }) }
 }
 
 function optionalNumberPreset(value: unknown, values: readonly number[], label: string): void {
@@ -80,21 +88,22 @@ export function parseMediaMetadata(value: unknown): MediaMetadata {
     height: number(input.height, 'Media height', 1, 100_000),
     fps: number(input.fps, 'Frame rate', 0, 1000),
     videoCodec: text(input.videoCodec, 'Video codec', 128),
-    hasAudio: boolean(input.hasAudio, 'Audio presence')
+    hasAudio: boolean(input.hasAudio, 'Audio presence'),
+    ...parseOptionalMediaColorMetadata(input),
+    ...(input.rotation === undefined ? {} : { rotation: number(input.rotation, 'Media rotation', 0, 359) })
   }
 }
 
 function parseProjectCanvas(value: unknown): ProjectCanvas {
   const input = record(value, 'Project canvas')
-  return {
-    width: number(input.width, 'Canvas width', 2, 100_000),
-    height: number(input.height, 'Canvas height', 2, 100_000),
-    fps: number(input.fps, 'Canvas frame rate', 1, 1000),
-    fit: oneOf(input.fit, ['contain', 'cover'] as const, 'Canvas fit'),
-    ...(input.shortFramePosition === undefined ? {} : {
-      shortFramePosition: number(input.shortFramePosition, 'Short frame position', 0, 1)
-    })
+  const width = number(input.width, 'Canvas width', 2, 100_000)
+  const height = number(input.height, 'Canvas height', 2, 100_000)
+  if (!Number.isInteger(width) || width % 2 !== 0 || !Number.isInteger(height) || height % 2 !== 0) {
+    throw new Error('Canvas dimensions must be even integers')
   }
+  const fps = number(input.fps, 'Canvas frame rate', 1, 1000)
+  const fit = oneOf(input.fit, ['contain', 'cover'] as const, 'Canvas fit')
+  return { width, height, fps, fit, ...(input.shortFramePosition === undefined ? {} : { shortFramePosition: number(input.shortFramePosition, 'Short frame position', 0, 1) }) }
 }
 
 function parseExportSource(value: unknown): ExportSource {
@@ -120,8 +129,8 @@ function parseSegmentSource(input: UnknownRecord, sources: Map<string, MediaMeta
 }
 
 function parseSegmentBounds(input: UnknownRecord, sourceDuration: number): { sourceStart: number; sourceEnd: number } {
-  const sourceStart = number(input.sourceStart, 'Segment start', 0, sourceDuration)
-  const sourceEnd = number(input.sourceEnd, 'Segment end', 0, sourceDuration)
+  const sourceStart = timeNumber(input.sourceStart, 'Segment start', 0, sourceDuration)
+  const sourceEnd = timeNumber(input.sourceEnd, 'Segment end', 0, sourceDuration)
   if (sourceEnd <= sourceStart) throw new Error('Timeline segments must have positive duration')
   return { sourceStart, sourceEnd }
 }
@@ -130,7 +139,7 @@ function parseSegment(value: unknown, sources: Map<string, MediaMetadata>): Sour
   const input = record(value, 'Timeline segment')
   const { sourceId, source } = parseSegmentSource(input, sources)
   if (input.kind === 'freeze') {
-    const sourceTime = number(input.sourceTime, 'Freeze source time', 0, source.duration)
+    const sourceTime = timeNumber(input.sourceTime, 'Freeze source time', 0, source.duration)
     const duration = number(input.duration, 'Freeze duration', 0.001, 5)
     return { kind: 'freeze', id: identifier(input.id, 'Segment ID'), sourceId, sourceTime, duration, ...parseReplayGroup(input) }
   }
@@ -163,7 +172,7 @@ function parseTransition(value: unknown, segmentDuration: number): VideoTransiti
   if (value === undefined) return undefined
   const input = record(value, 'Segment transition')
   return {
-    effect: oneOf(input.effect, transitionEffects, 'Transition effect'),
+    effect: oneOf(currentId(input.effect), transitionEffects, 'Transition effect'),
     duration: number(input.duration, 'Transition duration', 0.05, Math.min(5, segmentDuration))
   }
 }
@@ -209,6 +218,7 @@ function validateRenderedTextBitmap(input: UnknownRecord, canvas: ProjectCanvas)
   number(bitmap.y, 'Rendered text y', -canvas.height * 2, canvas.height * 2)
   number(bitmap.anchorX, 'Rendered text anchor x', 0, canvas.width)
   number(bitmap.anchorY, 'Rendered text anchor y', 0, canvas.height)
+  validateOptionalBitmapDimensions(bitmap, canvas)
 }
 
 function validateRenderedImage(input: UnknownRecord): void {
@@ -273,11 +283,11 @@ function parseFaceBlurs(value: unknown, duration: number): FaceBlurEffect[] {
   if (!Array.isArray(value) || value.length > faceBlurMaxEffects) throw new Error(`Face blur effects must be an array with at most ${faceBlurMaxEffects} entries`)
   const output = value.map((item) => {
     const input = record(item, 'Face blur effect')
-    const start = number(input.start, 'Face blur start', 0, duration)
+    const start = timeNumber(input.start, 'Face blur start', 0, duration)
     // Keep this aligned with the model's range epsilon so split coverage from
     // speed/replay edits remains serializable instead of failing on save.
-    const effectDuration = number(input.duration, 'Face blur duration', 0.0001, duration)
-    if (start + effectDuration > duration + 0.0001) throw new Error('Face blur extends past the timeline')
+    const effectDuration = timeNumber(input.duration, 'Face blur duration', 0.0001, duration)
+    if (start + effectDuration > duration + timeTolerance) throw new Error('Face blur extends past the timeline')
     return {
       id: identifier(input.id, 'Face blur ID'),
       start,
@@ -293,7 +303,7 @@ function parseFaceBlurs(value: unknown, duration: number): FaceBlurEffect[] {
   const sorted = [...output].sort((left, right) => left.start - right.start)
   if (sorted.some((item, index) => {
     const previous = sorted[index - 1]
-    return previous && item.start < previous.start + previous.duration - 0.0001
+    return previous && item.start < previous.start + previous.duration - timeTolerance
   })) {
     throw new Error('Face blur effects cannot overlap')
   }
@@ -354,14 +364,14 @@ function parseVideoRangeTransitions(value: unknown, timelineDuration: number): V
   if (!Array.isArray(value) || value.length > 10_000) throw new Error('Video transitions must be an array')
   const output = value.map((item) => {
     const input = record(item, 'Video transition')
-    const start = number(input.start, 'Video transition start', 0, timelineDuration)
-    const duration = number(input.duration, 'Video transition duration', 0.000001, timelineDuration)
-    if (start + duration > timelineDuration + 0.0001) throw new Error('Video transition extends past the timeline')
+    const start = timeNumber(input.start, 'Video transition start', 0, timelineDuration)
+    const duration = timeNumber(input.duration, 'Video transition duration', 0.000001, timelineDuration)
+    if (start + duration > timelineDuration + timeTolerance) throw new Error('Video transition extends past the timeline')
     const edge = (value: unknown): VideoTransition | undefined => {
       if (value === undefined) return undefined
       const transition = record(value, 'Video transition')
       return {
-        effect: oneOf(transition.effect, videoRangeTransitionEffects, 'Video transition effect'),
+        effect: oneOf(currentId(transition.effect), videoRangeTransitionEffects, 'Video transition effect'),
         duration: number(transition.duration, 'Video transition duration', 0.000001)
       }
     }
@@ -375,7 +385,7 @@ function parseVideoRangeTransitions(value: unknown, timelineDuration: number): V
   const sorted = [...output].sort((left, right) => left.start - right.start)
   if (sorted.some((item, index) => {
     const previous = sorted[index - 1]
-    return previous && item.start < previous.start + previous.duration - 0.0001
+    return previous && item.start < previous.start + previous.duration - timeTolerance
   })) {
     throw new Error('Video transitions cannot overlap')
   }
@@ -387,12 +397,12 @@ function parseFocusZooms(value: unknown, duration: number): FocusZoomEffect[] {
   if (!Array.isArray(value) || value.length > 10_000) throw new Error('Focus zooms must be an array')
   const output = value.map((item) => {
     const input = record(item, 'Focus zoom')
-    const start = number(input.start, 'Focus zoom start', 0, duration)
-    const effectDuration = number(input.duration, 'Focus zoom duration', 0.001, duration)
+    const start = timeNumber(input.start, 'Focus zoom start', 0, duration)
+    const effectDuration = timeNumber(input.duration, 'Focus zoom duration', 0.001, duration)
     const transitionDuration = input.transitionDuration === undefined ? undefined
       : number(input.transitionDuration, 'Focus zoom transition duration', focusZoomMinTransitionDuration, focusZoomMaxTransitionDuration)
     const mode = input.mode === undefined ? undefined : oneOf(input.mode, ['frame', 'circle'] as const, 'Focus zoom mode')
-    if (start + effectDuration > duration + 0.0001) throw new Error('Focus zoom extends past the timeline')
+    if (start + effectDuration > duration + timeTolerance) throw new Error('Focus zoom extends past the timeline')
     if (typeof input.zoom !== 'number' || !focusZoomAmounts.includes(input.zoom as typeof focusZoomAmounts[number])) throw new Error('Focus zoom amount is unsupported')
     return { id: identifier(input.id, 'Focus zoom ID'), start, duration: effectDuration,
       ...(transitionDuration === undefined ? {} : { transitionDuration }),
@@ -401,7 +411,7 @@ function parseFocusZooms(value: unknown, duration: number): FocusZoomEffect[] {
   })
   validateUniqueIds(output, 'Focus zoom')
   const sorted = [...output].sort((left, right) => left.start - right.start)
-  if (sorted.some((item, index) => index > 0 && item.start < (sorted[index - 1]?.start ?? 0) + (sorted[index - 1]?.duration ?? 0))) throw new Error('Focus zoom effects cannot overlap')
+  if (sorted.some((item, index) => index > 0 && item.start < (sorted[index - 1]?.start ?? 0) + (sorted[index - 1]?.duration ?? 0) - timeTolerance)) throw new Error('Focus zoom effects cannot overlap')
   return sorted
 }
 
@@ -439,12 +449,12 @@ function parseSelectedOverlayId(value: unknown): string | null {
 
 function parseMarks(value: unknown, duration: number): number[] {
   if (!Array.isArray(value) || value.length > 10_000) throw new Error('Marks must be an array')
-  return value.map((mark) => number(mark, 'Mark', 0, duration))
+  return value.map((mark) => timeNumber(mark, 'Mark', 0, duration))
 }
 
 function parseSavedSessionSnapshot(value: unknown): SavedSessionSnapshot {
   const input = record(value, 'Saved session snapshot')
-  const timeline = parseExportRequest({ ...input, outputPath: '/saved-session.mp4' })
+  const timeline = parseExportRequest({ ...input, canvas: evenSavedCanvas(input.canvas), outputPath: '/saved-session.mp4' })
   if (timeline.overlays.some((overlay) => overlay.type === 'avatar' && overlay.renderedVideoPath)) {
     throw new Error('Saved sessions cannot include temporary rendered avatar videos')
   }
@@ -461,7 +471,7 @@ function parseSavedSessionSnapshot(value: unknown): SavedSessionSnapshot {
     segments: timeline.segments,
     overlays: timeline.overlays,
     selectedOverlayId,
-    playhead: number(input.playhead, 'Playhead', 0, duration),
+    playhead: timeNumber(input.playhead, 'Playhead', 0, duration),
     marks,
     ...(input.focusZooms === undefined ? {} : { focusZooms: timeline.focusZooms ?? [] }),
     ...(timeline.shortFramePoints === undefined ? {} : { shortFramePoints: timeline.shortFramePoints }),

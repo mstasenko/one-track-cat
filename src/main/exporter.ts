@@ -7,29 +7,34 @@ import { exportEncoders, hardwareLabelForRenderNode, integratedDecodeDevice, pro
 import { buildHybridAudioOnlyFilterGraph, buildHybridVaapiFilterGraph, canUseHybridVaapiGraph, HYBRID_VAAPI_DECODE_ARGS } from './vaapi-filter-graph'
 import { ensureDiskSpace, ensureFaceExportDiskSpace } from './export-space'
 import { jobs } from './jobs'
+import { cancelLatches } from './cancel-latch'
 import { addAudioOverlayFilters } from './audio-filters'
 import { segmentOutputDuration, segmentPlaybackRate, timelineDuration } from '../segment-time'
+import { FaceAuthorizationError } from './face-process'
 import { encodeWithFaces } from './face-export'
 import { tryReuseFacePreview } from './face-preview-cache'
 import { restrictedIntelRenderNode } from './intel-device'
 import { encodeWithPrivilegedGpu, encodeWithPrivilegedHybridGpu } from './privileged-export'
 import { clippedFaceRequest, previewFilterGraph, type PreviewRange } from './preview-range'
 import { applyPreviewSeek, prepareTimelineInputs, preparePreviewSeek, type PreviewSeekPlan } from './preview-seek'
-import { addClipDissolveFilter, addVideoRangeTransitionFilters, clipFadeFilter } from './video-range-transition'
+import { addClipDissolveFilter, addVideoRangeTransitionFilters } from './video-range-transition'
 import { requireUpscalePack } from './upscale-pack'
 import { encodeWithUpscale, type UpscaleExportContext } from './upscale-export'
-import { isShortCanvas, shortFramePositionExpression } from '../short-frame'
-import { upscalePlan, upscaleRenderRequest, flashSpatialSupportMessage, isFlashSpatialSupported } from '../upscale'
+import {
+  upscalePlan, upscaleRenderRequest, flashSpatialSupportMessage, isFlashSpatialSupported,
+  isRifeGeometrySupported, rifeGeometrySupportMessage
+} from '../upscale'
 import { overlayInputArgs } from './export-inputs'
-import { audioTempoFilter, segmentAudioEnvelope } from './segment-audio'
+import { addSegmentAudioFilter } from './segment-audio'
 import { narrationCopyArgs } from './narration-copy'
 import { ffmpegPath } from './binaries'
-import { spinTransitionFilters } from '../spin-transition'
-import { creativeTransitionFilters } from '../creative-transitions'
 import { addFocusZoomFilters } from './focus-zoom'
+import { renderRunnerTransitions } from './transition-render'
 import { prepareFfmpegArguments } from './ffmpeg-arguments'
 import { addVisualFilters, type PreparedInput } from './visual-filters'
+import { addVideoBaseFilters, addVideoSegmentFilter, exportSegmentSource } from './video-filter-graph'
 export { loopsInput } from './export-inputs'
+export { buildVideoOnlyFilterGraph } from './video-filter-graph'
 
 export { prepareTimelineInputs } from './preview-seek'
 export { estimatedExportBytes, ensureFaceExportDiskSpace } from './export-space'
@@ -72,67 +77,13 @@ function addSegmentFilters(filters: string[], request: ExportRequest): {
 }
 
 function addSegmentFilter(filters: string[], request: ExportRequest, segment: SourceSegment, index: number, outputStart: number, videoSegments: string[], audioSegments: string[]): void {
-    const { inputIndex, source } = exportSegmentSource(request, segment)
-    const playbackRate = segmentPlaybackRate(segment)
-    const segmentDuration = segmentOutputDuration(segment)
-    // Continue source footage beneath the next clip; only pad if its source ends.
-    // The extra video is consumed by xfade, so audio and timeline length stay unchanged.
-    const next = request.segments[index + 1]
-    const handle = next?.kind !== 'freeze' ? next?.transition?.duration ?? 0 : 0
-    const videoDuration = segmentDuration + handle
-    const { fps } = request.canvas
-    const scaleAndCrop = exportScaleAndCrop(request, outputStart)
-    if (segment.kind === 'freeze') {
-      // Scale the still once before cloning it; for Shorts with reframing, clone first so output-time crop pans across the hold (M38).
-      const freezeChain = isShortCanvas(request.canvas)
-        ? `select='eq(n,0)',setsar=1,fps=${fps},tpad=stop_mode=clone:stop_duration=${seconds(videoDuration)},trim=duration=${seconds(videoDuration)},${scaleAndCrop}`
-        : `select='eq(n,0)',${scaleAndCrop},setsar=1,fps=${fps},tpad=stop_mode=clone:stop_duration=${seconds(videoDuration)},trim=duration=${seconds(videoDuration)}`
-      filters.push(`[${inputIndex}:v:0]trim=start=${seconds(segment.sourceTime)},setpts=PTS-STARTPTS,${freezeChain},settb=AVTB,format=yuv420p[vseg${index}]`)
-      filters.push(`anullsrc=channel_layout=stereo:sample_rate=48000:d=${seconds(segment.duration)}[aseg${index}]`)
-      videoSegments.push(`[vseg${index}]`)
-      audioSegments.push(`[aseg${index}]`)
-      return
-    }
-    filters.push(
-      `[${inputIndex}:v:0]trim=start=${seconds(segment.sourceStart)}:end=${seconds(segment.sourceEnd + handle * playbackRate)},` +
-      `setpts=(PTS-STARTPTS)/${playbackRate},${scaleAndCrop},setsar=1,fps=${fps},` +
-      (handle > 0 ? `tpad=stop_mode=clone:stop_duration=${seconds(handle)},trim=duration=${seconds(videoDuration)},` : '') +
-      `settb=AVTB,format=yuv420p[vseg${index}]`
-    )
-    videoSegments.push(`[vseg${index}]`)
-    const fadeIn = index > 0
-    const fadeOut = Boolean(next)
-    const deClickFilters = segmentAudioEnvelope(segmentDuration, fadeIn, fadeOut)
-    if (source.hasAudio) {
-      filters.push(
-        `[${inputIndex}:a:0]atrim=start=${seconds(segment.sourceStart)}:end=${seconds(segment.sourceEnd)},` +
-        `asetpts=PTS-STARTPTS,${audioTempoFilter(playbackRate)},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo` +
-        `${deClickFilters}[aseg${index}]`
-      )
-    } else {
-      filters.push(`anullsrc=channel_layout=stereo:sample_rate=48000:d=${seconds(segmentDuration)}[aseg${index}]`)
-    }
-    audioSegments.push(`[aseg${index}]`)
-}
-
-function exportSegmentSource(request: ExportRequest, segment: SourceSegment): { inputIndex: number; source: ExportRequest['sources'][number]['metadata'] } {
-  const inputIndex = request.sources.findIndex((source) => source.id === segment.sourceId)
-  const source = request.sources[inputIndex]?.metadata
-  if (inputIndex < 0 || !source) throw new Error('A timeline video source is missing')
-  return { inputIndex, source }
-}
-
-function exportScaleAndCrop(request: ExportRequest, outputStart: number): string {
-  const { width, height, fit } = request.canvas
-  if (isShortCanvas(request.canvas)) {
-    const time = outputStart > 0 ? `(t+${seconds(outputStart)})` : 't'
-    const position = shortFramePositionExpression(request.shortFramePoints ?? [], time, request.canvas.shortFramePosition)
-    return `scale=${width}:${height}:force_original_aspect_ratio=increase,` +
-      `crop=${width}:${height}:x='(iw-ow)*(${position})':y='(ih-oh)/2'`
-  }
-  return fit === 'cover'
-    ? `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}`
-    : `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black`
+  addVideoSegmentFilter(filters, request, segment, index, outputStart, videoSegments)
+  const { inputIndex, source } = exportSegmentSource(request, segment)
+  addSegmentAudioFilter(
+    filters, inputIndex, source.hasAudio, segment, index, outputStart,
+    segmentOutputDuration(segment), segmentPlaybackRate(segment),
+    index > 0, Boolean(request.segments[index + 1]), audioSegments
+  )
 }
 
 function addBaseFilters(
@@ -149,79 +100,6 @@ function addBaseFilters(
   }
 }
 
-function addVideoBaseFilters(
-  filters: string[],
-  videoSegments: string[],
-  request: ExportRequest
-): void {
-  let currentLabel = required(videoSegments[0], 'The timeline is empty')
-  const firstSegment = required(request.segments[0], 'The timeline is empty')
-  let outputDuration = segmentOutputDuration(firstSegment)
-
-  for (let index = 1; index < request.segments.length; index += 1) {
-    const segment = required(request.segments[index], 'A timeline video segment is missing')
-    const nextLabel = required(videoSegments[index], 'A timeline video segment is missing')
-    const joinedLabel = `[vjoin${index}]`
-    if (segment.kind !== 'freeze' && segment.transition) {
-      // Split the preceding clip's tail handle and the incoming clip's head so
-      // the overlap transition consumes only the handle without shortening audio.
-      const duration = segment.transition.duration
-      const prefix = `vprefix${index}`
-      const outgoing = `voutgoing${index}`
-      const mixed = `[vmixed${index}]`
-      const incomingHead = `vincoming${index}`
-      const incomingRemainder = `vremainder${index}`
-      const nextSegment = request.segments[index + 1]
-      const nextHandle = nextSegment?.kind !== 'freeze' ? nextSegment?.transition?.duration ?? 0 : 0
-      const hasRemainder = segmentOutputDuration(segment) + nextHandle > duration
-      const resetTs = 'setpts=PTS-STARTPTS,settb=AVTB'
-
-      filters.push(
-        `${currentLabel}split=2[${prefix}][${outgoing}]`,
-        `[${prefix}]trim=end=${seconds(outputDuration)},${resetTs}[${prefix}trimmed]`,
-        `[${outgoing}]trim=start=${seconds(outputDuration)}:duration=${seconds(duration)},${resetTs},fps=${request.canvas.fps}[${outgoing}trimmed]`
-      )
-      if (hasRemainder) {
-        filters.push(
-          `${nextLabel}split=2[${incomingHead}][${incomingRemainder}]`,
-          `[${incomingHead}]trim=duration=${seconds(duration)},${resetTs},fps=${request.canvas.fps}[${incomingHead}trimmed]`,
-          `[${incomingRemainder}]trim=start=${seconds(duration)},${resetTs}[${incomingRemainder}trimmed]`
-        )
-      } else {
-        filters.push(`${nextLabel}trim=duration=${seconds(duration)},${resetTs},fps=${request.canvas.fps}[${incomingHead}trimmed]`)
-      }
-      const creative = creativeTransitionFilters(
-        segment.transition.effect, `[${outgoing}trimmed]`, `[${incomingHead}trimmed]`,
-        outgoing, incomingHead, mixed, request.canvas.fps, duration, request.canvas.width, request.canvas.height
-      )
-      if (creative) filters.push(...creative)
-      else if (segment.transition.effect === 'spin') filters.push(...spinTransitionFilters(`[${outgoing}trimmed]`,
-        `[${incomingHead}trimmed]`, outgoing, incomingHead, mixed, request.canvas.fps, duration, request.canvas.width, request.canvas.height))
-      else if (segment.transition.effect === 'fade' || segment.transition.effect === 'dissolve') filters.push(
-        `[${outgoing}trimmed][${incomingHead}trimmed]${clipFadeFilter(`vfade${index}`, duration, request.canvas.fps, segment.transition.effect)}${mixed}`
-      )
-      else filters.push(
-        `[${outgoing}trimmed][${incomingHead}trimmed]xfade=transition=${segment.transition.effect}:` +
-        `duration=${seconds(duration)}:offset=0${mixed}`
-      )
-      const concatInputs = hasRemainder
-        ? `[${prefix}trimmed]${mixed}[${incomingRemainder}trimmed]`
-        : `[${prefix}trimmed]${mixed}`
-      filters.push(`${concatInputs}concat=n=${hasRemainder ? 3 : 2}:v=1:a=0${joinedLabel}`)
-    } else {
-      filters.push(`${currentLabel}${nextLabel}concat=n=2:v=1:a=0${joinedLabel}`)
-    }
-    currentLabel = joinedLabel
-    outputDuration += segmentOutputDuration(segment)
-  }
-  filters.push(`${currentLabel}null[basev]`)
-}
-
-function required<T>(value: T | undefined, message: string): T {
-  if (value === undefined) throw new Error(message)
-  return value
-}
-
 async function requiresArcAv1Export(): Promise<boolean> {
   const restrictedNode = await restrictedIntelRenderNode()
   if (restrictedNode && (await hardwareLabelForRenderNode(restrictedNode)) === 'dGPU') return true
@@ -234,19 +112,37 @@ export async function exportVideo(request: ExportRequest, range?: PreviewRange):
   let upscaleContext: UpscaleExportContext | undefined
   if (request.upscale) {
     if (range) throw new Error('Upscaling applies to the whole export, not a preview range')
-    const plan = upscalePlan(request.canvas, request.upscale.mode, request.focusZooms, request)
-    if (!isFlashSpatialSupported(plan)) throw new Error(flashSpatialSupportMessage)
-    const pack = await requireUpscalePack({ spatial: plan.spatial, ...(plan.spatial ? { mode: plan.mode } : {}) })
-    upscaleContext = { plan, pack }
+    const plan = upscalePlan(request.canvas, request.upscale.mode, request.focusZooms, request, request.upscale.scope)
+    const noOpUpscale = !plan.spatial && !plan.interpolate &&
+      plan.canvas.width === request.canvas.width && plan.canvas.height === request.canvas.height &&
+      plan.canvas.fps === request.canvas.fps
+    if (!noOpUpscale) {
+      if (!isFlashSpatialSupported(plan)) throw new Error(flashSpatialSupportMessage)
+      if (plan.interpolate && !isRifeGeometrySupported(plan.canvas.width, plan.canvas.height)) {
+        throw new Error(rifeGeometrySupportMessage)
+      }
+      const pack = await requireUpscalePack({
+        spatial: plan.spatial,
+        ...(plan.spatial ? { mode: plan.mode } : {}),
+        ...(plan.clipResolutionFlash ? { nativeResolution: true } : {})
+      })
+      upscaleContext = { plan, pack }
+    } else {
+      const withoutUpscale = { ...request }
+      delete withoutUpscale.upscale
+      request = withoutUpscale
+    }
   }
   const outputDirectory = dirname(request.outputPath)
   await mkdir(outputDirectory, { recursive: true })
-  await ensureDiskSpace(request)
+  const duration = range ? range[1] - range[0] : timelineDuration(request.segments)
+  await ensureDiskSpace(request, duration)
   const temporaryDirectory = await mkdtemp(join(outputDirectory, '.otc-export-'))
   const temporaryOutput = join(temporaryDirectory, `.${randomUUID()}.otc.mp4`)
+  const jobId = randomUUID()
+  // Keeps a Cancel that lands between two attempts (probes, model preparation, encoder fallbacks).
+  cancelLatches.register(jobId)
   try {
-    const duration = range ? range[1] - range[0] : timelineDuration(request.segments)
-    const jobId = randomUUID()
     let copy = range ? null : narrationCopyArgs(request, temporaryOutput)
     if (copy && await requiresArcAv1Export()) {
       copy = narrationCopyArgs(request, temporaryOutput, { requireAv1: true })
@@ -255,7 +151,12 @@ export async function exportVideo(request: ExportRequest, range?: PreviewRange):
     const reused = copy ? true : range || request.upscale ? false : await tryReuseFacePreview(request, temporaryOutput, jobId, duration)
     if (!reused) {
       const workerRequest = clippedFaceRequest(request, range)
-      if (request.upscale || workerRequest.faceBlurs?.length) await ensureFaceExportDiskSpace(request, temporaryDirectory)
+      if (request.upscale || workerRequest.faceBlurs?.length) {
+        await ensureFaceExportDiskSpace(request, temporaryDirectory, {
+          duration,
+          ...(upscaleContext ? { nativeResolution: upscaleContext.pack.nativeResolution } : {})
+        })
+      }
       await encodeVideo(request, temporaryDirectory, temporaryOutput, duration, jobId, range, upscaleContext)
     }
     await rename(temporaryOutput, request.outputPath)
@@ -263,12 +164,14 @@ export async function exportVideo(request: ExportRequest, range?: PreviewRange):
     await rm(temporaryOutput, { force: true }).catch(() => undefined)
     throw error
   } finally {
+    cancelLatches.clear(jobId)
     await rm(temporaryDirectory, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 
+// Every cancel path throws exactly this text; a declined GPU prompt also says "cancelled" but must fall back to the CPU.
 function isCancellation(error: unknown): boolean {
-  return error instanceof Error && error.message.toLowerCase().includes('cancelled')
+  return error instanceof Error && error.message === 'Job cancelled'
 }
 
 async function prepareOverlayArgs(overlays: ExportRequest['overlays'], directory: string): Promise<string[][]> {
@@ -371,6 +274,8 @@ async function encodeVideo(
     throw new Error('Upscaling context is missing')
   }
   if (upscaleContext) request = upscaleRenderRequest(request, upscaleContext.plan)
+  const renderedTransitions = await renderRunnerTransitions(request, directory, jobId, range)
+  if (renderedTransitions.length) request = { ...request, renderedTransitions }
   const workerRequest = clippedFaceRequest(request, range)
   const bitrateTarget = exportBitrateTarget(request)
   const restrictedNode = !upscaleContext && !workerRequest.faceBlurs?.length ? await restrictedIntelRenderNode() : undefined
@@ -396,8 +301,9 @@ async function encodeVideo(
     return
   }
   if (restrictedNode) {
-    await ensureFaceExportDiskSpace(request, directory)
-    if (canUseHybridVaapiGraph(request)) {
+    await ensureFaceExportDiskSpace(request, directory, { duration })
+    let authDenied = false
+    if (!range && canUseHybridVaapiGraph(request)) {
       try {
         const hybridInputs = ['-hide_banner', '-y']
         const hybridGraphRequest = prepareTimelineInputs(request, hybridInputs, undefined, HYBRID_VAAPI_DECODE_ARGS)
@@ -414,13 +320,16 @@ async function encodeVideo(
         return
       } catch (error) {
         if (isCancellation(error)) throw error
+        if (error instanceof FaceAuthorizationError) authDenied = true
       }
     }
-    try {
-      await encodeWithPrivilegedGpu(request, inputArgs, filter, directory, output, duration, jobId, restrictedNode)
-      return
-    } catch (error) {
-      if (isCancellation(error)) throw error
+    if (!authDenied) {
+      try {
+        await encodeWithPrivilegedGpu(request, inputArgs, filter, directory, output, duration, jobId, restrictedNode)
+        return
+      } catch (error) {
+        if (isCancellation(error)) throw error
+      }
     }
     const encoder = withExportBitrate(softwareEncoder(), bitrateTarget)
     const graph = encoderGraph(encoder, filter.graph, filter.videoLabel)

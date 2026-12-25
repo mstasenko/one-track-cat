@@ -199,11 +199,13 @@ function findConvertedModel(root, depth = 0) {
   return null
 }
 
-function fixtureDirectory() {
+export function fixtureDirectory(defaultDirectory = knownFixtureSpec.defaultDirectory) {
   const configured = process.env.otc_FACE_FIXTURE_DIR
-  const candidate = configured ? resolve(configured) : knownFixtureSpec.defaultDirectory
-  if (!configured && !existsSync(candidate)) return null
+  const candidate = configured ? resolve(configured) : defaultDirectory
   const large = join(candidate, knownFixtureSpec.large.name); const small = join(candidate, knownFixtureSpec.small.name)
+  // As in verify-face-pack.mjs: a failed fixture preparation leaves the default folder incomplete, and that must not block
+  // every later build. A configured folder, or a complete default one, is still checked file by file.
+  if (!configured && (!existsSync(large) || !existsSync(small))) return null
   assertPinned(large, knownFixtureSpec.large.sha256, 'sha256'); assertPinned(small, knownFixtureSpec.small.sha256, 'sha256')
   return { directory: candidate, large, small }
 }
@@ -334,7 +336,9 @@ async function build(options) {
   manifest.files.push({ path: 'sources.json', sha256: digest(catalogPath), bytes: statSync(catalogPath).size })
   writeFileSync(join(options.output, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
   const zip = new AdmZip(); zip.addLocalFolder(options.output, 'face-pack', (path) => !['model.xml', 'model.bin'].includes(basename(path))); mkdirSync(dirname(options.archive), { recursive: true }); zip.writeZip(options.archive)
+  chmodSync(options.archive, 0o644) // AdmZip writes mode 0666 less the umask.
   if (!options.quiet) process.stdout.write(`Created ${options.archive} (${statSync(options.archive).size} bytes), ${manifest.files.length} files\n`)
 }
 
-await build(parseArgs(process.argv.slice(2)))
+// Run only as a command; tests import the fixture rules.
+if (import.meta.main) await build(parseArgs(process.argv.slice(2)))

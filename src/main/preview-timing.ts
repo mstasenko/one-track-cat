@@ -94,16 +94,9 @@ function prefixFrameCount(segment: SourceSegment, fps: number): number | undefin
 }
 
 function concatOffset(frameCounts: readonly number[], fps: number): number {
-  let totalFrames = 0
-  let offsetUs = 0
-  for (const frameCount of frameCounts) {
-    const lastUs = offsetUs + Math.round((frameCount - 1) * 1e6 / fps)
-    totalFrames += frameCount
-    offsetUs = Math.round(lastUs * totalFrames / (totalFrames - 1))
-  }
-  // This mirrors FFmpeg concat's mean-frame duration on microsecond timestamps;
-  // raw edit durations can drift by one frame at fractional rates.
-  return offsetUs / 1e6
+  // Matches normalizeClock in video-filter-graph.ts on the exact frame grid.
+  const totalFrames = frameCounts.reduce((sum, count) => sum + count, 0)
+  return totalFrames / fps
 }
 
 export async function previewTimelineOffset(request: ExportRequest, index: number): Promise<number | undefined> {

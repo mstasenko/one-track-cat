@@ -19,6 +19,12 @@ const execFileAsync = promisify(execFile)
 export const vaapiCodecs = ['av1_vaapi', 'hevc_vaapi', 'h264_vaapi'] as const
 export type VaapiCodec = VaapiVideoCodec
 
+// FFmpeg 8 encoders take their colour tags from the frames: the -color_primaries/-color_trc output options alone leave
+// raw RGB input untagged, so the frames get them here (scale sets only range and matrix).
+export const SDR_RGB_TO_BT709_SCALE = 'scale=in_range=full:out_range=limited:out_color_matrix=bt709,setparams=color_primaries=bt709:color_trc=bt709'
+export const SDR_RGB_TO_NV12_FILTER = `${SDR_RGB_TO_BT709_SCALE},format=nv12,hwupload`
+export const SDR_BT709_COLOR_TAGS = ['-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709'] as const
+
 export interface ExportEncoder {
   executable: string
   devicePath?: string
@@ -135,11 +141,6 @@ export async function accessibleIntelDecodeDevices(): Promise<string[]> {
     }
   }
   return accessible
-}
-
-/** Returns the highest-ranked accessible Intel VAAPI render node (dGPU first, then iGPU). */
-export async function accessibleIntelDecodeDevice(): Promise<string | undefined> {
-  return (await accessibleIntelDecodeDevices())[0]
 }
 
 const decodeProbeCache = new Map<string, boolean>()

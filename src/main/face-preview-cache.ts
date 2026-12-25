@@ -3,6 +3,7 @@ import { app } from 'electron'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { ExportRequest } from '../types'
+import { faceRenderRevision } from '../cache-revisions'
 import { focusZoomDefaultTransitionDuration } from '../focus-zoom'
 import { isBuiltinAvatarPhoto } from '../avatar-types'
 import { timelineDuration } from '../segment-time'
@@ -42,7 +43,8 @@ let completedPreview: CompletedPreview | undefined
 const cacheVersion = 1
 // Bump whenever export encoder rate control or codec policy changes so stale previews are re-encoded.
 // Policy 4: Enforce Arc AV1 final exports so legacy H.264/HEVC previews cannot be republished.
-const currentEncodingPolicy = 4
+// Policy 5: BT.709 conversion and tags on the face writer.
+const currentEncodingPolicy = 5
 const cacheFileName = 'preview.json'
 const maximumCacheBytes = 16 * 1024
 const rangeTolerance = 0.0001
@@ -112,8 +114,13 @@ export async function snapshotFacePreview(request: ExportRequest): Promise<strin
   const focusZooms = request.focusZooms?.map((effect) => ({
     ...effect, transitionDuration: effect.transitionDuration ?? focusZoomDefaultTransitionDuration
   }))
-  const serializedRequest = JSON.stringify({ ...request, ...(focusZooms?.length ? { focusZooms } : {}), outputPath: undefined })
-  return createHash('sha256').update(serializedRequest).update(JSON.stringify(stamps)).digest('hex')
+  // Runner joins are drawn into per-job scratch files, so hash which joins were drawn, not where. A range preview can
+  // skip a join the export draws and must not share its frames' detections with the export.
+  const renderedTransitions = request.renderedTransitions?.map((join) => join.segmentId)
+  const serializedRequest = JSON.stringify({
+    ...request, ...(focusZooms?.length ? { focusZooms } : {}), outputPath: undefined, renderedTransitions
+  })
+  return createHash('sha256').update(`render-r${faceRenderRevision}\0`).update(serializedRequest).update(JSON.stringify(stamps)).digest('hex')
 }
 
 /**

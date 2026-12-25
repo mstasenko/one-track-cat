@@ -35,8 +35,7 @@ const request: ExportRequest = {
   sources: [], segments: [], overlays: [], outputPath: '/home/user/final.mp4'
 }
 const filter = { graph: 'graph', videoLabel: 'video', audioLabel: 'audio' }
-interface PipelineCommand { executable: string; args: string[]; elevated?: boolean }
-type PipelineCall = [PipelineCommand[], string, number, { label: string; hardwareLabel?: string }]
+type PipelineCall = [FaceCommand[], string, number, { label: string; hardwareLabel?: string }]
 
 function fakeVaapiExecutable(directory: string): { executable: string; log: string } {
   const log = join(directory, 'ffmpeg-calls.log')
@@ -342,39 +341,64 @@ describe('privileged ordinary-video export', () => {
     }
   })
 
-  it('streams hybrid privileged VAAPI NUT video to stdout with zero root disk writes and cleans up on failure', async () => {
+  it('streams hybrid privileged VAAPI NUT video to stdout with zero root disk writes', async () => {
     const cmd = privilegedHybridVaapiCommand(
       { fps: 60 },
       ['-hwaccel', 'vaapi', '-hwaccel_device', 'enc', '-hwaccel_output_format', 'vaapi', '-i', '/input.mp4'],
       { graph: '[0:v:0]null[basev]', videoLabel: 'basev' },
       5, '/dev/dri/renderD130', '/usr/bin/ffmpeg', 12_000_000
     )
-    expect(cmd).toMatchObject({ executable: '/usr/bin/pkexec', elevated: true })
+    expect(cmd).toMatchObject({ executable: '/usr/bin/pkexec', elevated: true, input: '[0:v:0]null[basev]' })
     expect(cmd.args).toEqual(expect.arrayContaining([
-      '-init_hw_device', 'vaapi=enc:/dev/dri/renderD130', '-filter_hw_device', 'enc',
-      '-filter_complex', '[0:v:0]null[basev]', '-map', '[basev]', '-f', 'nut', 'pipe:1'
+      '-init_hw_device', 'vaapi=enc:/dev/dri/renderD130', '-filter_hw_device', 'enc', '-nostdin',
+      '-filter_complex_script', 'pipe:0', '-map', '[basev]', '-f', 'nut', 'pipe:1'
     ]))
+    expect(cmd.args).not.toContain('[0:v:0]null[basev]')
     expect(cmd.args).not.toContain('/home/user/final.mp4')
 
+    // Dense captions: beyond Linux's 128 KiB limit on one argv string, still on the hybrid route.
+    const dense = 'a'.repeat(160 * 1024)
     await encodeWithPrivilegedHybridGpu(
       request,
-      ['-i', '/input.mp4'], { graph: '[0:v:0]null[basev]', videoLabel: 'basev' },
+      ['-i', '/input.mp4'], { graph: dense, videoLabel: 'basev' },
       ['-i', '/input.mp4'], { graph: '[0:a:0]anull[aout]', audioLabel: 'aout' },
       '/home/user/otc-hybrid-1', '/home/user/final.mp4', 5, 'hybrid-job', '/dev/dri/renderD130'
     )
     expect(mocks.runFacePipeline).toHaveBeenCalledOnce()
-    const hybridCall = mocks.runFacePipeline.mock.calls[0] as unknown as PipelineCall
-    expect(hybridCall[0]).toHaveLength(2)
-    expect(hybridCall[0][0]?.elevated).toBe(true)
-    expect(hybridCall[0][1]?.elevated).toBeUndefined()
-    expect(mocks.jobsRun).toHaveBeenCalledTimes(2) // audio-only AAC + final mux
+    const [[encoder, remuxer]] = mocks.runFacePipeline.mock.calls[0] as unknown as PipelineCall
+    expect(encoder?.elevated).toBe(true)
+    expect(encoder?.input).toBe(dense)
+    expect(encoder?.args.some((arg) => arg.includes(dense))).toBe(false)
+    expect(remuxer?.elevated).toBeUndefined()
+    // Audio-only AAC, then the final mux: only the mux may report the export completed.
+    expect(mocks.jobsRun.mock.calls.map((call) => call[6] as unknown)).toEqual([
+      expect.objectContaining({ suppressTerminal: true }), expect.not.objectContaining({ suppressTerminal: true })
+    ])
+  })
 
-    await expect(encodeWithPrivilegedHybridGpu(
-      request,
-      ['-i', '/input.mp4'], { graph: 'a'.repeat(32 * 1024), videoLabel: 'basev' },
-      ['-i', '/input.mp4'], { graph: '[0:a:0]anull[aout]', audioLabel: 'aout' },
-      '/home/user/otc-hybrid-2', '/home/user/final.mp4', 5, 'big-job', '/dev/dri/renderD130'
-    )).rejects.toThrow(/exceeds inline/)
+  it('hands the hybrid graph from stdin to the selected stream, never to a codec probe', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'otc-vaapi-hybrid-graph-'))
+    const previousFailures = process.env.otc_FAKE_VAAPI_FAILURES
+    process.env.otc_FAKE_VAAPI_FAILURES = 'av1_vaapi'
+    try {
+      const { executable: fake, log } = fakeVaapiExecutable(directory)
+      const graph = '[0:v:0]null[basev];'.repeat(10_000)
+      const command = privilegedHybridVaapiCommand(
+        { fps: 30 }, ['-i', '/input.mp4'], { graph, videoLabel: 'basev' }, 1, '/dev/dri/renderD128', fake, 6_000_000
+      )
+      const result = await runUnprivilegedShell(command, Buffer.from(command.input ?? ''))
+      expect(result.code).toBe(0)
+      expect(result.stdout.toString('utf8')).toBe(graph)
+      const calls = readFileSync(log, 'utf8').trim().split('\n')
+        .map((line) => JSON.parse(line) as { probe: boolean; codec: string })
+      expect(calls.map(({ probe, codec }) => ({ probe, codec }))).toEqual([
+        { probe: true, codec: 'av1_vaapi' }, { probe: true, codec: 'hevc_vaapi' }, { probe: false, codec: 'hevc_vaapi' }
+      ])
+    } finally {
+      if (previousFailures === undefined) delete process.env.otc_FAKE_VAAPI_FAILURES
+      else process.env.otc_FAKE_VAAPI_FAILURES = previousFailures
+      await rm(directory, { recursive: true, force: true })
+    }
   })
 })
 

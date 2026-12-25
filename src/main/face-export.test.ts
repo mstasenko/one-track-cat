@@ -29,6 +29,7 @@ import { decoderCommand, encodeWithFaces, faceEffectRows } from './face-export'
 import { softwareEncoder } from './export-encoder'
 import { jobs } from './jobs'
 import { nativeFaceWorkerCommand } from './face-worker'
+import { clippedFaceRequest } from './preview-range'
 
 let directory: string | undefined
 afterEach(async () => {
@@ -83,11 +84,44 @@ describe('face export composition pipeline', () => {
   })
 
   it('serializes only validated numeric settings for the native worker', () => {
-    expect(faceEffectRows([effect])).toBe('0.2\t0.7\t0.7\t1\t0.3\t0.7\t0\n')
-    expect(faceEffectRows([{ ...effect, sensitivity: 0 }])).toBe('0.2\t0.7\t0\t1\t0.3\t0.7\t0\n')
-    expect(faceEffectRows([{ ...effect, holdSeconds: 2 }])).toBe('0.2\t0.7\t0.7\t1\t2\t0.7\t0\n')
-    expect(faceEffectRows([{ ...effect, detail: 'standard', style: 'mask' }])).toContain('\t0\t0.3\t0.7\t2\n')
+    expect(faceEffectRows([effect], 10)).toBe('0.2\t0.7\t0.7\t1\t0.3\t0.7\t0\n')
+    expect(faceEffectRows([{ ...effect, sensitivity: 0 }], 10)).toBe('0.2\t0.7\t0\t1\t0.3\t0.7\t0\n')
+    expect(faceEffectRows([{ ...effect, holdSeconds: 2 }], 10)).toBe('0.2\t0.7\t0.7\t1\t2\t0.7\t0\n')
+    expect(faceEffectRows([{ ...effect, detail: 'standard', style: 'mask' }], 10)).toContain('\t0\t0.3\t0.7\t2\n')
   })
+
+  // The worker rejects a row without a frame or one that starts before the previous row ends; of two effects on one frame
+  // it applies the earlier. Speed and replay edits leave sub-frame slivers and boundaries that drift across a frame time.
+  it('writes only rows with frames, each from the end of the previous one', () => {
+    const drifted = [{ ...effect, duration: 0.5 + 1e-12 }, { ...effect, start: 0.7 - 1e-12, duration: 0.2 }, { ...effect, start: 0.91, duration: 0.0001 }]
+    const rows = faceEffectRows(drifted, 10).trim().split('\n').map((row) => row.split('\t').slice(0, 2).map(Number))
+    expect(rows).toEqual([[0.2, 0.8], [0.8, 0.9]])
+  })
+
+  // A range preview starts the worker's clock at the range; it must still mask exactly the marked timeline frames (FB-08).
+  it.each([[30, 1], [30000 / 1001, 53], [24000 / 1001, 1]])('keeps a range preview on the marked frames (%s fps)', async (fps, offset) => {
+    directory = await mkdtemp(join(tmpdir(), 'otc-face-range-'))
+    const rows = join(directory, 'effects.log')
+    const worker = join(directory, 'effects-worker')
+    await writeFile(worker, `#!/usr/bin/env node
+const args = process.argv.slice(2)
+require('node:fs').copyFileSync(args[args.indexOf('--effects') + 1], ${JSON.stringify(rows)})
+process.stdin.pipe(process.stdout)
+`)
+    await chmod(worker, 0o755)
+    vi.mocked(requireFacePack).mockResolvedValue({ executable: worker, model: join(directory, 'unused.xml') })
+    const source: ExportRequest = {
+      canvas: { width: 64, height: 64, fps, fit: 'contain' }, sources: [], segments: [], overlays: [], outputPath: join(directory, 'out.mp4'),
+      faceBlurs: [{ ...effect, start: 100 / fps, duration: 130 / fps - 100 / fps }]
+    }
+    await encodeWithFaces(clippedFaceRequest(source, [offset / fps, 140 / fps]), ['-hide_banner', '-y'], {
+      graph: 'color=c=red:s=64x64:r=10:d=1[video];sine=frequency=880:duration=1[aout]', videoLabel: 'video', audioLabel: 'aout'
+    }, directory, source.outputPath, 1, 'range', { sourceRequest: source, frameOffset: offset })
+    // The native worker's own test: local frame n is inside while start <= n / fps < end.
+    const localFrame = (seconds = -1): number => { let frame = 0; while (frame / fps < seconds) frame += 1; return frame }
+    const [start, end] = (await readFile(rows, 'utf8')).split('\t').map(Number)
+    expect([offset + localFrame(start), offset + localFrame(end)]).toEqual([100, 130])
+  }, 15_000)
   it('streams composed frames and retains audio without an intermediate lossy video encode', async () => {
     vi.stubEnv('otc_CPU_ONLY', '0')
     const send = vi.fn()

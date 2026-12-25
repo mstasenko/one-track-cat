@@ -12,6 +12,7 @@ vi.mock('electron', () => ({
 }))
 
 import { JobManager } from './jobs'
+import { muxStallLimitMs, stallLimitForBytes } from './export-bitrate'
 
 beforeEach(() => send.mockClear())
 
@@ -91,6 +92,33 @@ describe('media job progress', () => {
     expect(states).toContain('cancelled')
   })
 
+  it('kills a child whose output time stops moving, and only that one', async () => {
+    // A hung FFmpeg 7.0.2 goes on printing progress blocks with a frozen time; this one also ignores SIGINT.
+    const fake = (steps: number, seconds: number): string => [
+      "process.on('SIGINT', () => {})",
+      `let step = 0; setInterval(() => { step = Math.min(step + 1, ${steps});`,
+      "process.stdout.write('out_time_us=' + step * 100000 + '\\nprogress=continue\\n') }, 100)",
+      `setTimeout(() => process.exit(0), ${seconds * 1000})`
+    ].join(';')
+    const limit = 1_500
+    const manager = new JobManager(limit)
+    const started = Date.now()
+    const settled = (run: Promise<void>): Promise<number> => run.then(() => Date.now() - started, () => Date.now() - started)
+    // Moves every 100 ms for three limits: slow but progressing. The other moves twice, then would hang for a minute.
+    const slow = manager.run(process.execPath, ['-e', fake(1_000, 3 * limit / 1000)], 'export', 10)
+    const hung = manager.run(process.execPath, ['-e', fake(2, 60)], 'export', 10)
+    const [slowAt, hungAt] = [settled(slow), settled(hung)]
+
+    await expect(hung).rejects.toThrow('Media processing made no progress for too long and was stopped')
+    await expect(slow).resolves.toBeUndefined()
+    expect(await hungAt).toBeGreaterThanOrEqual(limit)
+    expect(await hungAt).toBeLessThan(await slowAt)
+    expect(manager.hasActiveJobs()).toBe(false)
+    const states = send.mock.calls.map((call) => (call[1] as { state: string }).state)
+    expect(states.filter((state) => state === 'failed')).toHaveLength(1)
+    expect(states.filter((state) => state === 'completed')).toHaveLength(1)
+  }, 20_000)
+
   it('escalates an owned child that ignores SIGINT during shutdown', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'otc-job-shutdown-'))
     const marker = join(directory, 'ready')
@@ -112,4 +140,19 @@ describe('media job progress', () => {
       await rm(directory, { recursive: true, force: true })
     }
   }, 10_000)
+
+  it('scales muxStallLimitMs with intermediate file size between 10 and 60 minutes', async () => {
+    const { writeFile } = await import('node:fs/promises')
+    const dir = await mkdtemp(join(tmpdir(), 'otc-mux-stall-'))
+    try {
+      const small = join(dir, 'small.mp4')
+      await writeFile(small, '0123')
+      expect(await muxStallLimitMs([small])).toBe(10 * 60_000)
+      expect(await muxStallLimitMs([join(dir, 'missing.mp4')])).toBe(10 * 60_000)
+      expect(stallLimitForBytes(35 * 1024 ** 3)).toBe((35 * 20 + 60) * 1000)
+      expect(stallLimitForBytes(500 * 1024 ** 3)).toBe(60 * 60_000)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

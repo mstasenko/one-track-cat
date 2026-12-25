@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -31,7 +32,7 @@ let displayDimensions: typeof import('./media').displayDimensions
 let pruneProxyCache: typeof import('./media').pruneProxyCache
 let proxyCacheKey: typeof import('./media').proxyCacheKey
 let firstPositiveNumber: typeof import('./media').firstPositiveNumber
-let firstFrameRate: typeof import('./media').firstFrameRate
+let videoFrameRate: typeof import('./media').videoFrameRate
 let proxyVideoFilter: typeof import('./media').proxyVideoFilter
 let proxyArgs: typeof import('./media').proxyArgs
 let waveformFor: typeof import('./media').waveformFor
@@ -43,7 +44,7 @@ const directories: string[] = []
 beforeAll(async () => {
   ;({
     peaksFromPcm, displayDimensions, pruneProxyCache, proxyCacheKey,
-    firstPositiveNumber, firstFrameRate,
+    firstPositiveNumber, videoFrameRate,
     proxyVideoFilter, proxyArgs, waveformFor, createProxy, clearProxyCache,
     shutdownProxyJobs
   } = await import('./media'))
@@ -209,13 +210,20 @@ describe('media waveform extraction', () => {
       path: '/video.mp4', name: 'video.mp4', size: 100, modifiedAt: 1, duration: 10,
       width: 1920, height: 1080, fps: 30, videoCodec: 'hevc', hasAudio: true
     }
+    // A valid proxy under ce6d974's key (no recipe revision) is not reused: one encode, then the new proxy is reused.
+    const proxies = join(cacheRoot, 'otc', 'proxies')
+    const legacy = `${createHash('sha256').update('/video.mp4\x00100\x001\x0010').digest('hex').slice(0, 24)}.mp4`
+    await mkdir(proxies, { recursive: true })
+    await writeFile(join(proxies, legacy), Buffer.alloc(2048))
     try {
       const result = await createProxy(metadata)
       expect(result).toMatch(/\.mp4$/)
+      expect(await createProxy(metadata)).toBe(result)
+      expect(jobsMock.run).toHaveBeenCalledTimes(1)
       expect(jobsMock.run).toHaveBeenCalledWith(
         '/ffmpeg', expect.any(Array), 'proxy', 10, expect.any(String)
       )
-      expect(await readdir(join(cacheRoot, 'otc', 'proxies'))).toEqual([result.split('/').at(-1)])
+      expect((await readdir(proxies)).sort()).toEqual([legacy, result.split('/').at(-1)].sort())
     } finally {
       if (previousCacheRoot === undefined) delete process.env.XDG_CACHE_HOME
       else process.env.XDG_CACHE_HOME = previousCacheRoot
@@ -284,7 +292,10 @@ describe('media waveform extraction', () => {
   it('skips unusable probe candidates and bounds portrait proxies', () => {
     expect(firstPositiveNumber('N/A', '12.5')).toBe(12.5)
     expect(firstPositiveNumber(null, 1234)).toBe(1234)
-    expect(firstFrameRate('0/0', '60/1')).toBe(60)
+    expect(videoFrameRate('0/0', '60/1')).toBe(60)
+    expect(videoFrameRate('24000/1001', '120/1')).toBeCloseTo(23.976, 3)
+    // Fragmented MP4 whose audio outlasts its 30 fps video: the average is spread over the longer duration.
+    expect(videoFrameRate('3840000/128357', '30/1')).toBe(30)
     expect(proxyVideoFilter()).toBe('scale=1280:1280:force_original_aspect_ratio=decrease:force_divisible_by=2')
   })
 

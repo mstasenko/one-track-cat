@@ -1,12 +1,17 @@
-export function ffmpegProgress(line: string, duration: number): number | null {
+/** FFmpeg's output time in seconds from one `-progress` line, or null for other lines. */
+export function ffmpegOutTime(line: string): number | null {
   const [key, value] = line.split('=', 2)
-  if (key !== 'out_time_us' && key !== 'out_time_ms') return null
-  if (!value || duration <= 0) return null
+  if ((key !== 'out_time_us' && key !== 'out_time_ms') || !value) return null
   const timestamp = Number(value)
   // FFmpeg reports out_time_us=N/A before some encoders have produced a frame.
   // Ignore that status instead of allowing NaN into the renderer's progress UI.
-  if (!Number.isFinite(timestamp)) return null
-  return Math.max(0, Math.min(0.99, timestamp / 1_000_000 / duration))
+  return Number.isFinite(timestamp) ? timestamp / 1_000_000 : null
+}
+
+export function ffmpegProgress(line: string, duration: number): number | null {
+  const time = ffmpegOutTime(line)
+  if (time === null || duration <= 0) return null
+  return Math.max(0, Math.min(0.99, time / duration))
 }
 
 /** Estimates only from observed progress; callers should leave the value absent at startup. */

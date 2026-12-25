@@ -15,6 +15,7 @@ import {
   snapshotFacePreviewRange
 } from './face-preview-cache'
 import { mediaUrl } from './media-protocol'
+import { collectRenderedAvatarPaths, protectCachedAvatarPaths } from './avatar-ipc'
 import type { SessionPathRegistry } from './path-registry'
 import { validatedPreviewRange } from './preview-range'
 
@@ -163,8 +164,13 @@ export async function previewFaces(
       }
     }
     await invalidateFacePreview(latestPath)
-    if (range) await exportVideo(request, range)
-    else await exportVideo(request)
+    const releaseProtected = protectCachedAvatarPaths(collectRenderedAvatarPaths(request.overlays))
+    try {
+      if (range) await exportVideo(request, range)
+      else await exportVideo(request)
+    } finally {
+      releaseProtected()
+    }
     if (key && rangeKey && (!range || hasFaceEffectInRange(request, range))) {
       const completedKey = await snapshotFacePreview(request)
       const completedRangeKey = await snapshotFacePreviewRange(request, storedRange)

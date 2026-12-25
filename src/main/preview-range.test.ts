@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ExportRequest, FaceBlurEffect } from '../types'
-import { clippedFaceRequest, previewFilterGraph, validatedPreviewRange, type PreviewRange } from './preview-range'
+import { clippedFaceRequest, previewFilterGraph, validatedPreviewRange } from './preview-range'
 
 const effect = (start: number, duration: number): FaceBlurEffect => ({
   id: `${start}-${duration}`, start, duration, sensitivity: 0.5, detail: 'standard', holdSeconds: 0,
@@ -74,15 +74,9 @@ describe('selected preview ranges', () => {
     expect(result.graph).toContain('[otc_prepare_main]trim=start=2.000000:end=5.000000')
   })
 
-  it.each([
-    { name: 'clips the start', range: [2, 5] as PreviewRange, source: effect(1, 3), expected: { ...effect(1, 3), start: 0, duration: 2 } },
-    { name: 'clips the end', range: [2, 5] as PreviewRange, source: effect(4, 4), expected: { ...effect(4, 4), start: 2, duration: 1 } },
-    { name: 'clips both sides', range: [3, 7] as PreviewRange, source: effect(1, 10), expected: { ...effect(1, 10), start: 0, duration: 4 } }
-  ])('$name and rebases the effect', ({ range, source, expected }) => {
-    expect(clippedFaceRequest(request([source]), range).faceBlurs).toEqual([expected])
-  })
-
-  it('drops effects outside the selected range and leaves ordinary encoding', () => {
+  it('keeps the effects a range reaches on the timeline clock and drops the others', () => {
+    const reached = [effect(1, 3), effect(4, 4), effect(1, 10)]
+    expect(clippedFaceRequest(request([effect(0, 2), ...reached, effect(5, 1)]), [2, 5]).faceBlurs).toEqual(reached)
     const clipped = clippedFaceRequest(request([effect(0, 1)]), [2, 3])
     expect(clipped.faceBlurs).toEqual([])
     expect(clippedFaceRequest(request(), [2, 3]).faceBlurs).toEqual([])

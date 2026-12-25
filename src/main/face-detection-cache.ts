@@ -4,6 +4,7 @@ import { copyFile, mkdtemp, mkdir, readFile, rename, rm, stat, writeFile } from 
 import type { Readable } from 'node:stream'
 import { app } from 'electron'
 import { dirname, join } from 'node:path'
+import { effectFrames } from '../frame-grid'
 import type { ExportRequest, FaceBlurEffect } from '../types'
 import { ffmpegPath } from './binaries'
 import { captureCacheStream, detectionCacheMaximumBytes } from './face-detection-stream'
@@ -57,7 +58,8 @@ export interface FaceDetectionCacheSession {
   workerArgs: string[]
   hasCompleteDetections?: boolean
   onWorkerStderr?: (stream: Readable) => Promise<void>
-  commit: () => Promise<void>
+  /** `retry` after a failed attempt keeps the previous cache unless the attempt re-emitted all of it. */
+  commit: (mode?: 'final' | 'retry') => Promise<void>
   cleanup: () => Promise<void>
 }
 
@@ -226,13 +228,10 @@ function baseIdentityRequest(request: ExportRequest): ExportRequest {
 }
 
 function detectionPolicyIntervals(request: ExportRequest): DetectionPolicyInterval[] {
-  const fps = request.canvas.fps
-  return (request.faceBlurs ?? []).map((effect) => ({
-    start: Math.ceil(effect.start * fps),
-    end: Math.ceil((effect.start + effect.duration) * fps),
-    sensitivity: effect.sensitivity,
-    detail: effect.detail
-  })).sort((left, right) => left.start - right.start || left.end - right.end
+  return (request.faceBlurs ?? []).map((effect) => {
+    const [start, end] = effectFrames(effect, request.canvas.fps)
+    return { start, end, sensitivity: effect.sensitivity, detail: effect.detail }
+  }).sort((left, right) => left.start - right.start || left.end - right.end
     || left.sensitivity - right.sensitivity || left.detail.localeCompare(right.detail))
 }
 
@@ -260,31 +259,38 @@ function policyAtFrame(policies: DetectionPolicyInterval[], frame: number): Dete
   return policies.find((policy) => policy.start <= frame && frame < policy.end)
 }
 
-function compatibleFrameRange(
-  [start, stop]: [number, number],
-  oldPolicies: DetectionPolicyInterval[],
-  newPolicies: DetectionPolicyInterval[]
-): boolean {
-  const boundaries = [start, stop]
-  for (const policy of [...oldPolicies, ...newPolicies]) {
-    if (policy.start > start && policy.start < stop) boundaries.push(policy.start)
-    if (policy.end > start && policy.end < stop) boundaries.push(policy.end)
-  }
-  boundaries.sort((left, right) => left - right)
-  for (let index = 0; index + 1 < boundaries.length; index += 1) {
-    const frame = boundaries[index]
-    if (frame === undefined) return false
-    if (!samePolicy(policyAtFrame(oldPolicies, frame), policyAtFrame(newPolicies, frame))) return false
-  }
-  return true
-}
-
-function compatibleCachedRanges(
+// Cached frames whose rows still hold: an old and a new effect cover the frame and detect with the same sensitivity
+// and detail. The worker serves any row by frame number, empty ones included, so no other row may reach it. Frames
+// outside every new effect drop out as well, so each cached row lies under a recorded policy.
+function reusableFrameRanges(
   ranges: [number, number][],
   oldPolicies: DetectionPolicyInterval[],
   newPolicies: DetectionPolicyInterval[]
-): boolean {
-  return ranges.every((range) => compatibleFrameRange(range, oldPolicies, newPolicies))
+): [number, number][] {
+  const reusable: [number, number][] = []
+  const cuts = [...oldPolicies, ...newPolicies].flatMap((policy) => [policy.start, policy.end])
+  for (const [start, stop] of ranges) {
+    const boundaries = [start, ...cuts.filter((frame) => frame > start && frame < stop), stop].sort((left, right) => left - right)
+    for (let index = 0; index + 1 < boundaries.length; index += 1) {
+      const from = boundaries[index] ?? stop
+      const to = boundaries[index + 1] ?? stop
+      const before = policyAtFrame(oldPolicies, from)
+      const after = policyAtFrame(newPolicies, from)
+      if (from === to || !before || !after) continue
+      if (before.sensitivity !== after.sensitivity || before.detail !== after.detail) continue
+      const last = reusable.at(-1)
+      if (last?.[1] === from) last[1] = to
+      else reusable.push([from, to])
+    }
+  }
+  return reusable
+}
+
+function rowsWithin(text: string, ranges: [number, number][]): string {
+  return text.split('\n').filter((line) => {
+    const frame = Number(line.trim().split(/\s+/)[1])
+    return ranges.some(([start, stop]) => start <= frame && frame < stop)
+  }).map((line) => `${line}\n`).join('')
 }
 
 function samePolicies(left: DetectionPolicyInterval[], right: DetectionPolicyInterval[]): boolean {
@@ -301,19 +307,22 @@ async function copyPreviousCache(
     record = await readPersistedCacheRecord(path)
     if (record) cacheRecord = record
   }
-  if (record?.baseKey !== identity.baseKey || record.path !== path
-    || !compatibleCachedRanges(record.frameRanges, record.policies, identity.policies)) return undefined
+  if (record?.baseKey !== identity.baseKey || record.path !== path) return undefined
+  const frameRanges = reusableFrameRanges(record.frameRanges, record.policies, identity.policies)
+  if (!frameRanges.length) return undefined
+  const whole = JSON.stringify(frameRanges) === JSON.stringify(record.frameRanges)
   const before = await fileStamp(record.path)
   if (!before || !sameStamp(before, record.stamp)) return undefined
   const inputPath = join(jobDirectory, 'input.cache')
   try {
-    await copyFile(record.path, inputPath, constants.COPYFILE_FICLONE)
+    if (whole) await copyFile(record.path, inputPath, constants.COPYFILE_FICLONE)
+    else await writeFile(inputPath, rowsWithin(await readFile(record.path, 'utf8'), frameRanges))
     const after = await fileStamp(record.path)
     if (!after || !sameStamp(before, after)) {
       await rm(inputPath, { force: true })
       return undefined
     }
-    return { path: inputPath, frameRanges: record.frameRanges }
+    return { path: inputPath, frameRanges }
   } catch {
     await rm(inputPath, { force: true }).catch(() => undefined)
     return undefined
@@ -323,8 +332,7 @@ async function copyPreviousCache(
 function coversFaceEffects(ranges: [number, number][], request: ExportRequest): boolean {
   const effects = request.faceBlurs ?? []
   return effects.length > 0 && effects.every((effect) => {
-    const first = Math.ceil(effect.start * request.canvas.fps)
-    const end = Math.ceil((effect.start + effect.duration) * request.canvas.fps)
+    const [first, end] = effectFrames(effect, request.canvas.fps)
     return ranges.some(([start, stop]) => start <= first && stop >= end)
   })
 }
@@ -372,8 +380,12 @@ export async function prepareFaceDetectionCache(
       captureFinished = true
     })
   }
-  const commit = async (): Promise<void> => {
+  const coversInput = (): boolean => !input || input.frameRanges.every(([start, stop]) =>
+    frameRanges.some(([from, to]) => from <= start && to >= stop))
+  const commit = async (mode: 'final' | 'retry' = 'final'): Promise<void> => {
     if (!captureFinished || !captureUsable || cleaned) return
+    // A failed attempt ends before the worker re-emits the cached rows it did not reach: never narrow the cache then.
+    if (mode === 'retry' && !coversInput()) return
     let replaced = false
     try {
       const currentIdentity = await cacheIdentity(sourceRequest)

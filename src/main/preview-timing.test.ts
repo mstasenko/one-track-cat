@@ -81,7 +81,7 @@ describe('preview timeline timing', () => {
       [source('first', '/first.mp4', fps), source('second', '/second.mp4', fps)]
     )
 
-    await expect(previewTimelineOffset(timeline, 1)).resolves.toBe(250.316733)
+    await expect(previewTimelineOffset(timeline, 1)).resolves.toBeCloseTo(250.316733, 6)
     expect(childProcess.execFile).toHaveBeenCalledTimes(2)
     expect(childProcess.execFile.mock.calls[0]?.[0]).toBe('/ffprobe')
     expect(childProcess.execFile.mock.calls[0]?.[1]).toEqual([
@@ -106,7 +106,7 @@ describe('preview timeline timing', () => {
       [video('prefix', 'source', 1.25, 9), video('target', 'source', 9, 10)],
       [source('source', '/video.mp4', 30)]
     )
-    await expect(previewTimelineOffset(timeline, 1)).resolves.toBe(7.733333)
+    await expect(previewTimelineOffset(timeline, 1)).resolves.toBeCloseTo(7.733333, 6)
   })
 
   it('uses rounded cumulative timing for multiple fractional-rate prefixes', async () => {
@@ -121,7 +121,7 @@ describe('preview timeline timing', () => {
       ],
       [source('first', '/first.mp4', fps), source('second', '/second.mp4', fps), source('third', '/third.mp4', fps)]
     )
-    await expect(previewTimelineOffset(timeline, 2)).resolves.toBe(2.002)
+    await expect(previewTimelineOffset(timeline, 2)).resolves.toBeCloseTo(2.002, 6)
   })
 
   it('probes a shared source path only once', async () => {

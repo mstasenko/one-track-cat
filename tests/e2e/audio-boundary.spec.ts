@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { mediaUrl } from '../../src/main/media-protocol'
 import { click, completeVideoPicker, dismissHardwareWarningIfNeeded, e2eEnvironment, ffmpeg, main, seekTimeline } from './support'
 
 test.skip(!process.env.PULSE_SERVER, 'PCM playback checks need a PulseAudio/PipeWire server; the headless launcher preserves a local one.')
@@ -425,9 +426,11 @@ for (const variant of [
         const incomingSource = await page.locator('.preview-source-video:not(.preview-transition-previous)').getAttribute('src')
         if (transition !== 'control') {
           // Hidden-video frame callbacks may stall under a compositor. Both
-          // frame and decoded-clock readiness must transfer audio to primary.
+          // frame and decoded-clock readiness must transfer audio to primary,
+          // playing the second clip: a ramp set while paused during setup does not count.
+          expect(incomingSource).toBe(mediaUrl(second))
           expect(capture.events.some((event) => event.kind === 'linearRampToValueAtTime' && event.value === 1 &&
-            event.media === 'preview-source-video' && event.source === incomingSource)).toBe(true)
+            event.paused === false && event.media === 'preview-source-video' && event.source === incomingSource)).toBe(true)
         }
         if (primaryFrameDelayMs > 0) {
           expect(incomingSource).toBeTruthy()

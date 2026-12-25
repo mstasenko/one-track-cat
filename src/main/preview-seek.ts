@@ -62,7 +62,7 @@ export function previewSeekPlan(request: ExportRequest, range?: PreviewRange): P
   if (!source || !Number.isFinite(fps) || fps <= 0 || !Number.isFinite(source.fps) || source.fps <= 0 || source.fps !== fps) return undefined
   const duration = segment.sourceEnd - segment.sourceStart
   if (!Number.isFinite(duration) || range[1] > duration || range[1] <= range[0]) return undefined
-  const offset = Math.floor((range[0] - 2) * request.canvas.fps) / request.canvas.fps
+  const offset = Math.floor((range[0] - 2) * request.canvas.fps + 1e-6) / request.canvas.fps
   if (!Number.isFinite(offset) || offset <= 0 || offset >= duration) return undefined
   return {
     offset,
@@ -128,6 +128,11 @@ export function applyPreviewSeek(filter: PreviewFilter, plan?: PreviewSeekPlan):
   }
 }
 
+/** The source id under which a pre-rendered join is an export input. */
+export function renderedTransitionSourceId(segmentId: string): string {
+  return `export-transition-${segmentId}`
+}
+
 export function prepareTimelineInputs(
   request: ExportRequest,
   inputArgs: string[] = [],
@@ -141,7 +146,11 @@ export function prepareTimelineInputs(
     const source = sourceFor(request, segment)
     if (!source) throw new Error('A timeline video source is missing')
     if (segment.kind === 'freeze') {
-      inputArgs.push('-ss', seconds(segment.sourceTime), '-t', '1', ...decoderInputArgs, '-threads', threads, '-i', source.path)
+      // The preview holds the frame shown at sourceTime, the one that started at or before it; -ss keeps the first frame
+      // at or after its time, so seek half a frame before that frame's start.
+      const fps = source.fps > 0 ? source.fps : request.canvas.fps
+      const seek = (Math.floor(segment.sourceTime * fps + 1e-6) - 0.5) / fps
+      inputArgs.push('-ss', seconds(seek), '-t', '1', ...decoderInputArgs, '-threads', threads, '-i', source.path)
       return { id: `export-segment-${index}`, metadata: source }
     }
     const duration = segment.sourceEnd - segment.sourceStart
@@ -166,6 +175,15 @@ export function prepareTimelineInputs(
     if (segment && normalSegment(segment) && source) {
       inputArgs.push('-ss', seconds(plan.audioStart), '-t', seconds(plan.audioDuration), '-threads', '4', '-i', source.path)
     }
+  }
+  // After the segments and before the overlays, whose input numbers count these sources. Software decode only.
+  for (const rendered of request.renderedTransitions ?? []) {
+    inputArgs.push('-i', rendered.path)
+    const { width, height, fps } = request.canvas
+    sources.push({
+      id: renderedTransitionSourceId(rendered.segmentId),
+      metadata: { path: rendered.path, name: '', size: 0, modifiedAt: 0, duration: 0, width, height, fps, videoCodec: 'ffv1', hasAudio: false }
+    })
   }
   const segments = request.segments.map((segment, index): SourceSegment => segment.kind === 'freeze'
     ? { ...segment, sourceId: `export-segment-${index}`, sourceTime: 0 }

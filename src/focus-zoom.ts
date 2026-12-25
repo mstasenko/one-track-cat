@@ -49,8 +49,9 @@ export function focusZoomTransitionDuration(effect: Pick<FocusZoomEffect, 'durat
   return Math.min(boundedTransitionDuration(effect), Math.max(0, effect.duration) / 2)
 }
 
+/** Hermite ease of a progress value clamped to [0, 1]; NaN eases to 0. */
 export function smoothstep(value: number): number {
-  const clamped = Math.max(0, Math.min(1, value))
+  const clamped = Number.isNaN(value) ? 0 : Math.max(0, Math.min(1, value))
   return clamped * clamped * (3 - 2 * clamped)
 }
 

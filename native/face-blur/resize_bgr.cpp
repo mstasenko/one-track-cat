@@ -85,28 +85,20 @@ bool avx2Supported() noexcept {
 }  // namespace
 
 // Cache two horizontally interpolated rows, then blend each contiguous output row vertically.
-void resizeBgrRegion(const std::vector<std::uint8_t>& rgb,
-                     int frameWidth,
-                     int frameHeight,
-                     int regionX,
-                     int regionY,
-                     int regionWidth,
-                     int regionHeight,
-                     float* destination) {
-  if (frameWidth <= 0 || frameHeight <= 0 || regionX < 0 || regionY < 0 ||
-      regionWidth <= 0 || regionHeight <= 0 ||
-      regionWidth > frameWidth || regionHeight > frameHeight ||
-      regionX > frameWidth - regionWidth || regionY > frameHeight - regionHeight ||
-      rgb.size() != static_cast<std::size_t>(frameWidth) * static_cast<std::size_t>(frameHeight) * 3U) {
-    throw std::runtime_error("invalid resize region");
+void resizeBgr(const std::vector<std::uint8_t>& rgb,
+               int width,
+               int height,
+               float* destination) {
+  if (width <= 0 || height <= 0 || rgb.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 3U) {
+    throw std::runtime_error("invalid resize input");
   }
 
   std::array<int, faceModelSize> x0;
   std::array<int, faceModelSize> x1;
   std::array<float, faceModelSize> fx;
 #ifdef OTC_FACE_X86_AVX2_DISPATCH
-  const bool useAvx2 = regionWidth >= 2 && avx2Supported() &&
-                       static_cast<std::size_t>(regionWidth) * 3U <=
+  const bool useAvx2 = width >= 2 && avx2Supported() &&
+                       static_cast<std::size_t>(width) * 3U <=
                            static_cast<std::size_t>(std::numeric_limits<int>::max());
   std::array<int, faceModelSize> leftOffset;
   std::array<int, faceModelSize> leftShift;
@@ -114,18 +106,18 @@ void resizeBgrRegion(const std::vector<std::uint8_t>& rgb,
   std::array<int, faceModelSize> rightShift;
 #endif
   for (int x = 0; x < faceModelSize; ++x) {
-    const float sourceX = (static_cast<float>(x) + 0.5F) * static_cast<float>(regionWidth) /
+    const float sourceX = (static_cast<float>(x) + 0.5F) * static_cast<float>(width) /
                               static_cast<float>(faceModelSize) - 0.5F;
     const auto idx = static_cast<std::size_t>(x);
-    const int a = nearest(static_cast<int>(std::floor(sourceX)), regionWidth);
-    const int b = nearest(a + 1, regionWidth);
+    const int a = nearest(static_cast<int>(std::floor(sourceX)), width);
+    const int b = nearest(a + 1, width);
     x0[idx] = a;
     x1[idx] = b;
     fx[idx] = std::clamp(sourceX - std::floor(sourceX), 0.0F, 1.0F);
 #ifdef OTC_FACE_X86_AVX2_DISPATCH
     if (useAvx2) {
-      const bool aLast = a == regionWidth - 1;
-      const bool bLast = b == regionWidth - 1;
+      const bool aLast = a == width - 1;
+      const bool bLast = b == width - 1;
       leftOffset[idx] = a * 3 - (aLast ? 1 : 0);
       leftShift[idx] = aLast ? 8 : 0;
       rightOffset[idx] = b * 3 - (bLast ? 1 : 0);
@@ -141,13 +133,10 @@ void resizeBgrRegion(const std::vector<std::uint8_t>& rgb,
   float* bottomRow = rowStorageB.data();
   int topSource = -1;
   int bottomSource = -1;
-  const std::size_t stride = static_cast<std::size_t>(frameWidth) * 3U;
-  const std::uint8_t* regionBase = rgb.data() +
-      (static_cast<std::size_t>(regionY) * static_cast<std::size_t>(frameWidth) +
-       static_cast<std::size_t>(regionX)) * 3U;
+  const std::size_t stride = static_cast<std::size_t>(width) * 3U;
 
   const auto fillHorizontalRow = [&](int sourceRow, float* row) {
-    const std::uint8_t* rowPtr = regionBase + static_cast<std::size_t>(sourceRow) * stride;
+    const std::uint8_t* rowPtr = rgb.data() + static_cast<std::size_t>(sourceRow) * stride;
 #ifdef OTC_FACE_X86_AVX2_DISPATCH
     if (useAvx2) {
       fillHorizontalRowAvx2(rowPtr, leftOffset, leftShift, rightOffset, rightShift, fx, row);
@@ -168,10 +157,10 @@ void resizeBgrRegion(const std::vector<std::uint8_t>& rgb,
   };
 
   for (int y = 0; y < faceModelSize; ++y) {
-    const float sourceY = (static_cast<float>(y) + 0.5F) * static_cast<float>(regionHeight) /
+    const float sourceY = (static_cast<float>(y) + 0.5F) * static_cast<float>(height) /
                               static_cast<float>(faceModelSize) - 0.5F;
-    const int y0 = nearest(static_cast<int>(std::floor(sourceY)), regionHeight);
-    const int y1 = nearest(y0 + 1, regionHeight);
+    const int y0 = nearest(static_cast<int>(std::floor(sourceY)), height);
+    const int y1 = nearest(y0 + 1, height);
     const float fy = std::clamp(sourceY - std::floor(sourceY), 0.0F, 1.0F);
 
     if (topSource != y0) {
@@ -215,41 +204,6 @@ void resizeBgrRegion(const std::vector<std::uint8_t>& rgb,
       }
     }
   }
-}
-
-void resizeBgr(const std::vector<std::uint8_t>& rgb,
-               int width,
-               int height,
-               float* destination) {
-  resizeBgrRegion(rgb, width, height, 0, 0, width, height, destination);
-}
-
-bool regionBytesEqual(const std::vector<std::uint8_t>& previous,
-                      const std::vector<std::uint8_t>& current,
-                      int frameWidth,
-                      int frameHeight,
-                      int regionX,
-                      int regionY,
-                      int regionWidth,
-                      int regionHeight) {
-  if (frameWidth <= 0 || frameHeight <= 0 || regionX < 0 || regionY < 0 ||
-      regionWidth <= 0 || regionHeight <= 0 ||
-      regionWidth > frameWidth || regionHeight > frameHeight ||
-      regionX > frameWidth - regionWidth || regionY > frameHeight - regionHeight) {
-    return false;
-  }
-  const std::size_t expected = static_cast<std::size_t>(frameWidth) *
-                               static_cast<std::size_t>(frameHeight) * 3U;
-  if (previous.size() != expected || current.size() != expected) return false;
-  const std::size_t stride = static_cast<std::size_t>(frameWidth) * 3U;
-  const std::size_t rowBytes = static_cast<std::size_t>(regionWidth) * 3U;
-  const std::size_t offset = (static_cast<std::size_t>(regionY) * static_cast<std::size_t>(frameWidth) +
-                              static_cast<std::size_t>(regionX)) * 3U;
-  for (int row = 0; row < regionHeight; ++row) {
-    const std::size_t pos = offset + static_cast<std::size_t>(row) * stride;
-    if (std::memcmp(previous.data() + pos, current.data() + pos, rowBytes) != 0) return false;
-  }
-  return true;
 }
 
 }  // namespace otc::face

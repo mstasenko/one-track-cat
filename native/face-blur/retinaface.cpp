@@ -1,4 +1,5 @@
 #include "retinaface.hpp"
+#include "anchors.hpp"
 #include "resize_bgr.hpp"
 
 #include <openvino/openvino.hpp>
@@ -25,8 +26,9 @@ namespace otc::face {
 namespace {
 
 constexpr int modelSize = faceModelSize;
-constexpr std::array<int, 3> strides{8, 16, 32};
-constexpr std::array<std::array<int, 2>, 3> minimumSizes{{{{16, 32}}, {{64, 128}}, {{256, 512}}}};
+// Small-face detail sees the frame 1.25 times larger, as the 512 px tiles it replaced did at 640: at 1.0 the scores
+// of 16 to 24 px faces fall towards the default threshold (0.977).
+constexpr double frameScale = 1.25;
 
 std::string lower(std::string text) {
   std::transform(text.begin(), text.end(), text.begin(), [](unsigned char character) {
@@ -42,31 +44,10 @@ bool discreteGpuName(const std::string& fullName) {
          name.find("flex") != std::string::npos;
 }
 
-std::vector<RetinaFaceDetector::Anchor> makeAnchors() {
-  std::vector<RetinaFaceDetector::Anchor> anchors;
-  anchors.reserve(16800U);
-  for (std::size_t level = 0; level < strides.size(); ++level) {
-    const int featureSize = modelSize / strides[level];
-    for (int y = 0; y < featureSize; ++y) {
-      for (int x = 0; x < featureSize; ++x) {
-        for (int minimumSize : minimumSizes[level]) {
-          anchors.push_back({(static_cast<float>(x) + 0.5F) * static_cast<float>(strides[level]) /
-                                 static_cast<float>(modelSize),
-                             (static_cast<float>(y) + 0.5F) * static_cast<float>(strides[level]) /
-                                 static_cast<float>(modelSize),
-                             static_cast<float>(minimumSize) / static_cast<float>(modelSize),
-                             static_cast<float>(minimumSize) / static_cast<float>(modelSize)});
-        }
-      }
-    }
-  }
-  return anchors;
-}
-
 std::vector<Detection> decodeDetections(
     ov::Tensor& bboxTensor,
     ov::Tensor& scoreTensor,
-    const std::vector<RetinaFaceDetector::Anchor>& anchors,
+    const std::vector<Anchor>& anchors,
     int width,
     int height,
     float scoreThreshold) {
@@ -74,29 +55,8 @@ std::vector<Detection> decodeDetections(
       bboxTensor.get_size() < anchors.size() * 4U || scoreTensor.get_size() < anchors.size() * 2U) {
     throw std::runtime_error("RetinaFace outputs have an unexpected type or shape");
   }
-  const float* boxes = bboxTensor.data<float>();
-  const float* scores = scoreTensor.data<float>();
-  std::vector<Detection> detections;
-  detections.reserve(256U);
-  for (std::size_t index = 0; index < anchors.size(); ++index) {
-    const float score = scores[index * 2U + 1U];
-    if (!std::isfinite(score) || score < scoreThreshold) continue;
-    const RetinaFaceDetector::Anchor& anchor = anchors[index];
-    const float centerX = anchor.centerX + boxes[index * 4U] * 0.1F * anchor.width;
-    const float centerY = anchor.centerY + boxes[index * 4U + 1U] * 0.1F * anchor.height;
-    const float boxWidth = anchor.width * std::exp(std::clamp(boxes[index * 4U + 2U] * 0.2F, -10.0F, 10.0F));
-    const float boxHeight = anchor.height * std::exp(std::clamp(boxes[index * 4U + 3U] * 0.2F, -10.0F, 10.0F));
-    const Box box{(centerX - boxWidth * 0.5F) * static_cast<float>(width),
-                  (centerY - boxHeight * 0.5F) * static_cast<float>(height),
-                  (centerX + boxWidth * 0.5F) * static_cast<float>(width),
-                  (centerY + boxHeight * 0.5F) * static_cast<float>(height)};
-    // A crop edge is artificial.  Use its intersection only to reject boxes
-    // with no meaningful region overlap, but retain the decoded box through
-    // local NMS so a face crossing overlapping crop edges is not fragmented.
-    const Box regionIntersection = clipBox(box, width, height);
-    if (validBox(regionIntersection)) detections.push_back({box, score});
-  }
-  return detections;
+  return otc::face::decodeDetections(bboxTensor.data<float>(), scoreTensor.data<float>(), anchors, width, height,
+                                     scoreThreshold);
 }
 
 ov::Output<const ov::Node> findOutput(const std::vector<ov::Output<const ov::Node>>& outputs,
@@ -164,9 +124,11 @@ std::filesystem::path privateModelCacheDir(const std::filesystem::path& modelXml
 #endif
 }
 
+// Without a model, modelXml is compiled as stored, so a cached blob loads without reading the IR again.
 ov::CompiledModel compileModel(ov::Core& core,
                                const std::filesystem::path& modelXml,
-                               const std::string& device) {
+                               const std::string& device,
+                               const std::shared_ptr<ov::Model>& model = nullptr) {
   ov::AnyMap properties{ov::num_streams(1)};
   if (device == "CPU") {
     properties.insert(ov::inference_num_threads(4));
@@ -179,12 +141,53 @@ ov::CompiledModel compileModel(ov::Core& core,
     ov::AnyMap cached = properties;
     cached.insert(ov::cache_dir(cacheDir.string()));
     try {
-      return core.compile_model(modelXml.string(), device, cached);
+      return model ? core.compile_model(model, device, cached) : core.compile_model(modelXml.string(), device, cached);
     } catch (const ov::Exception&) {
       // Retry without persistent blob cache on cache corruption/permission errors.
     }
   }
-  return core.compile_model(core.read_model(modelXml.string()), device, properties);
+  return core.compile_model(model ? model : core.read_model(modelXml.string()), device, properties);
+}
+
+int roundUp32(double side) { return static_cast<int>(std::ceil(side / 32.0)) * 32; }
+
+// The model reshaped to the padded frame scaled by frameScale (as tiles were) and fed the frame's RGB24 bytes as they
+// are: the device converts them to the BGR floats the IR expects and resizes, so no CPU resize or channel split runs.
+// One cached blob per canvas size.
+ov::CompiledModel compileFrameModel(ov::Core& core,
+                                    const std::filesystem::path& modelXml,
+                                    const std::string& device,
+                                    int width,
+                                    int height,
+                                    int modelWidth,
+                                    int modelHeight) {
+  std::shared_ptr<ov::Model> model = core.read_model(modelXml.string());
+  model->reshape(ov::PartialShape{1, 3, modelHeight, modelWidth});
+  ov::preprocess::PrePostProcessor preprocess(model);
+  preprocess.input().tensor().set_element_type(ov::element::u8).set_layout("NHWC").set_color_format(
+      ov::preprocess::ColorFormat::RGB).set_spatial_static_shape(height, width);
+  preprocess.input().preprocess().convert_element_type(ov::element::f32).convert_color(ov::preprocess::ColorFormat::BGR);
+  if (modelWidth != width || modelHeight != height) {
+    preprocess.input().preprocess().resize(ov::preprocess::ResizeAlgorithm::RESIZE_LINEAR);
+  }
+  preprocess.input().model().set_layout("NCHW");
+  return compileModel(core, modelXml, device, preprocess.build());
+}
+
+// Copies the frame into the padded input. Padding is the model's mean colour, which the IR's mean subtraction turns
+// into zeros, as the convolutions' own padding.
+void copyPaddedFrame(const std::vector<std::uint8_t>& rgb, int width, int height, ov::Tensor& input, int paddedWidth,
+                     int paddedHeight) {
+  constexpr std::array<std::uint8_t, 3> meanRgb{123U, 117U, 104U};
+  const std::size_t rowBytes = static_cast<std::size_t>(width) * 3U;
+  const std::size_t paddedRowBytes = static_cast<std::size_t>(paddedWidth) * 3U;
+  std::uint8_t* destination = input.data<std::uint8_t>();
+  for (int y = 0; y < paddedHeight; ++y) {
+    std::uint8_t* row = destination + static_cast<std::size_t>(y) * paddedRowBytes;
+    const std::size_t copied = y < height ? rowBytes : 0U;
+    if (copied != 0U) std::copy_n(rgb.data() + static_cast<std::size_t>(y) * rowBytes, copied, row);
+    for (std::size_t offset = copied; offset < paddedRowBytes; offset += 3U) std::copy_n(meanRgb.data(), 3U, row + offset);
+  }
 }
 
 }  // namespace
@@ -192,8 +195,8 @@ ov::CompiledModel compileModel(ov::Core& core,
 class RetinaFaceDetector::Impl {
  public:
   Impl(const std::filesystem::path& modelXml, const std::string& device)
-      : core(), compiled(compileModel(core, modelXml, device)),
-        anchors(makeAnchors()), deviceName(device) {
+      : modelXml(modelXml), core(), compiled(compileModel(core, modelXml, device)),
+        anchors(retinaFaceAnchors(modelSize, modelSize)), deviceName(device) {
     requests[0] = compiled.create_infer_request();
     if (compiled.inputs().size() != 1U) throw std::runtime_error("RetinaFace model must have one input");
     const auto inputShape = compiled.input().get_shape();
@@ -235,6 +238,37 @@ class RetinaFaceDetector::Impl {
     }
   }
 
+  // Detail mode's pass over the whole frame at frameScale, compiled on the first detail frame of a canvas size.
+  struct FramePass {
+    int width = 0;
+    int height = 0;
+    ov::CompiledModel compiled;
+    ov::InferRequest request;
+    std::vector<Anchor> anchors;
+    ov::Output<const ov::Node> bboxOutput;
+    ov::Output<const ov::Node> scoreOutput;
+  };
+
+  FramePass& framePass(int frameWidth, int frameHeight) {
+    const int width = roundUp32(frameWidth);
+    const int height = roundUp32(frameHeight);
+    if (frame.width != width || frame.height != height) {
+      const int modelWidth = roundUp32(width * frameScale);
+      const int modelHeight = roundUp32(height * frameScale);
+      // Anchors of the model input, normalised, so the decode maps them straight onto the padded frame.
+      FramePass pass{width, height, compileFrameModel(core, modelXml, deviceName, width, height, modelWidth, modelHeight),
+                     {}, retinaFaceAnchors(modelWidth, modelHeight), {}, {}};
+      pass.request = pass.compiled.create_infer_request();
+      pass.bboxOutput = findOutput(pass.compiled.outputs(), "face_rpn_bbox_pred");
+      pass.scoreOutput = findOutput(pass.compiled.outputs(), "face_rpn_cls_prob");
+      requireOutputShape(pass.bboxOutput, pass.anchors.size(), 4U, "face_rpn_bbox_pred");
+      requireOutputShape(pass.scoreOutput, pass.anchors.size(), 2U, "face_rpn_cls_prob");
+      frame = std::move(pass);
+    }
+    return frame;
+  }
+
+  std::filesystem::path modelXml;
   ov::Core core;
   ov::CompiledModel compiled;
   std::array<ov::InferRequest, 2> requests;
@@ -245,12 +279,7 @@ class RetinaFaceDetector::Impl {
   ov::Output<const ov::Node> scoreOutput;
   std::array<bool, 2> asyncInFlight{false, false};
   std::size_t nextSingleSlot = 0U;
-  std::vector<std::uint8_t> prevFrame;
-  int prevWidth = 0;
-  int prevHeight = 0;
-  float prevThreshold = -1.0F;
-  std::vector<Region> prevRegions;
-  std::vector<std::vector<Detection>> prevRegionDetections;
+  FramePass frame;
 };
 
 std::vector<std::string> openVinoDeviceCandidates(const std::string& requested) {
@@ -381,140 +410,42 @@ std::vector<Detection> RetinaFaceDetector::detect(const std::vector<std::uint8_t
   return detections;
 }
 
-namespace {
-
-bool sameRegions(const std::vector<Region>& left, const std::vector<Region>& right) noexcept {
-  if (left.size() != right.size()) return false;
-  for (std::size_t i = 0U; i < left.size(); ++i) {
-    if (left[i].x != right[i].x || left[i].y != right[i].y ||
-        left[i].width != right[i].width || left[i].height != right[i].height) {
-      return false;
-    }
-  }
-  return true;
-}
-
-}  // namespace
-
-std::vector<Detection> RetinaFaceDetector::detectRegions(const std::vector<std::uint8_t>& rgb,
-                                                         int width,
-                                                         int height,
-                                                         const std::vector<Region>& regions,
-                                                         float scoreThreshold) {
+std::vector<Detection> RetinaFaceDetector::detectDetailed(const std::vector<std::uint8_t>& rgb,
+                                                          int width,
+                                                          int height,
+                                                          float scoreThreshold) {
   impl_->drainAsyncSlots();
   if (width <= 0 || height <= 0 || rgb.size() != static_cast<std::size_t>(width) *
                                                      static_cast<std::size_t>(height) * 3U) {
     throw std::runtime_error("invalid frame dimensions");
   }
-  for (const Region& region : regions) {
-    if (region.x < 0 || region.y < 0 || region.width <= 0 || region.height <= 0 ||
-        region.width > width || region.height > height || region.x > width - region.width ||
-        region.y > height - region.height) {
-      throw std::runtime_error("invalid detection region");
-    }
-  }
-  if (regions.empty()) return {};
-
-  const bool cacheTiles = regions.size() > 1U;
-  const bool cacheValid = cacheTiles && impl_->prevWidth == width && impl_->prevHeight == height &&
-                          impl_->prevThreshold == scoreThreshold &&
-                          sameRegions(impl_->prevRegions, regions) &&
-                          impl_->prevRegionDetections.size() == regions.size();
-  std::vector<std::vector<Detection>> localDetections(regions.size());
-  std::vector<std::size_t> dirtyIndices;
-  dirtyIndices.reserve(regions.size());
-  for (std::size_t index = 0U; index < regions.size(); ++index) {
-    const Region& r = regions[index];
-    if (cacheValid && regionBytesEqual(impl_->prevFrame, rgb, width, height, r.x, r.y, r.width, r.height)) {
-      localDetections[index] = impl_->prevRegionDetections[index];
-    } else {
-      dirtyIndices.push_back(index);
-    }
-  }
-
-  const auto prepareRegion = [&](const Region& region, std::size_t inputIndex) {
-    resizeBgrRegion(rgb, width, height, region.x, region.y, region.width, region.height,
-                    impl_->inputTensors[inputIndex].data<float>());
-  };
-
-  if (!dirtyIndices.empty()) {
-    if (impl_->deviceName.rfind("GPU", 0U) != 0U) {
-      for (const std::size_t regionIndex : dirtyIndices) {
-        const Region& region = regions[regionIndex];
-        prepareRegion(region, 0U);
-        impl_->requests[0].infer();
-        ov::Tensor bboxTensor = impl_->requests[0].get_tensor(impl_->bboxOutput);
-        ov::Tensor scoreTensor = impl_->requests[0].get_tensor(impl_->scoreOutput);
-        std::vector<Detection> local = decodeDetections(bboxTensor, scoreTensor, impl_->anchors,
-                                                        region.width, region.height, scoreThreshold);
-        localDetections[regionIndex] = nonMaxSuppression(std::move(local), 0.4F, 256U);
-      }
-    } else {
-      std::array<bool, 2> inFlight{false, false};
-      const auto drainInFlight = [&]() noexcept {
-        for (std::size_t slot = 0U; slot < 2U; ++slot) {
-          if (inFlight[slot]) {
-            try { impl_->requests[slot].wait(); } catch (...) {}
-            inFlight[slot] = false;
-          }
-        }
-      };
-      try {
-        prepareRegion(regions[dirtyIndices.front()], 0U);
-        impl_->requests[0].start_async();
-        inFlight[0] = true;
-        for (std::size_t step = 0U; step < dirtyIndices.size(); ++step) {
-          const std::size_t current = step & 1U;
-          const std::size_t next = current ^ 1U;
-          const std::size_t regionIndex = dirtyIndices[step];
-          if (step + 1U < dirtyIndices.size()) {
-            // Overlap CPU resize/pack + async launch of slot k+1 with GPU inference of slot k.
-            prepareRegion(regions[dirtyIndices[step + 1U]], next);
-            impl_->requests[next].start_async();
-            inFlight[next] = true;
-          }
-          impl_->requests[current].wait();
-          inFlight[current] = false;
-
-          ov::Tensor bboxTensor = impl_->requests[current].get_tensor(impl_->bboxOutput);
-          ov::Tensor scoreTensor = impl_->requests[current].get_tensor(impl_->scoreOutput);
-          std::vector<Detection> local = decodeDetections(bboxTensor, scoreTensor, impl_->anchors,
-                                                          regions[regionIndex].width, regions[regionIndex].height,
-                                                          scoreThreshold);
-          localDetections[regionIndex] = nonMaxSuppression(std::move(local), 0.4F, 256U);
-        }
-      } catch (...) {
-        drainInFlight();
-        throw;
-      }
-    }
-  }
-
-  if (cacheTiles) {
-    impl_->prevFrame.assign(rgb.begin(), rgb.end());
-    impl_->prevWidth = width;
-    impl_->prevHeight = height;
-    impl_->prevThreshold = scoreThreshold;
-    impl_->prevRegions = regions;
-    impl_->prevRegionDetections = localDetections;
-  }
-
+  Impl::FramePass& pass = impl_->framePass(width, height);
+  ov::Tensor input = pass.request.get_input_tensor();
+  copyPaddedFrame(rgb, width, height, input, pass.width, pass.height);
+  pass.request.start_async();
   std::vector<Detection> detections;
-  detections.reserve(regions.size() * 4U);
-  for (std::size_t index = 0U; index < regions.size(); ++index) {
-    const Region& region = regions[index];
-    for (Detection detection : localDetections[index]) {
-      // Local boxes may extend outside an artificial crop.  Translate first,
-      // then clip once to the actual frame before global NMS.
-      detection.box.x1 += static_cast<float>(region.x);
-      detection.box.x2 += static_cast<float>(region.x);
-      detection.box.y1 += static_cast<float>(region.y);
-      detection.box.y2 += static_cast<float>(region.y);
-      detection.box = clipBox(detection.box, width, height);
-      detections.push_back(detection);
-    }
+  try {
+    // Faces above the frame pass's largest anchor (512 model pixels, 410 frame pixels) come from the whole frame at
+    // 640x640, as in standard detail; its resize runs on the CPU while the device works on the frame pass.
+    detections = detectUnclipped(rgb, width, height, scoreThreshold);
+    pass.request.wait();
+  } catch (...) {
+    try { pass.request.wait(); } catch (...) {}
+    throw;
   }
-  return detections;
+  ov::Tensor bboxTensor = pass.request.get_tensor(pass.bboxOutput);
+  ov::Tensor scoreTensor = pass.request.get_tensor(pass.scoreOutput);
+  std::vector<Detection> small = nonMaxSuppression(
+      decodeDetections(bboxTensor, scoreTensor, pass.anchors, pass.width, pass.height, scoreThreshold), 0.4F, 256U);
+  detections.insert(detections.end(), small.begin(), small.end());
+  std::vector<Detection> kept;
+  kept.reserve(detections.size());
+  for (Detection detection : detections) {
+    // Clip once to the real frame before global NMS; a box only in the padding drops out.
+    detection.box = clipBox(detection.box, width, height);
+    if (validBox(detection.box)) kept.push_back(detection);
+  }
+  return kept;
 }
 
 }  // namespace otc::face

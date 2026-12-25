@@ -33,6 +33,7 @@ let sourcePath: string
 let imagePath: string
 let videoPath: string
 let textPath: string
+let blackPath: string
 let renderId = 0
 
 function runFfmpeg(args: string[]): Buffer {
@@ -53,6 +54,7 @@ function createInputs(): void {
   imagePath = join(directory, 'image.png')
   videoPath = join(directory, 'video.mkv')
   textPath = join(directory, 'text.png')
+  blackPath = join(directory, 'black.mkv')
   runFfmpeg([
     '-f', 'lavfi', '-i', `testsrc2=size=${width}x${height}:rate=${fps}:duration=4`,
     '-an', '-c:v', 'ffv1', '-threads', '1', '-pix_fmt', 'yuv420p', sourcePath
@@ -68,6 +70,10 @@ function createInputs(): void {
   runFfmpeg([
     '-f', 'lavfi', '-i', 'color=c=magenta:size=12x8:rate=1:duration=1',
     '-frames:v', '1', '-pix_fmt', 'rgba', textPath
+  ])
+  runFfmpeg([
+    '-f', 'lavfi', '-i', `color=c=black:size=${width}x${height}:rate=${fps}:duration=4`,
+    '-an', '-c:v', 'ffv1', '-threads', '1', '-pix_fmt', 'yuv420p', blackPath
   ])
 }
 
@@ -134,17 +140,17 @@ function composition(overrides: Partial<ExportRequest> = {}): ExportRequest {
   }
 }
 
-function inputArgs(request: ExportRequest): { args: string[]; prepared: { overlay: ExportRequest['overlays'][number]; index: number }[] } {
-  const args = ['-threads', '1', '-i', sourcePath]
+function inputArgs(request: ExportRequest, source = sourcePath): { args: string[]; prepared: { overlay: ExportRequest['overlays'][number]; index: number }[] } {
+  const args = ['-threads', '1', '-i', source]
+  // Stills enter once, as overlayInputArgs passes them; the graph clones the frame (stillFrameFilter).
   const prepared = request.overlays.map((overlay, index) => {
-    if (overlay.type === 'image' || overlay.type === 'text') args.push('-loop', '1')
     args.push('-threads', '1', '-i', overlay.type === 'text' ? textPath : overlay.path)
     return { overlay, index: index + 1 }
   })
   return { args, prepared }
 }
 
-function render(request: ExportRequest, range?: PreviewRange, seek = false): Buffer {
+function render(request: ExportRequest, range?: PreviewRange, seek = false, source = sourcePath): Buffer {
   const args = ['-filter_threads', '1', '-filter_complex_threads', '1']
   const audioPath = join(directory, `render-${renderId++}.f32le`)
   let graphRequest = request
@@ -163,7 +169,7 @@ function render(request: ExportRequest, range?: PreviewRange, seek = false): Buf
     ])
     return result
   }
-  const inputs = inputArgs(graphRequest)
+  const inputs = inputArgs(graphRequest, source)
   const base = buildFilterGraph(graphRequest, inputs.prepared)
   const filter = previewFilterGraph(base, range)
   const duration = range ? range[1] - range[0] : timelineDuration(request.segments)
@@ -268,6 +274,61 @@ describe('CPU real effect combinations', () => {
     const fullSeek = frames(render(seekRequest, seekRange))
     const sought = frames(render(seekRequest, seekRange, true))
     expect(sought).toEqual(fullSeek)
+  }, 60_000)
+
+  it('settles popped and bounced captions and images at their full size', () => {
+    const settled = (animation: TextOverlay['animation']): Buffer => {
+      const text = { ...textOverlay(), start: 0.2, duration: 1.5, animation, animationDuration: undefined }
+      const image = { ...imageOverlay(), start: 0.2, duration: 1.5, animation, animationFadeIn: undefined, animationFadeOut: undefined }
+      const output = frames(render(composition({
+        segments: [{ id: 'source', sourceId: 'source', sourceStart: 0, sourceEnd: 2 }],
+        overlays: [image, text], focusZooms: [], videoTransitions: []
+      })))
+      // One second in, every entrance has long come to rest.
+      return output[12] ?? Buffer.alloc(frameBytes)
+    }
+    const still = settled('none')
+    expect(difference(settled('pop'), still)).toBeLessThan(0.5)
+    expect(difference(settled('bounce'), still)).toBeLessThan(0.5)
+  }, 60_000)
+
+  // Frame k of a 30 fps timeline shows what covers k/30 s; FFmpeg's t is a float a hair off exact times such as 0.2 s.
+  it('shows images, captions and clips on the output frames of their time span', () => {
+    const image = { ...imageOverlay(), start: 0.2, duration: 1, animation: 'none' as const }
+    const text = { ...textOverlay(), start: 0.21, duration: 1, animation: 'none' as const }
+    const video = { ...videoOverlay(), start: 0.6, duration: 1, animation: 'none' as const }
+    const output = frames(render(composition({
+      canvas: { width, height, fps: 30, fit: 'contain' },
+      sources: [{ id: 'source', metadata: { ...sourceMetadata(), path: blackPath } }],
+      segments: [{ id: 'source', sourceId: 'source', sourceStart: 0, sourceEnd: 2 }],
+      overlays: [image, text, video], focusZooms: [], videoTransitions: []
+    }), undefined, false, blackPath))
+    // Over black: red, magenta and green (0, 128, 0) pixels in the middle of each overlay.
+    const shown = (x: number, y: number, mask: [boolean, boolean, boolean]): number[] => output.flatMap((frame, index) =>
+      mask.every((lit, channel) => ((frame[(y * width + x) * 3 + channel] ?? 0) > 64) === lit) ? [index] : [])
+    const span = (first: number, last: number): number[] => Array.from({ length: last - first + 1 }, (_, index) => first + index)
+    expect([shown(8, 9, [true, false, false]), shown(32, 28, [true, false, true]), shown(56, 9, [false, true, false])])
+      .toEqual([span(6, 35), span(7, 36), span(18, 47)])
+  }, 60_000)
+
+  // A caption's still comes at 25 fps: frame n shows its still frame floor((n/30 - start) * 25), also when it starts
+  // between two of them.
+  it('pops a caption that starts between two frames of its still from its own start', () => {
+    const popped = (start: number): Buffer[] => frames(render(composition({
+      canvas: { width, height, fps: 30, fit: 'contain' },
+      sources: [{ id: 'source', metadata: { ...sourceMetadata(), path: blackPath } }],
+      segments: [{ id: 'source', sourceId: 'source', sourceStart: 0, sourceEnd: 1 }],
+      overlays: [{ ...textOverlay(), start, duration: 0.6, animation: 'pop', animationDuration: undefined }], focusZooms: [], videoTransitions: []
+    }), undefined, false, blackPath))
+    const still = (frame: number, start: number): number => (frame / 30 - start) * 25
+    const [late, grid] = [popped(0.21), popped(0.2)]
+    // Against the pop at 0.2 s, on both grids, skipping its frames that fall exactly on a still frame's time.
+    const apart = [7, 8, 9, 10, 11, 12, 13, 14, 15].map((frame) => {
+      const twin = grid.findIndex((_, index) => index >= 6 && Math.abs(still(index, 0.2) - Math.round(still(index, 0.2))) > 1e-6 &&
+        Math.floor(still(index, 0.2)) === Math.floor(still(frame, 0.21)))
+      return twin < 0 ? 0 : difference(late[frame] ?? Buffer.alloc(0), grid[twin] ?? Buffer.alloc(0))
+    })
+    expect(apart).toEqual(apart.map(() => 0))
   }, 60_000)
 
   it('keeps image and text overlays visible across a replay segment', () => {

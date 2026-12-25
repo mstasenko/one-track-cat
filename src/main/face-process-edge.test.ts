@@ -138,6 +138,23 @@ describe('face process failure escalation', () => {
     await expect(pending).rejects.toThrow('Job cancelled')
   })
 
+  it('starts no further stage when a cancel arrives while a stage is starting', async () => {
+    vi.useFakeTimers()
+    const children: FakeChild[] = []
+    childProcessMock.spawn.mockImplementation(() => {
+      const child = new FakeChild()
+      children.push(child)
+      if (children.length === 2) expect(cancelFaceExport('edge-cancel-spawn')).toBe(true)
+      return child
+    })
+    const pending = runFacePipeline([command(), command(), command()], 'edge-cancel-spawn', 1)
+    const rejected = expect(pending).rejects.toThrow('Job cancelled')
+    await vi.advanceTimersByTimeAsync(3000)
+    children[1]?.emit('close', 0)
+    await rejected
+    expect(childProcessMock.spawn).toHaveBeenCalledTimes(2)
+  })
+
   it('cleans up an already-started child when a later spawn throws', async () => {
     vi.useFakeTimers()
     const decoder = new FakeChild()

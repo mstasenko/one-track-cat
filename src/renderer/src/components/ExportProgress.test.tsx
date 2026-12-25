@@ -65,4 +65,12 @@ describe('Export progress', () => {
     expect(button.disabled).toBe(false)
     expect(button.textContent).toBe('Cancel')
   })
+
+  it('allows retry when no running job accepted the cancellation', async () => {
+    vi.stubGlobal('otc', { cancelJob: vi.fn().mockResolvedValue(false) })
+    const button = render()
+    await act(async () => { button.click(); await Promise.resolve() })
+    expect(button.disabled).toBe(false)
+    expect(button.textContent).toBe('Cancel')
+  })
 })

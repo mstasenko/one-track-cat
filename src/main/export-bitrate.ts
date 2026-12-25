@@ -1,3 +1,4 @@
+import { stat } from 'node:fs/promises'
 import type { ExportRequest, MediaMetadata, ProjectCanvas } from '../types'
 
 /**
@@ -54,6 +55,24 @@ export interface BitrateProfile {
   targetKbps: number
   maxrateKbps: number
   bufsizeKbps: number
+}
+
+export const FFMPEG_MUX_MIN_STALL_MS = 10 * 60_000
+const MAX_MUX_STALL_LIMIT_MS = 60 * 60_000
+const MUX_MS_PER_GIB = 20_000
+
+export function stallLimitForBytes(bytes: number): number {
+  const estimated = Math.ceil(bytes / (1024 ** 3)) * MUX_MS_PER_GIB + 60_000
+  return Math.min(MAX_MUX_STALL_LIMIT_MS, Math.max(FFMPEG_MUX_MIN_STALL_MS, estimated))
+}
+
+/** Bounded size-based stall deadline for final `+faststart` MP4 relocation (~20 s/GiB on HDD, floor 10 min, cap 60 min). */
+export async function muxStallLimitMs(filePaths: readonly string[]): Promise<number> {
+  let bytes = 0
+  for (const file of filePaths) {
+    bytes += await stat(file).then((info) => info.size, () => 0)
+  }
+  return stallLimitForBytes(bytes)
 }
 
 /** Builds final MP4 remux args combining an encoded video file and AAC audio file without re-encoding. */

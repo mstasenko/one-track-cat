@@ -32,7 +32,7 @@ describe('FFmpeg overlay animation', () => {
     expect(animated).not.toContain('geq=')
     expect(animated).toContain('(T-0.500000)/0.220000')
     expect(animated).toContain('(2.000000-(T-0.500000))/0.220000')
-    expect(animated).toContain("enable='gte(t,0.500000)*lt(t,2.500000)'")
+    expect(animated).toContain("enable='gte(t,0.499999)*lt(t,2.499999)'")
     const customFade = { ...fade, animationFadeIn: 0, animationFadeOut: 0.8 }
     const custom = buildFilterGraph({ ...request, overlays: [customFade] }, [{ overlay: customFade, index: 1 }]).graph
     expect(custom).toContain('min(1')

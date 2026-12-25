@@ -57,14 +57,11 @@ export function previewFilterGraph(filter: PreviewFilter, range?: PreviewRange):
   }
 }
 
+// The face effects a range reaches. They stay on the timeline clock: faceEffectRows moves them to the range's stream in
+// whole frames, since rebasing them in float seconds can move a boundary to the neighbouring frame.
 export function clippedFaceRequest(request: ExportRequest, range?: PreviewRange): ExportRequest {
   if (!range) return request
   const [start, end] = range
-  const faceBlurs = (request.faceBlurs ?? []).flatMap((effect) => {
-    const clippedStart = Math.max(effect.start, start)
-    const clippedEnd = Math.min(effect.start + effect.duration, end)
-    if (clippedEnd <= clippedStart) return []
-    return [{ ...effect, start: clippedStart - start, duration: clippedEnd - clippedStart }]
-  })
+  const faceBlurs = (request.faceBlurs ?? []).filter((effect) => effect.start < end && effect.start + effect.duration > start)
   return { ...request, faceBlurs }
 }

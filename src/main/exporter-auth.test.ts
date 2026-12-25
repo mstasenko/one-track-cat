@@ -414,7 +414,7 @@ describe('restricted GPU export authorization', () => {
     const inputArgs = call?.[1] as string[] | undefined
     const filter = call?.[2] as { graph: string } | undefined
     const context = call?.[7] as { sourceRequest?: ExportRequest; frameOffset?: number; preparationStart?: number } | undefined
-    expect(workerRequest?.faceBlurs).toEqual([{ ...faceEffect, start: 0 }])
+    expect(workerRequest?.faceBlurs).toEqual([faceEffect])
     expect(inputArgs?.filter((value) => value === '/selected.mp4')).toHaveLength(2)
     expect(inputArgs).not.toContain('/prefix.mp4')
     expect(context?.sourceRequest).toBe(faceRequest)

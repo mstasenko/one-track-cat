@@ -1,6 +1,7 @@
 import { DUCK_ATTACK, DUCK_RELEASE, NARRATION_EDGE, effectiveFadeDurations, isAudioEnabledOverlay, narrationReplacementRanges } from '../audio-envelope'
 import type { AudioEnabledOverlay } from '../audio-envelope'
 import type { Overlay } from '../types'
+import { segmentSourceAudio } from './segment-audio'
 
 interface AudioPreparedInput {
   overlay: Overlay
@@ -135,16 +136,16 @@ export function addAudioOverlayFilters(
     const gain = overlay.type === 'audio' && overlay.narration
       ? narrationOverlayGainFilter(overlay.duration, volume)
       : `volume='${volume}'${evalOption}`
-    filters.push(
-      `[${index}:a:0]atrim=start=${decimal(overlay.sourceIn)}:end=${decimal(overlay.sourceIn + overlay.duration)},` +
-      `asetpts=PTS-STARTPTS,${gain},adelay=${delay}|${delay}[aov${order}]`
-    )
+    // Placed by its own timestamps like a timeline segment: a clip whose audio starts after its video keeps that offset.
+    filters.push(`[${index}:a:0]${segmentSourceAudio(overlay.sourceIn, overlay.sourceIn + overlay.duration)},${gain},adelay=${delay}|${delay}[aov${order}]`)
     audioLabels.push(`[aov${order}]`)
   })
+  // Peak safety only: the defaults would also raise the level (level=1) and delay the audio by the lookahead (latency=0).
+  const limiter = 'alimiter=limit=0.95:level=0:latency=1'
   if (audioLabels.length > 1) {
     filters.push(`${audioLabels.join('')}amix=inputs=${audioLabels.length}:duration=longest:normalize=0,` +
-      `${replacement ? 'aformat=channel_layouts=stereo,' : ''}alimiter=limit=0.95[aout]`)
+      `${replacement ? 'aformat=channel_layouts=stereo,' : ''}${limiter}[aout]`)
   } else {
-    filters.push(`[${baseLabel}]alimiter=limit=0.95[aout]`)
+    filters.push(`[${baseLabel}]${limiter}[aout]`)
   }
 }

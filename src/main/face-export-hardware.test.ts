@@ -22,7 +22,8 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('./binaries', () => ({ ffmpegPath: mocks.ffmpegPath }))
 vi.mock('./face-pack', () => ({ requireFacePack: mocks.requireFacePack }))
-vi.mock('./export-encoder', () => ({
+vi.mock('./export-encoder', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./export-encoder')>(),
   exportEncoders: mocks.exportEncoders,
   softwareEncoder: mocks.softwareEncoder,
   hardwareLabelForRenderNode: mocks.hardwareLabelForRenderNode
@@ -66,7 +67,7 @@ vi.mock('./jobs', () => ({ jobs: { run: mocks.jobsRun } }))
 vi.mock('./face-detection-cache', () => ({ prepareFaceDetectionCache: mocks.prepareCache }))
 
 import { encodeWithFaces } from './face-export'
-import { exportEncoders } from './export-encoder'
+import { exportEncoders, SDR_BT709_COLOR_TAGS, SDR_RGB_TO_NV12_FILTER } from './export-encoder'
 
 const request: ExportRequest = {
   canvas: { width: 64, height: 64, fps: 10, fit: 'contain' },
@@ -116,7 +117,7 @@ describe('face export encoder selection', () => {
     expect(call[0]).toHaveLength(3)
     expect(call[0][2]).toMatchObject({ executable: '/hardware-ffmpeg', gpuWorker: true })
     expect(call[0][2]?.args).toEqual(expect.arrayContaining([
-      '-vaapi_device', '/dev/dri/renderD128', '-vf', 'format=nv12,hwupload', '-c:v', 'h264_vaapi', '-qp', '18'
+      '-vaapi_device', '/dev/dri/renderD128', '-vf', SDR_RGB_TO_NV12_FILTER, '-c:v', 'h264_vaapi', '-qp', '18', ...SDR_BT709_COLOR_TAGS
     ]))
     expect(call[3]).toMatchObject({ phase: 'encoding', encodingHardwareLabel: 'dGPU' })
   })

@@ -5,7 +5,7 @@ import { promisify } from 'node:util'
 import type { ExportRequest, ProjectCanvas } from '../types'
 import { ffmpegPath, hardwareFfmpegCandidates } from './binaries'
 import { exportBitrateTarget, muxVideoAudioArgs, youtubeH264BitrateBps } from './export-bitrate'
-import { hardwareLabelForRenderNode, vaapiCodecOutput, vaapiCodecs, vaapiProbeArgs } from './export-encoder'
+import { hardwareLabelForRenderNode, SDR_BT709_COLOR_TAGS, SDR_RGB_TO_NV12_FILTER, vaapiCodecOutput, vaapiCodecs, vaapiProbeArgs } from './export-encoder'
 import { runFacePipeline, type FaceCommand } from './face-process'
 import { jobs } from './jobs'
 import { prepareFfmpegArguments } from './ffmpeg-arguments'
@@ -21,6 +21,54 @@ interface ExportFilter {
 const pkexecPath = '/usr/bin/pkexec'
 const bashPath = '/bin/bash'
 const combinedPipelineScript = 'count=$1; shift; detector=("${@:1:count}"); shift "$count"; "${detector[@]}" | "$@"'
+const spanObuScript = [
+  'cancel_file=$1; shift',
+  '[[ -e "$cancel_file" ]] && exit 130',
+  'probe_count=$1; shift',
+  'probe=("${@:1:probe_count}"); shift "$probe_count"',
+  'wait_span() {',
+  '  local pid=$1 mode=$2',
+  '  local waited=0',
+  '  while kill -0 "$pid" 2>/dev/null; do',
+  '    if [[ -e "$cancel_file" ]]; then',
+  '      if [[ "$mode" == "vaapi" ]]; then',
+  '        kill -TERM "$pid" 2>/dev/null || true',
+  '      else',
+  '        waited=$((waited + 1))',
+  '        if (( waited >= 100 )); then pkill -TERM -P "$pid" 2>/dev/null || true; kill -TERM "$pid" 2>/dev/null || true; fi',
+  '      fi',
+  '    fi',
+  '    sleep 0.05',
+  '  done',
+  '  wait "$pid"',
+  '  local rc=$?',
+  '  [[ -e "$cancel_file" ]] && return 130',
+  '  return $rc',
+  '}',
+  '"${probe[@]}" </dev/null >/dev/null 2>/dev/null &',
+  'wait_span $! vaapi || { rc=$?; [[ $rc -eq 130 ]] && exit 130; exit 1; }',
+  '[[ -e "$cancel_file" ]] && exit 130',
+  'echo "otc-upscale: starting" >&2',
+  'span_count=$1; shift',
+  'for ((i=0; i<span_count; i++)); do',
+  '  [[ -e "$cancel_file" ]] && exit 130',
+  '  kind=$1; shift',
+  '  if [[ "$kind" == "vaapi" ]]; then',
+  '    c1=$1; shift; cmd1=("${@:1:c1}"); shift "$c1"',
+  '    "${cmd1[@]}" &',
+  '    wait_span $! vaapi || exit $?',
+  '  else',
+  '    c1=$1; shift; cmd1=("${@:1:c1}"); shift "$c1"',
+  '    c2=$1; shift; cmd2=("${@:1:c2}"); shift "$c2"',
+  '    c3=$1; shift; cmd3=("${@:1:c3}"); shift "$c3"',
+  '    ( "${cmd1[@]}" | "${cmd2[@]}" | "${cmd3[@]}" ) &',
+  '    wait_span $! ai || exit $?',
+  '  fi',
+  'done'
+].join('\n')
+
+const MAX_PRIVILEGED_SPAN_ARGS = 2048
+const MAX_PRIVILEGED_SPAN_BYTES = 256 * 1024
 const encoderProbeScript = [
   'candidate_count=$1',
   'shift',
@@ -72,13 +120,15 @@ export function privilegedVideoEncoderCommand(
 ): FaceCommand {
   const targetBps = h264TargetBps ?? youtubeH264BitrateBps(canvas)
   // Face and AI workers emit RGB24; ordinary export opts into NV12 below.
+  const uploadFilter = pixelFormat === 'rgb24' ? SDR_RGB_TO_NV12_FILTER : 'format=nv12,hwupload'
+  const colorTags = pixelFormat === 'rgb24' ? SDR_BT709_COLOR_TAGS : []
   const candidateArgs = vaapiCodecs.flatMap((codec) => {
     const probe = [hardwareExecutable, ...vaapiProbeArgs(renderNode, codec)]
     const stream = [
       hardwareExecutable, '-hide_banner', '-loglevel', 'error', '-filter_threads', '4', '-threads', '4',
       '-vaapi_device', renderNode,
       '-f', 'rawvideo', '-pixel_format', pixelFormat, '-video_size', `${canvas.width}x${canvas.height}`, '-framerate', String(canvas.fps),
-      '-i', 'pipe:0', '-an', '-vf', 'format=nv12,hwupload', ...vaapiCodecOutput(codec, targetBps),
+      '-i', 'pipe:0', '-an', '-vf', uploadFilter, ...vaapiCodecOutput(codec, targetBps), ...colorTags,
       ...(frames === undefined ? ['-t', String(duration)] : ['-frames:v', String(frames)]), '-f', 'nut', 'pipe:1'
     ]
     return [String(probe.length), ...probe, String(stream.length), ...stream]
@@ -123,6 +173,51 @@ export function nutVideoRemuxCommand(output: string, executable = ffmpegPath()):
   ] }
 }
 
+/** Remux a continuous raw AV1 OBU stream from stdout as the calling user. */
+export function obuVideoRemuxCommand(fps: number, output: string, executable = ffmpegPath()): FaceCommand {
+  return { executable, args: [
+    '-hide_banner', '-y', '-fflags', '+genpts', '-r', String(fps), '-f', 'obu', '-i', 'pipe:0',
+    '-c:v', 'copy', '-an', '-progress', 'pipe:1', '-nostats', output
+  ] }
+}
+
+export type PrivilegedSpanEntry =
+  | { kind: 'vaapi'; command: string[] }
+  | { kind: 'ai'; decoder: string[]; worker: string[]; encoder: string[] }
+
+/** Runs mixed VAAPI and AI spans under one pkexec prompt, streaming raw AV1 OBUs to stdout. */
+export function privilegedSpanObuCommand(
+  renderNode: string,
+  hardwareExecutable: string,
+  spans: readonly PrivilegedSpanEntry[],
+  cancelFile = ''
+): FaceCommand {
+  const probe = [hardwareExecutable, ...vaapiProbeArgs(renderNode, 'av1_vaapi')]
+  const payload: string[] = [cancelFile, String(probe.length), ...probe, String(spans.length)]
+  for (const span of spans) {
+    if (span.kind === 'vaapi') {
+      payload.push('vaapi', String(span.command.length), ...span.command)
+    } else {
+      payload.push(
+        'ai',
+        String(span.decoder.length), ...span.decoder,
+        String(span.worker.length), ...span.worker,
+        String(span.encoder.length), ...span.encoder
+      )
+    }
+  }
+  const bytes = payload.reduce((sum, item) => sum + Buffer.byteLength(item, 'utf8') + 1, 0)
+  if (payload.length > MAX_PRIVILEGED_SPAN_ARGS || bytes > MAX_PRIVILEGED_SPAN_BYTES) {
+    throw new Error('Privileged span command exceeds inline argument limits')
+  }
+  return {
+    executable: pkexecPath,
+    args: ['--disable-internal-agent', bashPath, '-o', 'pipefail', '-c', spanObuScript, '--', ...payload],
+    elevated: true,
+    workerStatus: true
+  }
+}
+
 function privilegedPipelineCommands(
   request: ExportRequest,
   inputArgs: string[],
@@ -148,6 +243,13 @@ function privilegedPipelineCommands(
   ]
 }
 
+/**
+ * The graph goes to the selected stream on stdin, not in argv: dense captions make it larger than one argv string may
+ * be. It must not become a -filter_complex_script file either: root would then read instructions from a file in the
+ * user's job directory, which any process of the user could rewrite between the prompt and the read (a graph can read
+ * root-only files into the video). The pipe is open only to this process. The probes read /dev/null, so the stream that
+ * runs gets every byte.
+ */
 export function privilegedHybridVaapiCommand(
   canvas: Pick<ProjectCanvas, 'fps'>,
   inputArgs: string[],
@@ -162,7 +264,7 @@ export function privilegedHybridVaapiCommand(
     const stream = [
       hardwareExecutable, '-hide_banner', '-loglevel', 'error', '-filter_threads', '4', '-threads', '4',
       '-init_hw_device', `vaapi=enc:${renderNode}`, '-filter_hw_device', 'enc',
-      ...inputArgs, '-filter_complex_threads', '4', '-filter_complex', filter.graph,
+      ...inputArgs, '-nostdin', '-filter_complex_threads', '4', '-filter_complex_script', 'pipe:0',
       '-map', `[${filter.videoLabel}]`, '-an', '-r:v', String(canvas.fps), '-fps_mode:v', 'cfr',
       ...vaapiCodecOutput(codec, bitrateTarget), '-t', String(duration), '-f', 'nut', 'pipe:1'
     ]
@@ -171,7 +273,8 @@ export function privilegedHybridVaapiCommand(
   return {
     executable: pkexecPath,
     args: ['--disable-internal-agent', bashPath, '-o', 'pipefail', '-c', encoderProbeScript, '--', String(vaapiCodecs.length), ...candidateArgs],
-    elevated: true
+    elevated: true,
+    input: filter.graph
   }
 }
 
@@ -187,9 +290,6 @@ export async function encodeWithPrivilegedHybridGpu(
   jobId: string,
   renderNode: string
 ): Promise<void> {
-  if (Buffer.byteLength(hybridFilter.graph, 'utf8') >= 32 * 1024) {
-    throw new Error('Hybrid privileged filter graph exceeds inline argument limit')
-  }
   const executable = await vaapiFfmpegPath()
   const audio = join(directory, 'gpu-audio.m4a')
   const video = join(directory, 'gpu-video.mp4')
@@ -213,9 +313,10 @@ export async function encodeWithPrivilegedHybridGpu(
     )
     const audioArgs = await prepareFfmpegArguments([
       ...audioInputArgs, '-y', '-filter_complex_threads', '4', '-filter_complex', audioFilter.graph,
-      '-map', `[${audioFilter.audioLabel}]`, '-t', String(duration), '-vn', '-c:a', 'aac', '-b:a', '256k', audio
+      '-map', `[${audioFilter.audioLabel}]`, '-t', String(duration), '-vn', '-c:a', 'aac', '-b:a', '256k',
+      '-progress', 'pipe:1', '-nostats', audio
     ], directory)
-    await jobs.run(ffmpegPath(), audioArgs, 'export', duration, jobId, '', { phase: 'finalizing', announce: false })
+    await jobs.run(ffmpegPath(), audioArgs, 'export', duration, jobId, '', { phase: 'finalizing', announce: false, suppressTerminal: true })
     await jobs.run(
       ffmpegPath(), muxVideoAudioArgs(video, audio, output),
       'export', duration, jobId, '', { phase: 'finalizing', announce: false }

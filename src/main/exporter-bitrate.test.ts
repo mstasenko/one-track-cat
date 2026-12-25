@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ExportRequest, TransitionEffect } from '../types'
+import { alleyEffects } from '../alley-transitions'
 import { creativeTransitionFilters } from '../creative-transitions'
 
 const fsMocks = vi.hoisted(() => ({
@@ -139,8 +140,8 @@ describe('FFmpeg xfade support for creative Insert video transitions', () => {
   })
 
   it.each([
-    'glitch', 'cyberglitch', 'cyberscan', 'holowipe', 'datamosh', 'matrix', 'pullout', 'vortex', 'ripple', 'shockwave', 'hexshatter',
-    'nyancat', 'catlaser', 'catclaw', 'cateye', 'catpaw', 'cathead', 'catpounce'
+    'glitch', 'cyberglitch', 'cyberscan', 'holowipe', 'datamosh', 'coderain', 'pullout', 'vortex', 'ripple', 'shockwave', 'hexshatter',
+    'rainbowtrail', 'catlaser', 'catclaw', 'cateye', 'catpaw', 'cathead', 'catpounce', ...alleyEffects
   ] as const)('renders custom creative/shader transition %s end-to-end in FFmpeg', (effect) => {
     const steps = creativeTransitionFilters(effect, '[a]', '[b]', 'out', 'in', '[mixed]', 10, 0.3, 64, 36)
     expect(steps).not.toBeNull()
@@ -170,21 +171,21 @@ describe('FFmpeg xfade support for creative Insert video transitions', () => {
     expect(graph).toContain('[vmixed1]')
   })
 
-  it('reveals nyancat left-to-right behind the flying cat and warps chroma with luma on vortex', () => {
-    const nyanSteps = creativeTransitionFilters('nyancat', '[a]', '[b]', 'out', 'in', '[mixed]', 10, 0.4, 64, 36)
-    const nyanRaw = execFileSync(ffmpeg, [
+  it('reveals rainbowtrail left-to-right behind the flying cat and warps chroma with luma on vortex', () => {
+    const rainbowSteps = creativeTransitionFilters('rainbowtrail', '[a]', '[b]', 'out', 'in', '[mixed]', 10, 0.4, 64, 36)
+    const rainbowRaw = execFileSync(ffmpeg, [
       '-hide_banner', '-loglevel', 'error',
       '-f', 'lavfi', '-i', 'color=c=red:s=64x36:r=10:d=0.4',
       '-f', 'lavfi', '-i', 'color=c=blue:s=64x36:r=10:d=0.4',
-      '-filter_complex', ['[0:v]format=yuv420p[a]', '[1:v]format=yuv420p[b]', ...(nyanSteps ?? []), '[mixed]format=rgb24[out]'].join(';'),
+      '-filter_complex', ['[0:v]format=yuv420p[a]', '[1:v]format=yuv420p[b]', ...(rainbowSteps ?? []), '[mixed]format=rgb24[out]'].join(';'),
       '-map', '[out]', '-f', 'rawvideo', 'pipe:1'
     ])
     // On frame 2 (mid-flight, y=1 top edge clear of rainbow), left corner is already blue while right corner stays red.
     const frame2 = 2 * 64 * 36 * 3
     const leftPixel = frame2 + (1 * 64 + 2) * 3
     const rightPixel = frame2 + (1 * 64 + 61) * 3
-    expect(nyanRaw[leftPixel + 2] ?? 0).toBeGreaterThan((nyanRaw[leftPixel] ?? 0) + 100)
-    expect(nyanRaw[rightPixel] ?? 0).toBeGreaterThan((nyanRaw[rightPixel + 2] ?? 0) + 100)
+    expect(rainbowRaw[leftPixel + 2] ?? 0).toBeGreaterThan((rainbowRaw[leftPixel] ?? 0) + 100)
+    expect(rainbowRaw[rightPixel] ?? 0).toBeGreaterThan((rainbowRaw[rightPixel + 2] ?? 0) + 100)
 
     // Vortex displacement maps warp U/V chroma planes alongside Y luma (never hardcoded cb=128:cr=128).
     const vortexSteps = creativeTransitionFilters('vortex', '[a]', '[b]', 'out', 'in', '[mixed]', 10, 0.4, 64, 36) ?? []
@@ -193,8 +194,8 @@ describe('FFmpeg xfade support for creative Insert video transitions', () => {
   })
 
   it.each([
-    ['nyancat', 'in'],
-    ['matrix', 'out'],
+    ['rainbowtrail', 'in'],
+    ['coderain', 'out'],
     ['wipeleft', 'out'],
     ['spin', 'in']
   ] as const)('exports black-screen video range transition %s (%s) cleanly in FFmpeg', (effect, direction) => {

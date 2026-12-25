@@ -1,9 +1,13 @@
 import { rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { effectFrames } from '../frame-grid'
 import type { ExportRequest, FaceBlurEffect, HardwareLabel } from '../types'
 import { ffmpegPath } from './binaries'
 import { exportBitrateTarget, muxVideoAudioArgs, withExportBitrate } from './export-bitrate'
-import { exportEncoders, hardwareLabelForRenderNode, softwareEncoder, type ExportEncoder } from './export-encoder'
+import {
+  exportEncoders, hardwareLabelForRenderNode, SDR_BT709_COLOR_TAGS, SDR_RGB_TO_BT709_SCALE, SDR_RGB_TO_NV12_FILTER, softwareEncoder,
+  type ExportEncoder
+} from './export-encoder'
 import { requireFacePack } from './face-pack'
 import { ensureFaceModels } from './face-models'
 import { FaceAuthorizationError, runFacePipeline, type FaceCommand, type FacePipelineCommands, type FacePipelineOptions } from './face-process'
@@ -14,12 +18,23 @@ import { nutVideoRemuxCommand, privilegedFacePipelineCommand, privilegedVideoEnc
 import { jobs } from './jobs'
 import { prepareFfmpegArguments } from './ffmpeg-arguments'
 
-export function faceEffectRows(effects: FaceBlurEffect[]): string {
+// Effect times on the worker's own clock in whole frames: its stream starts at frameOffset (a range preview's first
+// frame), and its test start <= n / fps < end maps frame / fps back to exactly that frame, so a range masks the frames an
+// export masks and the detection cache records. The worker rejects a row without a frame or one that starts before the
+// previous row ends, so a row starts at the previous end: the earlier effect keeps a shared frame, as the worker would.
+export function faceEffectRows(effects: FaceBlurEffect[], fps: number, frameOffset = 0): string {
   const styles = { pixelate: 0, blur: 1, mask: 2 }
-  return effects.map((effect) => [
-    effect.start, effect.start + effect.duration, effect.sensitivity,
-    effect.detail === 'small' ? 1 : 0, effect.holdSeconds, effect.strength, styles[effect.style]
-  ].join('\t')).join('\n') + '\n'
+  let previousEnd = frameOffset
+  return effects.flatMap((effect) => {
+    const [first, end] = effectFrames(effect, fps)
+    const from = Math.max(first, previousEnd)
+    if (end <= from) return []
+    previousEnd = end
+    return [[
+      (from - frameOffset) / fps, (end - frameOffset) / fps, effect.sensitivity,
+      effect.detail === 'small' ? 1 : 0, effect.holdSeconds, effect.strength, styles[effect.style]
+    ].join('\t')]
+  }).join('\n') + '\n'
 }
 
 export interface FaceDetectionContext {
@@ -71,7 +86,7 @@ export function rawVideoEncoderCommand(
   return {
     executable: encoder.executable,
     args: [
-      ...encoder.input, '-hide_banner', '-y', '-f', 'rawvideo', '-pixel_format', 'rgb24', '-video_size', `${width}x${height}`,
+      ...encoder.input, '-hide_banner', '-y', '-filter_threads', '4', '-f', 'rawvideo', '-pixel_format', 'rgb24', '-video_size', `${width}x${height}`,
       '-framerate', String(fps), '-i', 'pipe:0', '-an',
       ...(frames === undefined ? ['-t', String(duration)] : ['-frames:v', String(frames)]),
       ...(encoder.rawVideoFilter ? ['-vf', encoder.rawVideoFilter] : []), ...encoder.output,
@@ -134,6 +149,16 @@ function isCancellation(error: unknown): boolean {
   return error instanceof Error && error.message === 'Job cancelled'
 }
 
+// Raw RGB from the face or upscale worker into any encoder gets the BT.709 limited-range conversion and tags of the
+// privileged route, so a project exports in the same colours with and without face blur or smoothing, on restricted and
+// open render nodes and on x264. The software writer takes the scale in its output arguments: rawVideoFilter marks a
+// hardware encoder.
+export function rawRgbVideoEncoder(encoder: ExportEncoder): ExportEncoder {
+  return encoder.rawVideoFilter
+    ? { ...encoder, rawVideoFilter: SDR_RGB_TO_NV12_FILTER, output: [...encoder.output, ...SDR_BT709_COLOR_TAGS] }
+    : { ...encoder, output: ['-vf', SDR_RGB_TO_BT709_SCALE, ...encoder.output, ...SDR_BT709_COLOR_TAGS] }
+}
+
 function isHardwareEncoder(encoder: ExportEncoder): boolean {
   return encoder.rawVideoFilter !== undefined
 }
@@ -151,13 +176,13 @@ export async function encodeWithFaces(
   const pack = await requireFacePack()
   await ensureFaceModels(pack, jobId)
   const cacheRequest = context?.sourceRequest ?? request
-  const cacheFrameOffset = context?.frameOffset ?? 0
-  let cache = await prepareFaceDetectionCache(cacheRequest, cacheFrameOffset)
+  const frameOffset = context?.frameOffset ?? 0
+  let cache = await prepareFaceDetectionCache(cacheRequest, frameOffset)
   const effects = join(directory, 'faces.tsv')
   const video = join(directory, 'masked.mp4')
   const audio = join(directory, 'audio.m4a')
   try {
-    await writeFile(effects, faceEffectRows(request.faceBlurs ?? []))
+    await writeFile(effects, faceEffectRows(request.faceBlurs ?? [], request.canvas.fps, frameOffset))
     // Composite once, detect every final frame, then encode once. Audio is muxed back without re-encoding.
     // Face encoding reuses ordinary-export encoder settings so quality and thread bounds stay aligned.
     const preparationEnd = context && Number.isFinite(request.canvas.fps) && request.canvas.fps > 0
@@ -175,13 +200,13 @@ export async function encodeWithFaces(
     const refreshCacheForRetry = async (): Promise<void> => {
       // A failed encoder does not invalidate completed detection rows. Freeze
       // them as the next attempt's input; this function retains cleanup ownership.
-      await cache.commit()
+      await cache.commit('retry')
       await cache.cleanup()
-      cache = await prepareFaceDetectionCache(cacheRequest, cacheFrameOffset)
+      cache = await prepareFaceDetectionCache(cacheRequest, frameOffset)
     }
     const bitrateTarget = exportBitrateTarget(request)
     const runAttempt = async (candidate: ExportEncoder, forceCpu: boolean, message?: string): Promise<void> => {
-      const encoder = withExportBitrate(candidate, bitrateTarget)
+      const encoder = rawRgbVideoEncoder(withExportBitrate(candidate, bitrateTarget))
       const worker = await workerForAttempt(forceCpu)
       await rm(video, { force: true })
       const commands = pipelineCommands(request, inputArgs, filter, duration, audio, video, worker, encoder)

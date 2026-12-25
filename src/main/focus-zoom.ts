@@ -6,6 +6,7 @@ import {
 } from '../focus-zoom'
 import { timelineDuration } from '../segment-time'
 import type { ExportRequest, FocusZoomEffect } from '../types'
+import { VAAPI_READBACK } from './vaapi-window'
 
 function seconds(value: number): string {
   return Math.max(0, value).toFixed(6)
@@ -14,6 +15,11 @@ function seconds(value: number): string {
 /** Escape commas inside an FFmpeg expression argument. */
 function expression(value: string): string {
   return value.replaceAll(',', '\\,')
+}
+
+/** On the hybrid VAAPI graph only the zoomed frames visit the CPU; split, trim and concat work on hardware frames. */
+function onCpu(chain: string, vaapi: boolean): string {
+  return vaapi ? `${VAAPI_READBACK},${chain},format=nv12,hwupload` : chain
 }
 
 function focusZoomExpression(effects: readonly FocusZoomEffect[], fps: number, timeOffset = 0): { zoom: string; x: string; y: string } | null {
@@ -62,7 +68,7 @@ function mergeZoomIntervals(effects: readonly FocusZoomEffect[], totalFrames: nu
 }
 
 function addSparseFocusZoomFilters(
-  filters: string[], input: string, effects: readonly FocusZoomEffect[], request: ExportRequest
+  filters: string[], input: string, effects: readonly FocusZoomEffect[], request: ExportRequest, vaapi: boolean
 ): string {
   const { width, height, fps } = request.canvas
   const totalDuration = timelineDuration(request.segments)
@@ -73,7 +79,7 @@ function addSparseFocusZoomFilters(
   if (intervals.length === 1 && first?.startFrame === 0 && first.endFrame >= totalFrames) {
     const expr = focusZoomExpression(first.effects, fps)
     if (!expr) return input
-    filters.push(`[${input}]zoompan=z='${expr.zoom}':x='${expr.x}':y='${expr.y}':d=1:s=${width}x${height}:fps=${fps}[camera]`)
+    filters.push(`[${input}]${onCpu(`zoompan=z='${expr.zoom}':x='${expr.x}':y='${expr.y}':d=1:s=${width}x${height}:fps=${fps}`, vaapi)}[camera]`)
     return 'camera'
   }
   const pieces: { startFrame: number; endFrame?: number; effects?: FocusZoomEffect[] }[] = []
@@ -100,7 +106,8 @@ function addSparseFocusZoomFilters(
       filters.push(`[zsplit${i}]${trim},setpts=PTS-STARTPTS,settb=AVTB${out}`)
       return out
     }
-    filters.push(`[zsplit${i}]${trim},setpts=PTS-STARTPTS,zoompan=z='${expr.zoom}':x='${expr.x}':y='${expr.y}':d=1:s=${width}x${height}:fps=${fps},setpts=PTS-STARTPTS,settb=AVTB${out}`)
+    const zoom = onCpu(`zoompan=z='${expr.zoom}':x='${expr.x}':y='${expr.y}':d=1:s=${width}x${height}:fps=${fps}`, vaapi)
+    filters.push(`[zsplit${i}]${trim},setpts=PTS-STARTPTS,${zoom},setpts=PTS-STARTPTS,settb=AVTB${out}`)
     return out
   })
   filters.push(`${concatLabels.join('')}concat=n=${pieces.length}:v=1:a=0[camera]`)
@@ -116,7 +123,7 @@ function focusZoomOpacityExpression(effect: Pick<FocusZoomEffect, 'start' | 'dur
   return `if(${active},${easedIn}*(1-${easedOut}),0)`
 }
 
-function circleRingFilter(effect: FocusZoomEffect, request: ExportRequest, index: number): {
+function circleRingFilter(effect: FocusZoomEffect, request: ExportRequest): {
   ring: string
   x: number
   y: number
@@ -154,29 +161,37 @@ function circleRingFilter(effect: FocusZoomEffect, request: ExportRequest, index
   const geq = `format=rgba,geq=r='${expression(red)}':g='0':b='0':a='${expression(ringAlpha)}'`
   const ringDuration = seconds(effect.duration)
   return {
-    ring: `color=c=black@0.0:s=${size}x${size}:r=${request.canvas.fps}:d=${ringDuration},setpts=PTS+${seconds(effect.start)}/TB,${geq}[focusRing${index}]`,
+    ring: `color=c=black@0.0:s=${size}x${size}:r=${request.canvas.fps}:d=${ringDuration},setpts=PTS+${seconds(effect.start)}/TB,${geq}`,
     x,
     y
   }
 }
 
-function addCircleFocusZoomFilter(filters: string[], inputLabel: string, effect: FocusZoomEffect, request: ExportRequest, index: number): string {
-  const ring = circleRingFilter(effect, request, index)
+function addCircleFocusZoomFilter(
+  filters: string[], inputLabel: string, effect: FocusZoomEffect, request: ExportRequest, index: number, vaapi: boolean
+): string {
+  const ring = circleRingFilter(effect, request)
   const output = `focusCircle${index}`
+  if (vaapi) {
+    // The ring stream exists only while the effect runs; overlay_vaapi passes the other frames through.
+    filters.push(`${ring.ring},hwupload[focusRing${index}]`,
+      `[${inputLabel}][focusRing${index}]overlay_vaapi=x=${ring.x}:y=${ring.y}:eof_action=pass:repeatlast=0[${output}]`)
+    return output
+  }
   const enable = expression(`between(t,${seconds(effect.start)},${seconds(effect.start + effect.duration)})`)
   filters.push(
-    ring.ring,
+    `${ring.ring}[focusRing${index}]`,
     `[${inputLabel}][focusRing${index}]overlay=x=${ring.x}:y=${ring.y}:eof_action=pass:repeatlast=1:format=rgb:enable='${enable}'[${output}]`
   )
   return output
 }
 
-export function addFocusZoomFilters(filters: string[], request: ExportRequest, input = 'basev'): string {
+export function addFocusZoomFilters(filters: string[], request: ExportRequest, input = 'basev', vaapi = false): string {
   const frameEffects = (request.focusZooms ?? []).filter((effect) => effect.mode !== 'circle')
-  let current = frameEffects.length > 0 ? addSparseFocusZoomFilters(filters, input, frameEffects, request) : input
+  let current = frameEffects.length > 0 ? addSparseFocusZoomFilters(filters, input, frameEffects, request, vaapi) : input
   for (const [index, effect] of (request.focusZooms ?? []).entries()) {
     if (effect.mode !== 'circle') continue
-    current = addCircleFocusZoomFilter(filters, current, effect, request, index)
+    current = addCircleFocusZoomFilter(filters, current, effect, request, index, vaapi)
   }
   return current
 }

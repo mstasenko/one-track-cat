@@ -1,15 +1,18 @@
+import { createHash } from 'node:crypto'
+import { Readable } from 'node:stream'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ExportRequest } from '../types'
 
-const mocks = vi.hoisted(() => ({ requireFacePack: vi.fn(), jobsRun: vi.fn(), userData: '' }))
+const mocks = vi.hoisted(() => ({ requireFacePack: vi.fn(), jobsRun: vi.fn(), userData: '', ffmpeg: '' }))
 vi.mock('electron', () => ({ app: { getPath: () => mocks.userData } }))
 vi.mock('./face-pack', () => ({ requireFacePack: mocks.requireFacePack }))
-vi.mock('./binaries', () => ({ ffmpegPath: () => '/mock/ffmpeg' }))
+vi.mock('./binaries', () => ({ ffmpegPath: () => mocks.ffmpeg }))
 vi.mock('./jobs', () => ({ jobs: { run: mocks.jobsRun } }))
 
+import { clearFaceDetectionCache, prepareFaceDetectionCache } from './face-detection-cache'
 import {
   clearFacePreview,
   loadFacePreview,
@@ -32,7 +35,8 @@ beforeEach(async () => {
   source = join(directory, 'source.mp4')
   overlay = join(directory, 'overlay.png')
   preview = join(directory, 'preview.mp4')
-  for (const path of [source, overlay, preview]) await writeFile(path, `${path}\n`)
+  mocks.ffmpeg = join(directory, 'ffmpeg')
+  for (const path of [source, overlay, preview, mocks.ffmpeg]) await writeFile(path, `${path}\n`)
   const pack = {
     executable: join(directory, 'otc-face-blur'),
     model: join(directory, 'model.xml')
@@ -54,10 +58,12 @@ beforeEach(async () => {
     faceBlurs: [{ id: 'face', start: 0, duration: 1, sensitivity: 0.7, detail: 'small', holdSeconds: 0, strength: 1, style: 'blur' }]
   } as unknown as ExportRequest
   clearFacePreview()
+  clearFaceDetectionCache()
 })
 
 afterEach(async () => {
   clearFacePreview()
+  clearFaceDetectionCache()
   await rm(directory, { recursive: true, force: true })
 })
 
@@ -93,13 +99,13 @@ describe('completed face preview cache', () => {
     expect(sidecar.version).toBe(1)
     expect(sidecar.key).toBe(key)
     expect(sidecar.range).toEqual([1, 2])
-    expect(sidecar.encodingPolicy).toBe(4)
+    expect(sidecar.encodingPolicy).toBe(5)
     clearFacePreview()
 
     vi.resetModules()
     const freshCache = await import('./face-preview-cache')
     await expect(freshCache.loadFacePreview(key, output)).resolves.toEqual(expect.objectContaining({
-      key, range: [1, 2], encodingPolicy: 4
+      key, range: [1, 2], encodingPolicy: 5
     }))
   })
 
@@ -149,7 +155,7 @@ describe('completed face preview cache', () => {
     vi.resetModules()
     const freshCache = await import('./face-preview-cache')
     await expect(freshCache.loadFacePreviewRange(key, output)).resolves.toEqual(expect.objectContaining({
-      key, range: [0, 1], encodingPolicy: 4
+      key, range: [0, 1], encodingPolicy: 5
     }))
   })
 
@@ -174,7 +180,66 @@ describe('completed face preview cache', () => {
     expect(mocks.jobsRun).toHaveBeenCalledTimes(1)
   })
 
-  it.each([undefined, 1, 3] as const)('loads an old persisted preview for restore but does not reuse it for export (%s)', async (legacyPolicy) => {
+  it('neither restores nor reuses a preview written before the freeze-frame seek fix (ce6d974 key)', async () => {
+    const output = join(directory, 'face-preview', 'preview.mp4')
+    await mkdir(join(directory, 'face-preview'), { recursive: true })
+    await writeFile(output, 'ce6d974-preview')
+    const fullRequest = { ...request, segments: [{ id: 'freeze', kind: 'freeze', sourceId: 'source', sourceTime: 2, duration: 2 }] } as ExportRequest
+    // ce6d974 hashed the request without outputPath and the sorted input stamps, with no producer revision.
+    const inputs = [source, overlay, ...['manifest.json', 'model.xml', 'model.bin', 'otc-face-blur', 'otc-face-blur.bin'].map((name) => join(directory, name))]
+    const stamps = await Promise.all(inputs.sort().map(async (path) => {
+      const { size, mtimeMs, ctimeMs, ino, dev } = await stat(path)
+      return { path, stamp: { size, mtimeMs, ctimeMs, ino, dev } }
+    }))
+    const oldKey = createHash('sha256').update(JSON.stringify({ ...fullRequest, outputPath: undefined })).update(JSON.stringify(stamps)).digest('hex')
+    await rememberFacePreview(oldKey, output, [0, 2])
+    clearFacePreview()
+    await expect(loadFacePreview(oldKey, output)).resolves.toEqual(expect.objectContaining({ key: oldKey, range: [0, 2] }))
+    clearFacePreview()
+    const key = await snapshotFacePreview(fullRequest)
+    expect(key).not.toBe(oldKey)
+    await expect(loadFacePreview(key ?? '', output)).resolves.toBeUndefined()
+    await expect(tryReuseFacePreview(fullRequest, join(directory, 'output.mp4'), 'old-revision', 2)).resolves.toBe(false)
+    expect(mocks.jobsRun).not.toHaveBeenCalled()
+  })
+
+  it('keys a request by the runner joins it drew, not by the per-job scratch files they were drawn into', async () => {
+    const drawn = (job: string): ExportRequest => ({ ...request, renderedTransitions: [{ segmentId: 'b', path: join(directory, job, 'transition-1.mkv') }] })
+    const key = await snapshotFacePreview(drawn('job-1'))
+    expect(key).toBeTruthy()
+    expect(await snapshotFacePreview(drawn('job-2'))).toBe(key)
+    // A range preview that skips the join draws the fallback fade where the export draws the runner effect.
+    expect(await snapshotFacePreview(request)).not.toBe(key)
+  })
+
+  it('reuses detections across exports and keeps the complete record when a later attempt fails part way', async () => {
+    const drawn = (job: string): ExportRequest => ({
+      ...request,
+      segments: [
+        { id: 'a', sourceId: 'source', sourceStart: 0, sourceEnd: 0.5 },
+        { id: 'b', sourceId: 'source', sourceStart: 0.5, sourceEnd: 1, transition: { effect: 'blinds', duration: 0.2 } }
+      ],
+      renderedTransitions: [{ segmentId: 'b', path: join(directory, `.otc-export-${job}`, 'transition-1.mkv') }]
+    })
+    const rows = (count: number): string[] => Array.from({ length: count }, (_, frame) => `RCFACE1 ${frame} 0\n`)
+    const first = await prepareFaceDetectionCache(drawn('job-1'), 0)
+    await first.onWorkerStderr?.(Readable.from(rows(30)))
+    await first.commit()
+    await first.cleanup()
+
+    const second = await prepareFaceDetectionCache(drawn('job-2'), 0)
+    expect(second.workerArgs[0]).toBe('--detections-cache')
+    expect(second.hasCompleteDetections).toBe(true)
+    await second.onWorkerStderr?.(Readable.from(rows(5)))
+    await second.commit('retry')
+    await second.cleanup()
+
+    const third = await prepareFaceDetectionCache(drawn('job-3'), 0)
+    expect(third.hasCompleteDetections).toBe(true)
+    await third.cleanup()
+  })
+
+  it.each([undefined, 1, 3, 4] as const)('loads an old persisted preview for restore but does not reuse it for export (%s)', async (legacyPolicy) => {
     const output = join(directory, 'face-preview', 'preview.mp4')
     const metadata = join(directory, 'face-preview', 'preview.json')
     await mkdir(join(directory, 'face-preview'), { recursive: true })
@@ -224,7 +289,7 @@ describe('completed face preview cache', () => {
     await rememberFacePreview(key, preview)
     await expect(tryReuseFacePreview(request, join(directory, 'output.mp4'), 'reuse', 1)).resolves.toBe(true)
     expect(mocks.jobsRun).toHaveBeenCalledWith(
-      '/mock/ffmpeg', expect.arrayContaining([
+      mocks.ffmpeg, expect.arrayContaining([
         '-i', preview, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy',
         '-map_metadata:g', '-1', '-map_metadata:s', '-1', '-map_chapters', '-1'
       ]),

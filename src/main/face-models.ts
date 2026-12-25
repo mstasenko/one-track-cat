@@ -1,7 +1,6 @@
-import { statfs } from 'node:fs/promises'
 import { dirname } from 'node:path'
-import { downloadModelManifest, missingModelArtifactBytes, modelManifestArtifacts, readModelManifest,
-  type ModelArtifactDownloader } from './model-download'
+import { readModelManifest, type ModelArtifactDownloader } from './model-download'
+import { installModelManifest } from './model-install'
 import type { FacePack } from './face-pack'
 import { runFacePreparation } from './face-process'
 import { ensurePrivateModelDirectory } from './model-directory'
@@ -16,14 +15,12 @@ export async function ensureFaceModels(pack: FacePack, jobId: string, downloader
     for (const path of [dirname(directory), directory]) {
       await ensurePrivateModelDirectory(path, 'Face models need a private, owned directory')
     }
-    const manifest = await readModelManifest(catalog)
-    const missing = await missingModelArtifactBytes(modelManifestArtifacts(manifest, directory), signal)
-    if (missing) {
-      const disk = await statfs(directory, { bigint: true })
-      if (disk.bavail * disk.bsize < BigInt(missing + 32 * 1024 ** 2)) throw new Error('Not enough free space for face model download')
-    }
-    await downloadModelManifest(manifest, directory, signal, (value) => progress(
-      `${value.phase === 'verifying' ? 'Verifying' : 'Downloading'} face model: ${Math.floor(value.percent)}%`,
-      value.percent / 100, value.etaSeconds ?? undefined), downloader)
+    await installModelManifest(await readModelManifest(catalog), directory, signal, {
+      reserveBytes: 32 * 1024 ** 2,
+      spaceError: () => 'Not enough free space for face model download',
+      onProgress: (value) => progress(`${value.phase === 'verifying' ? 'Verifying' : 'Downloading'} face model: ${Math.floor(value.percent)}%`,
+        value.percent / 100, value.etaSeconds ?? undefined),
+      downloader
+    })
   })
 }

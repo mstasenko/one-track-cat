@@ -4,8 +4,18 @@ import { randomUUID } from 'node:crypto'
 import { BrowserWindow } from 'electron'
 import type { Readable } from 'node:stream'
 import type { HardwareLabel, JobKind, JobPhase, JobProgress } from '../types'
-import { estimateEtaSeconds, ffmpegProgress } from './progress'
+import { estimateEtaSeconds, ffmpegOutTime, ffmpegProgress } from './progress'
 import { ffmpegEnvironment } from './ffmpeg-environment'
+import { lineReader } from './line-reader'
+import { cancelLatches, throwIfLatchCancelled } from './cancel-latch'
+
+/**
+ * A job whose FFmpeg has not moved its output time for this long has stalled: FFmpeg 7.0.2 deadlocks in about one run
+ * of 1,500, and a hung FFmpeg goes on printing progress with a frozen time. A healthy run's longest gaps come before its
+ * first packet (seconds) and in the +faststart pass after its last one, which rewrites the whole file and prints
+ * nothing meanwhile: about 20 s per GB on a hard disk, so this covers an hour of 4K60 (27 GB at 60 Mbit/s).
+ */
+const FFMPEG_STALL_LIMIT_MS = 10 * 60_000
 
 interface ActiveJob {
   child: ChildProcessByStdio<null, Readable, Readable>
@@ -26,6 +36,12 @@ export interface JobRunOptions {
   hardwareLabel?: HardwareLabel
   /** Continue an already-announced job without resetting its progress UI. */
   announce?: boolean
+  /** Suppress terminal completed/failed events for intermediate sub-jobs. */
+  suppressTerminal?: boolean
+  /** Optional mapper translating local FFmpeg [0, 0.99] progress into global progress/ETA. */
+  mapProgress?: (fraction: number) => { progress: number; etaSeconds?: number } | null
+  /** Optional per-call stall timeout override (e.g. bounded size-based `+faststart` mux deadline). */
+  stallLimitMs?: number
 }
 
 function broadcast(progress: JobProgress): void {
@@ -38,25 +54,23 @@ function prefixedMessage(prefix: string, message: string): string {
   return prefix ? `${prefix}: ${message}` : message
 }
 
-function consumeProgress(buffer: string, chunk: string, context: JobContext, messagePrefix: string): string {
-  const lines = `${buffer}${chunk}`.split(/\r?\n/)
-  const remainder = lines.pop() ?? ''
-  for (const line of lines) {
-    const progress = ffmpegProgress(line, context.duration)
-    if (progress === null) continue
-    const etaSeconds = estimateEtaSeconds(progress, context.startedAt)
-    broadcast({
-      id: context.id,
-      kind: context.kind,
-      state: 'running',
-      progress,
-      message: prefixedMessage(messagePrefix, `${Math.round(progress * 100)}%`),
-      phase: context.phase,
-      ...(context.hardwareLabel === undefined ? {} : { hardwareLabel: context.hardwareLabel }),
-      ...(etaSeconds === undefined ? {} : { etaSeconds })
-    })
-  }
-  return remainder
+function reportProgress(line: string, context: JobContext, messagePrefix: string, mapProgress?: JobRunOptions['mapProgress']): void {
+  const raw = ffmpegProgress(line, context.duration)
+  if (raw === null) return
+  const mapped = mapProgress ? mapProgress(raw) : { progress: raw }
+  if (!mapped) return
+  const progress = mapped.progress
+  const etaSeconds = mapped.etaSeconds ?? estimateEtaSeconds(progress, context.startedAt)
+  broadcast({
+    id: context.id,
+    kind: context.kind,
+    state: 'running',
+    progress,
+    message: prefixedMessage(messagePrefix, `${Math.round(progress * 100)}%`),
+    phase: context.phase,
+    ...(context.hardwareLabel === undefined ? {} : { hardwareLabel: context.hardwareLabel }),
+    ...(etaSeconds === undefined ? {} : { etaSeconds })
+  })
 }
 
 function failureDetail(code: number | null, stderr: string): string {
@@ -68,6 +82,20 @@ export class JobManager {
   private readonly pending = new Set<Promise<void>>()
   private closed = false
   private shutdownPromise: Promise<void> | undefined
+
+  constructor(private readonly stallLimitMs = FFMPEG_STALL_LIMIT_MS) {}
+
+  registerCancelLatch(id: string, onCancel?: () => void): void {
+    cancelLatches.register(id, onCancel)
+  }
+
+  clearCancelLatch(id: string): void {
+    cancelLatches.clear(id)
+  }
+
+  isCancelled(id: string): boolean {
+    return cancelLatches.isCancelled(id)
+  }
 
   private requestCancellation(job: ActiveJob): void {
     if (job.cancelled) return
@@ -83,11 +111,11 @@ export class JobManager {
   }
 
   cancel(id: string): boolean {
+    const latched = cancelLatches.trigger(id)
     const job = this.active.get(id)
-    if (!job) return false
+    if (!job) return latched
     this.requestCancellation(job)
-    if (this.closed) return true
-    this.scheduleEscalation(id, job)
+    if (!this.closed) this.scheduleEscalation(id, job)
     return true
   }
 
@@ -106,6 +134,7 @@ export class JobManager {
     return this.shutdownPromise
   }
 
+  /** `args` must make FFmpeg report progress on stdout (`-progress pipe:1`): the stall limit is judged by it. */
   async run(
     executable: string,
     args: string[],
@@ -117,6 +146,7 @@ export class JobManager {
   ): Promise<void> {
     if (this.closed) throw new Error('Job manager is shutting down')
     const id = forcedId ?? randomUUID()
+    throwIfLatchCancelled(id)
     if (options.announce !== false) {
       broadcast({
         id, kind, state: 'queued', progress: 0, message: prefixedMessage(messagePrefix, 'Queued'), phase: 'queued',
@@ -129,13 +159,19 @@ export class JobManager {
       const job: ActiveJob = { child, cancelled: false }
       this.active.set(id, job)
       let stderr = ''
-      let stdoutBuffer = ''
       const context = {
         id, kind, duration, startedAt: Date.now(),
         phase: options.phase ?? (kind === 'export' ? 'encoding' : 'preparing'),
         hardwareLabel: options.hardwareLabel
       }
       let failedToStart = false
+      let stalled = false
+      let outTime: number | null = null
+      // Its own PID only. The close handler then fails the job and its owner cleans up, as after any failed run.
+      const limitMs = options.stallLimitMs !== undefined && this.stallLimitMs >= FFMPEG_STALL_LIMIT_MS
+        ? options.stallLimitMs
+        : this.stallLimitMs
+      const watchdog = setTimeout(() => { stalled = true; child.kill('SIGKILL') }, limitMs)
 
       if (options.announce !== false) {
         broadcast({
@@ -144,10 +180,17 @@ export class JobManager {
         })
       }
 
+      // FFmpeg progress lines are short; a longer unfinished line is not progress.
+      const progressLines = lineReader((line) => {
+        const time = ffmpegOutTime(line)
+        if (time !== null && time !== outTime) {
+          outTime = time
+          watchdog.refresh()
+        }
+        reportProgress(line, context, messagePrefix, options.mapProgress)
+      }, 1000)
       child.stdout.setEncoding('utf8')
-      child.stdout.on('data', (chunk: string) => {
-        stdoutBuffer = consumeProgress(stdoutBuffer, chunk, context, messagePrefix)
-      })
+      child.stdout.on('data', progressLines.push)
 
       child.stderr.setEncoding('utf8')
       child.stderr.on('data', (chunk: string) => {
@@ -156,19 +199,23 @@ export class JobManager {
 
       child.on('error', (error) => {
         failedToStart = true
+        clearTimeout(watchdog)
         this.active.delete(id)
-        broadcast({
-          id,
-          kind,
-          state: 'failed',
-          progress: 0,
-          message: 'Could not start media processor'
-        })
+        if (!options.suppressTerminal) {
+          broadcast({
+            id,
+            kind,
+            state: 'failed',
+            progress: 0,
+            message: 'Could not start media processor'
+          })
+        }
         reject(error)
       })
 
       child.on('close', (code) => {
         if (failedToStart) return
+        clearTimeout(watchdog)
         this.active.delete(id)
         if (job.cancelled) {
           const error = new Error('Job cancelled')
@@ -177,21 +224,25 @@ export class JobManager {
           return
         }
         if (code !== 0) {
-          const detail = failureDetail(code, stderr)
-          broadcast({
-            id,
-            kind,
-            state: 'failed',
-            progress: 0,
-            message: 'Media processing failed'
-          })
+          const detail = stalled ? 'Media processing made no progress for too long and was stopped. Try again.' : failureDetail(code, stderr)
+          if (!options.suppressTerminal) {
+            broadcast({
+              id,
+              kind,
+              state: 'failed',
+              progress: 0,
+              message: 'Media processing failed'
+            })
+          }
           reject(new Error(detail))
           return
         }
-        broadcast({
-          id, kind, state: 'completed', progress: 1, message: prefixedMessage(messagePrefix, 'Complete'), phase: 'complete',
-          ...(options.hardwareLabel === undefined ? {} : { hardwareLabel: options.hardwareLabel })
-        })
+        if (!options.suppressTerminal) {
+          broadcast({
+            id, kind, state: 'completed', progress: 1, message: prefixedMessage(messagePrefix, 'Complete'), phase: 'complete',
+            ...(options.hardwareLabel === undefined ? {} : { hardwareLabel: options.hardwareLabel })
+          })
+        }
         resolve()
       })
     })

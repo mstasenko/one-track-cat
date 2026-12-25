@@ -192,7 +192,7 @@ describe('CPU face/replay composition', () => {
         id: 'synthetic-face', start: 0.25, duration: 2.25, sensitivity: 0.7,
         detail: 'standard', holdSeconds: 0, strength: 1, style
       }
-      await writeFile(effectsPath, faceEffectRows([effect]))
+      await writeFile(effectsPath, faceEffectRows([effect], fps))
       await writeFile(cachePath, Array.from({ length: timelineFrameCount }, (_, frame) =>
         `RCFACE1 ${frame} 1 20 16 44 36 1\n`
       ).join(''))
@@ -249,7 +249,7 @@ describe('CPU face/replay composition', () => {
       expect(replayOnlyEffects.map(({ start, duration }) => ({ start, duration }))).toEqual([
         { start: 1.25, duration: 1.5 }
       ])
-      await writeFile(effectsPath, faceEffectRows(replayOnlyEffects))
+      await writeFile(effectsPath, faceEffectRows(replayOnlyEffects, fps))
       await writeFile(cachePath, Array.from({ length: timelineFrameCount }, (_, frame) =>
         `RCFACE1 ${frame} 1 20 16 44 36 1\n`
       ).join(''))
