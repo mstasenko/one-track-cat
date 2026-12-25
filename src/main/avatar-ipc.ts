@@ -5,25 +5,49 @@ import type { AvatarEncodeOptions, AvatarOverlay, ExportRequest } from '../types
 import { number, oneOf, record, text } from './validation-values'
 import type { SessionPathRegistry } from './path-registry'
 import { analyzeAvatarTimeline, clearAvatarAnalysisCache } from './avatar-analysis'
-import { ensureAvatarAiModels, getAvatarAiStatus } from './avatar-models'
+import { ensureAvatarAiModels, getAvatarAiStatus, avatarAiCacheStamp } from './avatar-models'
 import {
   cancelAvatarEncode,
   clearAvatarTempDirectories,
   finishAvatarEncode,
+  getAvatarRenderGeneration,
   hasActiveAvatarEncoders,
-  isOwnedAvatarRender,
-  pinAvatarRenderPath,
+  isOwnedAvatarRender as isTempAvatarRender,
+  pinAvatarRenderPath as pinTempAvatarRenderPath,
   releaseAvatarRenderPaths,
   shutdownAvatarEncoders as shutdownEncoders,
   startAvatarEncode,
   writeAvatarFrame
 } from './avatar-encoder'
+import {
+  clearAvatarCache,
+  currentAvatarCacheResetGeneration,
+  fingerprintInputFiles,
+  isCachedAvatarRender,
+  lookupCachedAvatarRender,
+  pinCachedAvatarRender,
+  protectCachedAvatarPaths,
+  releaseAvatarCacheLease,
+  storeCachedAvatarRender,
+  unpinCachedAvatarRender
+} from './avatar-cache'
+import { parseRawCacheOptions } from './avatar-cache-io'
+
+export function isOwnedAvatarRender(path: string): boolean {
+  return isTempAvatarRender(path) || isCachedAvatarRender(path)
+}
+
+export function pinAvatarRenderPath(path: string): boolean {
+  if (isCachedAvatarRender(path)) return pinCachedAvatarRender(path)
+  return pinTempAvatarRenderPath(path)
+}
 
 export {
   clearAvatarAnalysisCache,
+  clearAvatarCache,
   clearAvatarTempDirectories,
   hasActiveAvatarEncoders,
-  isOwnedAvatarRender,
+  protectCachedAvatarPaths,
   releaseAvatarRenderPaths
 }
 
@@ -63,15 +87,6 @@ export function collectRenderedAvatarPaths(overlays: readonly ExportRequest['ove
     if (overlay.type === 'avatar' && overlay.renderedVideoPath) paths.push(overlay.renderedVideoPath)
   }
   return paths
-}
-
-export async function refreshAvatarOverlay(overlay: AvatarOverlay, paths: SessionPathRegistry): Promise<AvatarOverlay> {
-  const cleaned = { ...overlay }
-  delete cleaned.renderedVideoPath
-  if (isBuiltinAvatarPhoto(overlay.path)) return { ...cleaned, path: BUILTIN_TILLY_ID }
-  // Fall back to built-in Tilly if a custom portrait or old AppImage mount moved/vanished.
-  const path = await paths.allowRead(overlay.path).catch(() => BUILTIN_TILLY_ID)
-  return { ...cleaned, path }
 }
 
 function parseEncodeOptions(value: unknown): AvatarEncodeOptions {
@@ -177,7 +192,7 @@ export function registerAvatarIpc(
   })
 
   ipcMain.handle('avatar:encode:start', (_event, options: unknown) =>
-    startAvatarEncode(parseEncodeOptions(options)))
+    startAvatarEncode(parseEncodeOptions(options), currentAvatarCacheResetGeneration()))
 
   ipcMain.handle('avatar:encode:frame', (_event, id: unknown, rgba: unknown) => {
     const encodeId = text(id, 'Avatar encode ID', 128)
@@ -194,9 +209,52 @@ export function registerAvatarIpc(
   ipcMain.handle('avatar:pin-preview', (_event, value: unknown) =>
     pinAvatarRenderPath(text(value, 'Avatar preview path', 4096)))
 
+  ipcMain.handle('avatar:unpin-preview', (_event, value: unknown) => {
+    if (typeof value !== 'string' || !value || value.length > 4096) return
+    return unpinCachedAvatarRender(value)
+  })
+
   ipcMain.handle('avatar:release-rendered', (_event, values: unknown) => {
     if (!Array.isArray(values)) return
-    const owned = values.filter((item): item is string => typeof item === 'string' && isOwnedAvatarRender(item))
+    const owned = values.filter((item): item is string => typeof item === 'string' && isTempAvatarRender(item))
     return releaseAvatarRenderPaths(owned, true)
+  })
+
+  const parseCacheOptions = async (value: unknown): Promise<{ inputStamp: string; leaseId?: string }> => {
+    const raw = parseRawCacheOptions(value)
+    const defaults = defaultAvatarAssetPaths()
+    const customPaths = raw.inputPaths.filter((item) => !isBuiltinAvatarPhoto(item) && item !== defaults.photoPath)
+    const extraStamp = raw.includeAiStamp ? await avatarAiCacheStamp() : ''
+    const bundled = [
+      { id: 'builtin:tilly', path: defaults.photoPath },
+      { id: 'builtin:coat', path: defaults.coatPath }
+    ]
+    const inputStamp = await fingerprintInputFiles(customPaths, paths, bundled, extraStamp)
+    return { inputStamp, ...(raw.leaseId ? { leaseId: raw.leaseId } : {}) }
+  }
+
+  ipcMain.handle('avatar:cache:lookup', async (_event, key: unknown, options?: unknown) => {
+    const parsed = await parseCacheOptions(options)
+    return lookupCachedAvatarRender(key, paths, parsed)
+  })
+
+  ipcMain.handle('avatar:cache:store', async (_event, key: unknown, renderedPath: unknown, options?: unknown) => {
+    const source = text(renderedPath, 'Avatar rendered path', 4096)
+    const parsed = await parseCacheOptions(options)
+    const expectedResetGen = isTempAvatarRender(source) ? getAvatarRenderGeneration(source) : undefined
+    const cached = await storeCachedAvatarRender(key, source, paths, {
+      ...parsed,
+      ...(expectedResetGen !== undefined ? { expectedResetGen } : {}),
+      isOwnedSource: isOwnedAvatarRender
+    })
+    if (cached !== source && isTempAvatarRender(source)) {
+      await releaseAvatarRenderPaths([source], true)
+    }
+    return cached
+  })
+
+  ipcMain.handle('avatar:cache:release-lease', (_event, leaseId: unknown) => {
+    if (typeof leaseId !== 'string' || !leaseId || leaseId.length > 128) return
+    return releaseAvatarCacheLease(leaseId)
   })
 }

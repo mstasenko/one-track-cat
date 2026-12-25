@@ -1,16 +1,16 @@
 import { app } from 'electron'
 import { constants } from 'node:fs'
-import { access, readFile, statfs } from 'node:fs/promises'
+import { access, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AvatarAiStatus, AvatarModelDownloadProgress } from '../avatar-types'
 import {
-  downloadModelManifest,
   missingModelArtifactBytes,
   modelManifestArtifacts,
   parseModelManifest,
   type ModelArtifactDownloader,
   type ModelManifest
 } from './model-download'
+import { installModelManifest } from './model-install'
 import { ensurePrivateModelDirectory } from './model-directory'
 import { optionalPackDirectory } from './optional-pack'
 
@@ -45,6 +45,32 @@ export async function findAvatarAiRuntimePack(): Promise<string | null> {
     if (ok) return dir
   }
   return null
+}
+
+async function statFileStamp(file: string): Promise<string> {
+  const { stat } = await import('node:fs/promises')
+  try {
+    const info = await stat(file)
+    return info.isFile() ? `${info.size}:${Math.trunc(info.mtimeMs)}:${Math.trunc(info.ctimeMs)}` : 'missing'
+  } catch {
+    return 'missing'
+  }
+}
+
+export async function avatarAiCacheStamp(options: { root?: string; sourcesPath?: string; separatorPath?: string } = {}): Promise<string> {
+  const root = options.root ?? defaultAvatarModelsRoot()
+  const separatorPath = options.separatorPath ?? voiceSeparatorModelPath()
+  const parts: string[] = [await statFileStamp(separatorPath)]
+  if (separatorPath.endsWith('.xml')) parts.push(await statFileStamp(separatorPath.slice(0, -4) + '.bin'))
+  try {
+    const manifest = await loadAvatarModelManifest(options.sourcesPath)
+    for (const item of manifest.artifacts) {
+      parts.push(`${item.path}:${await statFileStamp(join(root, item.path))}`)
+    }
+  } catch {
+    parts.push('manifest:missing')
+  }
+  return parts.join('|')
 }
 
 export async function loadAvatarModelManifest(sourcesPath = avatarSourcesPath()): Promise<ModelManifest> {
@@ -102,26 +128,19 @@ export async function ensureAvatarAiModels(
   for (const sub of AVATAR_MODEL_SUBDIRS) {
     await ensurePrivateModelDirectory(join(root, sub), 'Unsafe avatar model directory')
   }
-  const manifest = await loadAvatarModelManifest(options.sourcesPath)
-  const artifacts = modelManifestArtifacts(manifest, root)
-  const missing = await missingModelArtifactBytes(artifacts, signal)
-  if (missing === 0) {
-    onProgress({ phase: 'ready', percent: 100, message: 'Avatar AI models verified.' })
-    return root
-  }
-  const reserve = missing + 512 * 1024 ** 2
-  const disk = await statfs(root, { bigint: true })
-  if (disk.bavail * disk.bsize < BigInt(reserve)) {
-    throw new Error(`Not enough free space for Avatar AI models (${Math.ceil(reserve / 1024 ** 2)} MiB required).`)
-  }
-  await downloadModelManifest(manifest, root, signal, (value) => {
-    onProgress({
-      phase: value.phase === 'verifying' ? 'verifying' : 'downloading',
-      percent: Math.floor(value.percent),
-      etaSeconds: value.etaSeconds ?? undefined,
-      message: `${value.phase === 'verifying' ? 'Verifying' : 'Downloading'} Avatar AI models: ${Math.floor(value.percent)}%`
-    })
-  }, options.downloader)
-  onProgress({ phase: 'ready', percent: 100, message: 'Avatar AI models ready.' })
+  const missing = await installModelManifest(await loadAvatarModelManifest(options.sourcesPath), root, signal, {
+    reserveBytes: 512 * 1024 ** 2,
+    spaceError: (required) => `Not enough free space for Avatar AI models (${Math.ceil(required / 1024 ** 2)} MiB required).`,
+    onProgress: (value) => {
+      onProgress({
+        phase: value.phase === 'verifying' ? 'verifying' : 'downloading',
+        percent: Math.floor(value.percent),
+        etaSeconds: value.etaSeconds ?? undefined,
+        message: `${value.phase === 'verifying' ? 'Verifying' : 'Downloading'} Avatar AI models: ${Math.floor(value.percent)}%`
+      })
+    },
+    downloader: options.downloader
+  })
+  onProgress({ phase: 'ready', percent: 100, message: missing ? 'Avatar AI models ready.' : 'Avatar AI models verified.' })
   return root
 }

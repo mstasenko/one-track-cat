@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { ensureAvatarAiModels, getAvatarAiStatus, loadAvatarModelManifest } from './avatar-models'
-import { resolveElevatedAvatarNode, runAvatarAiWorker, shouldFallbackToCpu } from './avatar-ai-worker'
+import { resolveElevatedAvatarNode, runAvatarAiWorker } from './avatar-ai-worker'
 import * as exportEncoder from './export-encoder'
 import * as intelDevice from './intel-device'
 import { mainNarrationSpans } from './avatar-profanity'
@@ -134,11 +134,17 @@ send({
       expect(track.open).toEqual([0, 0.8, 0.2])
       expect(track.swearSpans).toEqual([{ start: 0.5, end: 0.9, word: 'shit' }])
 
-      expect(shouldFallbackToCpu('/dev/dri/renderD130', false, false, 126)).toBe(true)
-      expect(shouldFallbackToCpu('/dev/dri/renderD130', false, false, 127)).toBe(true)
-      expect(shouldFallbackToCpu('/dev/dri/renderD130', true, false, 126)).toBe(false)
-      expect(shouldFallbackToCpu('/dev/dri/renderD130', false, true, 126)).toBe(false)
-      expect(shouldFallbackToCpu(undefined, false, false, 126)).toBe(false)
+      // An exception without text, such as MemoryError(), ends the analysis although the worker stays alive.
+      await writeFile(stubPython, `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.writeSync(1, JSON.stringify({ ready: true, hardware: 'CPU' }) + '\\n');
+fs.readSync(0, Buffer.alloc(4096));
+fs.writeSync(1, JSON.stringify({ error: '' }) + '\\n');
+setTimeout(() => undefined, 60_000);
+`, { mode: 0o755 })
+      await expect(runAvatarAiWorker({
+        packDir: dir, modelsDir: dir, audioPath: join(dir, 'dummy.f32'), workerScript: join(dir, 'unused.py'), cpuOnly: true
+      })).rejects.toThrow('Avatar AI worker failed')
 
       await writeFile(stubPython, '#!/usr/bin/env node\nprocess.stderr.write("boom\\n"); process.exit(2);\n', { mode: 0o755 })
       await expect(runAvatarAiWorker({

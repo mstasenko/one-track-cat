@@ -1,49 +1,100 @@
 import { createSculptQueue, type SculptQueue } from '../avatar/sculpt-queue'
 import { avatarExpandedSize, defaultAvatarSettings, randomDroneSeed } from '@shared/avatar-types'
+import { pickRandom } from '@shared/random-pick'
 import { isShortCanvas } from '@shared/short-frame'
-import type { AvatarAnalysisResult, AvatarOverlay, AvatarSpeechMode, EditSession } from '@shared/types'
-import { deletionRange, makeId, timelineDuration } from './timeline'
-import { segmentOutputDuration, segmentPlaybackRate } from '@shared/segment-time'
+import { mediaAnimationPresets, type AvatarAnalysisResult, type AvatarOverlay, type AvatarSpeechMode, type EditSession } from '@shared/types'
+import { clamp, deletionRange, makeId, timelineDuration } from './timeline'
 import { applyAvatarSettings, performFromRawFrames, type AvatarPerformance } from '../avatar/speech'
 import { controller } from '../avatar/gaming'
 import { createAvatarRenderer, type AvatarExportSession, type AvatarRenderer } from '../avatar/webgl'
 import { ExportFallbackError } from '../avatar/pixel-pack'
 import {
+  avatarFullPreviewKey,
+  avatarInputPaths,
   avatarRenderDetail,
   avatarRenderFps,
-  avatarRenderKey,
+  avatarTimelineKey,
   clearAppliedAvatarPreviews,
-  getAppliedAvatarPreview,
+  clearPersistedAvatarPaths,
+  compactCacheKey,
+  isPersistedAvatarPath,
   setAppliedAvatarPreview,
   type AppliedAvatarPreview,
   type AvatarRenderProgress
 } from './avatar-preview-cache'
+import {
+  bumpAvatarCacheGeneration,
+  currentAvatarCacheGeneration,
+  isLatestOverlayKey,
+  lookupCachedAvatarPath,
+  noteLatestOverlayKey,
+  persistAvatarRender,
+  pinAndHydratePreview
+} from './avatar-disk-cache'
 
 export type { AppliedAvatarPreview, AvatarRenderProgress } from './avatar-preview-cache'
 export {
+  avatarDiskCacheKey,
+  avatarFullPreviewKey,
   avatarRenderKey,
+  avatarTimelineKey,
+  clearAppliedAvatarPreview,
   clearAppliedAvatarPreviews,
+  compactCacheKey,
+  droneRoamDiskCacheKey,
   getAppliedAvatarPreview,
+  isPersistedAvatarPath,
   subscribeAvatarPreviews
 } from './avatar-preview-cache'
+export { hydrateCachedAvatarPreview, noteLatestOverlayKey } from './avatar-disk-cache'
 
 const ANALYSIS_CACHE_LIMIT = 4
 const analysisCache = new Map<string, Promise<AvatarAnalysisResult>>()
 const completedCacheKeys = new Set<string>()
-let cacheGeneration = 0
+let analysisGeneration = 0
 
-export function clearAvatarRendererCache(): void {
-  cacheGeneration += 1
+/** Invalidate cached speech analyses when AI models finish downloading without cancelling an active Apply. */
+export function clearAvatarAnalysisOnly(): void {
+  analysisGeneration += 1
   analysisCache.clear()
   completedCacheKeys.clear()
-  clearAppliedAvatarPreviews()
 }
 
-export function defaultAvatarOverlay(session: EditSession, photoPath: string): AvatarOverlay {
-  const total = Math.max(0.1, timelineDuration(session.segments))
+export function clearAvatarRendererCache(): void {
+  bumpAvatarCacheGeneration()
+  clearAvatarAnalysisOnly()
+  clearAppliedAvatarPreviews()
+  clearPersistedAvatarPaths()
+}
+
+const AVATAR_OVERLAP_EPSILON = 1e-3
+
+/** Normalized [start, end] span a new Cat Avatar would occupy, matching defaultAvatarOverlay + normalizeOverlay. */
+export function candidateAvatarSpan(session: EditSession): readonly [number, number] {
+  const total = timelineDuration(session.segments)
+  const rawTotal = Math.max(0.1, total)
   const range = deletionRange(session)
-  const start = range ? range[0] : 0
-  const duration = range ? Math.max(0.1, range[1] - range[0]) : total
+  const rawStart = range ? range[0] : 0
+  const rawDuration = range ? Math.max(0.1, range[1] - range[0]) : rawTotal
+  const duration = clamp(rawDuration, 0.001, total)
+  const start = clamp(rawStart, 0, Math.max(0, total - duration))
+  return [start, start + duration]
+}
+
+export function findOverlappingAvatar(session: EditSession): AvatarOverlay | undefined {
+  const [start, end] = candidateAvatarSpan(session)
+  return session.overlays.find((overlay): overlay is AvatarOverlay =>
+    overlay.type === 'avatar' &&
+    overlay.start < end - AVATAR_OVERLAP_EPSILON &&
+    start < overlay.start + overlay.duration - AVATAR_OVERLAP_EPSILON)
+}
+
+/** A new avatar appears with a random entrance; 'none' stays a manual choice. */
+const avatarAppearances = mediaAnimationPresets.filter((preset) => preset !== 'none')
+
+export function defaultAvatarOverlay(session: EditSession, photoPath: string, random: () => number = Math.random): AvatarOverlay {
+  const [start, end] = candidateAvatarSpan(session)
+  const duration = end - start
   const short = isShortCanvas(session.canvas)
   const height = short ? 0.28 : 0.38
   const aspect = session.canvas.height / Math.max(1, session.canvas.width)
@@ -61,45 +112,9 @@ export function defaultAvatarOverlay(session: EditSession, photoPath: string): A
     width,
     height,
     opacity: 1,
-    animation: 'fade',
+    animation: pickRandom(avatarAppearances, random),
     avatar: { ...defaultAvatarSettings, droneSeed: randomDroneSeed() }
   }
-}
-
-export function avatarTimelineKey(
-  session: EditSession,
-  start: number,
-  duration: number,
-  speechMode: AvatarSpeechMode = 'ai'
-): string {
-  const end = start + duration
-  const sourceById = new Map(session.sources.map((s) => [s.id, `${s.metadata.path}:${s.metadata.modifiedAt}`]))
-  // Clip segments and narrations to [start, end] so edits outside this Avatar span never invalidate its render (M4).
-  let cursor = 0
-  const clippedSegments: string[] = []
-  for (const seg of session.segments) {
-    const segDur = segmentOutputDuration(seg)
-    const localStart = Math.max(0, start - cursor)
-    const localEnd = Math.min(segDur, end - cursor)
-    if (localEnd - localStart > 0.0005) {
-      const src = sourceById.get(seg.sourceId) ?? seg.sourceId
-      if (seg.kind === 'freeze') {
-        clippedSegments.push(`f:${src}:${seg.sourceTime.toFixed(3)}:${(localEnd - localStart).toFixed(3)}`)
-      } else {
-        const rate = segmentPlaybackRate(seg)
-        const s0 = seg.sourceStart + localStart * rate
-        const s1 = seg.sourceStart + localEnd * rate
-        clippedSegments.push(`v:${src}:${s0.toFixed(3)}:${s1.toFixed(3)}:${rate}`)
-      }
-    }
-    cursor += segDur
-  }
-  const narrations = session.overlays
-    .filter((o): o is Extract<EditSession['overlays'][number], { type: 'audio' }> =>
-      o.type === 'audio' && Boolean(o.narration?.enabled) && o.start + o.duration > start + 0.0005 && o.start < end - 0.0005)
-    .map((o) => `${o.id}:${o.path}:${o.start.toFixed(3)}:${o.duration.toFixed(3)}:${o.sourceIn.toFixed(3)}:${o.narration?.draftId ?? ''}`)
-    .join('|')
-  return `${clippedSegments.join('|')}#${narrations}#${speechMode}#${duration.toFixed(3)}`
 }
 
 function emptyAnalysis(): AvatarAnalysisResult {
@@ -117,7 +132,7 @@ export function loadAvatarAnalysis(
   const key = avatarTimelineKey(session, start, duration, speechMode)
   const existing = analysisCache.get(key)
   if (existing) return existing
-  const generation = cacheGeneration
+  const generation = analysisGeneration
   const end = Math.min(timelineDuration(session.segments), start + duration)
   const narrationOverlays = session.overlays.filter((o) => o.type === 'audio' && o.narration?.enabled)
   const pending = api.analyze({
@@ -128,7 +143,12 @@ export function loadAvatarAnalysis(
     range: [start, end],
     speechMode
   }).then((result) => {
-    if (generation === cacheGeneration && analysisCache.get(key) === pending) {
+    if (generation === analysisGeneration && analysisCache.get(key) === pending) {
+      if (speechMode === 'ai' && !result.aiTrack) {
+        analysisCache.delete(key)
+        completedCacheKeys.delete(key)
+        return result
+      }
       completedCacheKeys.add(key)
       // Evict only completed entries so in-flight promises stay deduplicated.
       while (completedCacheKeys.size > ANALYSIS_CACHE_LIMIT) {
@@ -152,12 +172,14 @@ export function loadAvatarAnalysis(
 
 export function buildAvatarPerformance(
   analysis: AvatarAnalysisResult,
-  pawReactivity: number
+  pawReactivity: number,
+  hasDesk = true
 ): AvatarPerformance {
   const controls = controller(analysis.motion, pawReactivity)
   return performFromRawFrames(analysis.speechFrames, controls, undefined, {
     swearSpans: analysis.swearSpans,
-    aiTrack: analysis.aiTrack
+    aiTrack: analysis.aiTrack,
+    hasDesk
   })
 }
 
@@ -165,6 +187,7 @@ export interface RenderAvatarOptions {
   onProgress?: (progress: AvatarRenderProgress) => void
   signal?: AbortSignal
   forceRender?: boolean
+  leaseId?: string
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
@@ -197,10 +220,8 @@ async function ensureAiModelsForRender(options: RenderAvatarOptions): Promise<vo
   try {
     await api.startAiDownload()
     throwIfAborted(options.signal)
-    // Clear cached standard/fallback analyses so the fresh AI models are used immediately.
-    cacheGeneration += 1
-    analysisCache.clear()
-    completedCacheKeys.clear()
+    // Clear cached standard/fallback analyses without bumping the project/apply generation.
+    clearAvatarAnalysisOnly()
   } finally {
     unsubscribe?.()
     options.signal?.removeEventListener('abort', onAbort)
@@ -302,20 +323,25 @@ async function runAvatarRenderAttempt(params: RenderAttemptOptions): Promise<str
   }
 }
 
-export async function renderAvatarToWebm(
+interface UnpersistedRender {
+  output: string
+  degraded: boolean
+  compactKey: string
+  fullKey: string
+  fps: number
+  cacheOpts: { inputPaths: string[]; includeAiStamp: boolean; leaseId?: string }
+}
+
+async function renderAvatarUnpersisted(
   overlay: AvatarOverlay,
   session: EditSession,
-  options: RenderAvatarOptions = {}
-): Promise<string> {
-  const api = window.otc.avatar
-  if (!api) throw new Error('Avatar export API is unavailable')
+  api: NonNullable<typeof window.otc.avatar>,
+  fullKey: string,
+  compactKey: string,
+  cacheOpts: { inputPaths: string[]; includeAiStamp: boolean; leaseId?: string },
+  options: RenderAvatarOptions
+): Promise<UnpersistedRender> {
   const speechMode = overlay.avatar.speechMode ?? 'ai'
-  const timelineKey = avatarTimelineKey(session, overlay.start, overlay.duration, speechMode)
-  const renderKey = avatarRenderKey(timelineKey, overlay)
-  if (!options.forceRender) {
-    const existing = getAppliedAvatarPreview(overlay.id, renderKey)
-    if (existing) return existing.path
-  }
   const { width, height } = avatarExpandedSize(overlay.avatar.neckwear, 512)
   const fps = avatarRenderFps(session, overlay.duration)
   const detail = avatarRenderDetail(overlay.duration)
@@ -342,7 +368,7 @@ export async function renderAvatarToWebm(
     window.otc.getPathUrl(defaults.coatPath)
   ])
   throwIfAborted(options.signal)
-  const performance = buildAvatarPerformance(analysis, overlay.avatar.pawReactivity)
+  const performance = buildAvatarPerformance(analysis, overlay.avatar.pawReactivity, overlay.avatar.desk !== 'none')
   const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height
@@ -350,12 +376,13 @@ export async function renderAvatarToWebm(
   const box = { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height }
   const poseAt = (i: number) => applyAvatarSettings(performance.pose(i / fps), overlay.avatar, i / fps, overlay.duration, box)
   const softwareWebgl = gpuDiag?.gpuCompositing === 'disabled_off'
-  const useStaticDesk = overlay.avatar.desk === 'gaming' && Boolean(renderer.enableStaticDesk?.())
+  const useStaticDesk = overlay.avatar.desk !== 'none' && Boolean(renderer.enableStaticDesk?.(overlay.avatar.desk))
   let exportSession: AvatarExportSession | null = softwareWebgl
     ? null
     : (renderer.createExportSession?.(width, height, { allowAsyncPbo: true }) ?? null)
+  let output: string
   try {
-    return await runAvatarRenderAttempt({
+    output = await runAvatarRenderAttempt({
       renderer, api, width, height, fps, detail, totalFrames, poseAt, useStaticDesk, exportSession, options
     })
   } catch (error) {
@@ -363,17 +390,58 @@ export async function renderAvatarToWebm(
       !options.signal?.aborted && !renderer.isContextLost()) {
       exportSession.dispose()
       exportSession = null
-      return await runAvatarRenderAttempt({
+      output = await runAvatarRenderAttempt({
         renderer, api, width, height, fps, detail, totalFrames, poseAt, useStaticDesk, exportSession: null, options
       })
+    } else {
+      throw error
     }
-    throw error
   } finally {
     exportSession?.dispose()
     renderer.dispose()
     canvas.width = 0
     canvas.height = 0
   }
+  return { output, degraded: speechMode === 'ai' && !analysis.aiTrack && analysis.speechTier !== 'ai-precision', compactKey, fullKey, fps, cacheOpts }
+}
+
+export async function renderAvatarToWebm(
+  overlay: AvatarOverlay,
+  session: EditSession,
+  options: RenderAvatarOptions = {}
+): Promise<string> {
+  const api = window.otc.avatar
+  if (!api) throw new Error('Avatar export API is unavailable')
+  const speechMode = overlay.avatar.speechMode ?? 'ai'
+  const fps = avatarRenderFps(session, overlay.duration)
+  const fullKey = avatarFullPreviewKey(session, overlay)
+  const compactKey = await compactCacheKey(fullKey)
+  const cacheOpts = {
+    inputPaths: avatarInputPaths(overlay, session),
+    includeAiStamp: speechMode === 'ai',
+    ...(options.leaseId ? { leaseId: options.leaseId } : {})
+  }
+  if (!options.forceRender) {
+    const cached = await lookupCachedAvatarPath(api, overlay.id, fullKey, compactKey, speechMode, fps, cacheOpts, options.signal)
+    if (cached) return cached
+  }
+  const rendered = await renderAvatarUnpersisted(overlay, session, api, fullKey, compactKey, cacheOpts, options)
+  if (options.signal?.aborted) {
+    await api.releaseRendered?.([rendered.output]).catch(() => undefined)
+    throw new Error('Avatar rendering cancelled')
+  }
+  const finalPath = rendered.degraded
+    ? rendered.output
+    : await persistAvatarRender(api, rendered.compactKey, rendered.output, rendered.cacheOpts)
+  if (options.signal?.aborted) {
+    if (!isPersistedAvatarPath(finalPath)) await api.releaseRendered?.([finalPath]).catch(() => undefined)
+    throw new Error('Avatar rendering cancelled')
+  }
+  if (!options.forceRender && isPersistedAvatarPath(finalPath)) {
+    await pinAndHydratePreview(api, overlay.id, fullKey, finalPath, fps, currentAvatarCacheGeneration(), options.signal)
+    throwIfAborted(options.signal)
+  }
+  return finalPath
 }
 
 export async function applyAvatarPreview(
@@ -381,24 +449,41 @@ export async function applyAvatarPreview(
   session: EditSession,
   options: Omit<RenderAvatarOptions, 'forceRender'> = {}
 ): Promise<AppliedAvatarPreview> {
+  const api = window.otc.avatar
+  if (!api) throw new Error('Avatar export API is unavailable')
   const speechMode = overlay.avatar.speechMode ?? 'ai'
-  const timelineKey = avatarTimelineKey(session, overlay.start, overlay.duration, speechMode)
-  const key = avatarRenderKey(timelineKey, overlay)
-  const path = await renderAvatarToWebm(overlay, session, { ...options, forceRender: true })
+  const fullKey = avatarFullPreviewKey(session, overlay)
+  const compactKey = await compactCacheKey(fullKey)
+  const cacheOpts = { inputPaths: avatarInputPaths(overlay, session), includeAiStamp: speechMode === 'ai' }
+  const generation = currentAvatarCacheGeneration()
+  noteLatestOverlayKey(overlay.id, fullKey)
+  const rendered = await renderAvatarUnpersisted(overlay, session, api, fullKey, compactKey, cacheOpts, { ...options, forceRender: true })
+  let path = rendered.output
+  let persisted = false
+  let pinned = false
   try {
     throwIfAborted(options.signal)
-    const pinApi = window.otc.avatar?.pinPreview
-    if (pinApi && !(await pinApi(path))) {
-      throw new Error('Rendered avatar preview could not be pinned')
+    if (!isLatestOverlayKey(overlay.id, fullKey, generation)) throw new Error('Avatar rendering cancelled')
+    if (!rendered.degraded) {
+      path = await persistAvatarRender(api, rendered.compactKey, rendered.output, rendered.cacheOpts)
+      persisted = isPersistedAvatarPath(path)
+    }
+    throwIfAborted(options.signal)
+    if (!isLatestOverlayKey(overlay.id, fullKey, generation)) throw new Error('Avatar rendering cancelled')
+    if (api.pinPreview) {
+      if (!(await api.pinPreview(path))) throw new Error('Rendered avatar preview could not be pinned')
+      pinned = true
     }
     throwIfAborted(options.signal)
     const url = await window.otc.getPathUrl(path)
     throwIfAborted(options.signal)
-    const applied: AppliedAvatarPreview = { path, url, key, fps: avatarRenderFps(session, overlay.duration) }
+    if (!isLatestOverlayKey(overlay.id, fullKey, generation)) throw new Error('Avatar rendering cancelled')
+    const applied: AppliedAvatarPreview = { path, url, key: fullKey, fps: rendered.fps, persisted }
     setAppliedAvatarPreview(overlay.id, applied)
     return applied
   } catch (error) {
-    await window.otc.avatar?.releaseRendered?.([path]).catch(() => undefined)
+    if (persisted && pinned) await api.unpinPreview?.(path).catch(() => undefined)
+    else if (!persisted) await api.releaseRendered?.([path]).catch(() => undefined)
     throw error
   }
 }

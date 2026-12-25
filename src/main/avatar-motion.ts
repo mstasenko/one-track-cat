@@ -1,8 +1,11 @@
 import type { Readable } from 'node:stream'
-import type { AvatarMotionFrame } from '../avatar-types'
+import { AVATAR_FLASH_DIFF, type AvatarMotionFrame } from '../avatar-types'
 
 export const AVATAR_MOTION_WIDTH = 96
 export const AVATAR_MOTION_HEIGHT = 54
+/** Decode clock of the motion branch: the two frames of a compared pair are always 40 ms apart. */
+export const AVATAR_MOTION_DECODE_FPS = 25
+export const AVATAR_MAX_MOTION_FRAMES = 15_000
 const N = AVATAR_MOTION_WIDTH * AVATAR_MOTION_HEIGHT
 const clamp = (x: number, k = 1): number => Math.max(-k, Math.min(k, x))
 const num = (a: ArrayLike<number>, i: number): number => a[i] ?? 0
@@ -127,6 +130,7 @@ export async function collectMotionRawFrames(
   const rawFrames: MotionRawFrame[] = []
   let previous = Buffer.alloc(N)
   let current = Buffer.alloc(N)
+  let still: MotionRawFrame | undefined
   let firstGray: Buffer | null = null
   let lastGray: Buffer | null = null
   let pos = 0
@@ -139,7 +143,15 @@ export async function collectMotionRawFrames(
       if (pos === N) {
         if (rawFrames.length < maxFrames) {
           if (rawFrames.length === 0) firstGray = Buffer.from(current)
-          rawFrames.push(flow(rawFrames.length ? previous : current, current))
+          if (rawFrames.length && !previous.equals(current)) {
+            still = undefined
+            rawFrames.push(flow(previous, current))
+          } else {
+            // flow() depends only on the two frames' bytes, so a run of identical decoded frames (a still scene)
+            // repeats the first one's result, its cut flag included.
+            still ??= flow(current, current)
+            rawFrames.push({ ...still })
+          }
           if (rawFrames.length === maxFrames) lastGray = Buffer.from(current)
         }
         const swap = previous
@@ -169,14 +181,18 @@ export function finalizeMotionFrames(
   return { fps, width: AVATAR_MOTION_WIDTH, frames }
 }
 
-/** Recomputes the seam frame between two consecutive decoded chunks before global action normalization. */
+/**
+ * Recomputes the seam frame between two consecutive decoded chunks before global action normalization. With a stride the
+ * seam is the gap before the second chunk's first pair, so the merged flows equal those of one stream.
+ */
 export function mergeMotionChunks(
   first: MotionRawChunk,
   second: MotionRawChunk,
-  fps: number
+  fps: number,
+  stride = 1
 ): { fps: number; width: number; frames: AvatarMotionFrame[] } {
-  if (first.rawFrames.length === 0) return finalizeMotionFrames(second.rawFrames, fps)
-  if (second.rawFrames.length === 0) return finalizeMotionFrames(first.rawFrames, fps)
+  if (first.rawFrames.length === 0) return finalizeMotionFrames(pairMotionFrames(second.rawFrames, stride), fps)
+  if (second.rawFrames.length === 0) return finalizeMotionFrames(pairMotionFrames(first.rawFrames, stride), fps)
   const firstOfSecond = second.rawFrames[0]
   const seam = first.lastGray && second.firstGray
     ? flow(first.lastGray, second.firstGray)
@@ -184,14 +200,62 @@ export function mergeMotionChunks(
   const merged = seam
     ? [...first.rawFrames, seam, ...second.rawFrames.slice(1)]
     : [...first.rawFrames, ...second.rawFrames]
-  return finalizeMotionFrames(merged, fps)
+  return finalizeMotionFrames(pairMotionFrames(merged, stride), fps)
 }
 
-export async function analyzeMotionStream(
-  stream: Readable,
-  fps: number,
-  maxFrames = 18_000
-): Promise<{ fps: number; width: number; frames: AvatarMotionFrame[] }> {
-  const chunk = await collectMotionRawFrames(stream, maxFrames)
-  return finalizeMotionFrames(chunk.rawFrames, fps)
+export interface MotionPlan {
+  /** Motion frames per second. */
+  fps: number
+  /** Decoded frames per motion frame. Above 1 the decoder keeps the first two of every `stride` frames. */
+  stride: number
 }
+
+/**
+ * Flow searches 10.65 px on a 96 px frame, so it follows pans up to 2.77 screen widths per second only between frames
+ * 40 ms apart. Long spans therefore keep fewer 40 ms pairs (at most 10 per second above two minutes, at most
+ * AVATAR_MAX_MOTION_FRAMES in all) instead of comparing frames further apart.
+ */
+export function motionPlan(span: number): MotionPlan {
+  const maxFps = span > 120 ? 10 : AVATAR_MOTION_DECODE_FPS
+  const stride = Math.max(
+    Math.ceil(AVATAR_MOTION_DECODE_FPS / maxFps),
+    Math.ceil((AVATAR_MOTION_DECODE_FPS * span) / AVATAR_MAX_MOTION_FRAMES)
+  )
+  return { fps: AVATAR_MOTION_DECODE_FPS / stride, stride }
+}
+
+/** Raw flows that `motionFrames` motion frames take: with a stride every pair also has the gap before it. */
+export function motionRawFrameCount(motionFrames: number, stride: number): number {
+  return stride > 1 ? 2 * motionFrames : motionFrames
+}
+
+/**
+ * With a stride, raw flows alternate between the gap before a pair and the 40 ms pair itself (raw[0] compares the first
+ * frame with itself). Each pair gives one motion frame: its flow, scaled to the travel of one motion frame so that speed
+ * stays in screen widths per second, or the gap when a cut fell between two pairs. A flash edge in the gap keeps the
+ * pair's motion but carries the gap's brightness change. The gap can tell a cut or a flash from motion only while the
+ * motion of the pairs around it, carried over the gap, stays inside the 10 by 6 px search window; otherwise a fast pan
+ * would read as one.
+ */
+export function pairMotionFrames(raw: readonly MotionRawFrame[], stride: number): readonly MotionRawFrame[] {
+  if (stride <= 1) return raw
+  const followable = (f: MotionRawFrame | undefined): boolean =>
+    !f || (Math.abs(f.dx) * (stride - 1) <= 10 && Math.abs(f.dy) * (stride - 1) <= 6)
+  const frames: MotionRawFrame[] = []
+  for (let i = 1; i < raw.length; i += 2) {
+    const pair = raw[i]
+    const gap = raw[i - 1]
+    if (!pair || !gap) break
+    const followed = i > 1 && followable(raw[i - 2]) && followable(pair)
+    if (followed && gap.cut) {
+      frames.push(gap)
+      continue
+    }
+    frames.push({
+      ...pair, dx: pair.dx * stride, dy: pair.dy * stride, localX: pair.localX * stride, localY: pair.localY * stride,
+      diff: followed && gap.diff >= AVATAR_FLASH_DIFF ? gap.diff : pair.diff
+    })
+  }
+  return frames
+}
+

@@ -18,10 +18,12 @@ interface ActiveEncoder {
   closed: Promise<number | null>
   failed?: Error
   finishing?: boolean
+  resetGeneration?: number
 }
 
 const activeEncoders = new Map<string, ActiveEncoder>()
 const completedTempDirs = new Map<string, string>() // outputPath -> temp directory
+const completedResetGenerations = new Map<string, number>()
 const pinnedPreviewPaths = new Set<string>()
 let reservedSlots = 0
 const MAX_CONCURRENT_ENCODERS = 4
@@ -32,6 +34,10 @@ export function hasActiveAvatarEncoders(): boolean {
 
 export function isOwnedAvatarRender(path: string): boolean {
   return completedTempDirs.has(path)
+}
+
+export function getAvatarRenderGeneration(path: string): number | undefined {
+  return completedResetGenerations.get(path)
 }
 
 export function pinAvatarRenderPath(path: string): boolean {
@@ -68,7 +74,7 @@ function validateEncodeOptions(options: AvatarEncodeOptions): void {
   }
 }
 
-export async function startAvatarEncode(options: AvatarEncodeOptions): Promise<string> {
+export async function startAvatarEncode(options: AvatarEncodeOptions, resetGeneration?: number): Promise<string> {
   validateEncodeOptions(options)
   // Reserve the concurrency slot synchronously before awaiting disk I/O.
   if (reservedSlots >= MAX_CONCURRENT_ENCODERS) {
@@ -93,6 +99,7 @@ export async function startAvatarEncode(options: AvatarEncodeOptions): Promise<s
       outputPath,
       frameBytes: width * height * 4,
       stderr: '',
+      resetGeneration,
       closed: new Promise<number | null>((resolve, reject) => {
         child.once('error', (error: Error) => {
           state.failed ??= error
@@ -168,6 +175,7 @@ export async function finishAvatarEncode(id: string, paths: SessionPathRegistry)
     }
     const authorized = await paths.allowRead(encoder.outputPath)
     completedTempDirs.set(authorized, encoder.directory)
+    if (encoder.resetGeneration !== undefined) completedResetGenerations.set(authorized, encoder.resetGeneration)
     return authorized
   } catch (error) {
     if (encoder.process.exitCode === null) encoder.process.kill('SIGKILL')
@@ -199,6 +207,7 @@ export async function releaseAvatarRenderPaths(renderPaths: readonly string[], f
     const dir = completedTempDirs.get(renderPath)
     if (!dir) return
     completedTempDirs.delete(renderPath)
+    completedResetGenerations.delete(renderPath)
     await rm(dir, { recursive: true, force: true }).catch(() => undefined)
   }))
 }
@@ -213,5 +222,6 @@ export async function clearAvatarTempDirectories(): Promise<void> {
   pinnedPreviewPaths.clear()
   const entries = [...completedTempDirs.entries()]
   completedTempDirs.clear()
+  completedResetGenerations.clear()
   await Promise.all(entries.map(([, dir]) => rm(dir, { recursive: true, force: true }).catch(() => undefined)))
 }

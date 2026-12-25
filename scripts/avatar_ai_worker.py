@@ -34,6 +34,7 @@ avatar_ov_gpu.preload_opencl()
 
 
 SAMPLE_RATE = 16000
+CTC_HOP_SAMPLES = 320
 FRAME_RATE = 100
 MAX_AUDIO_SECONDS = 7200
 CTC_CORE_SECONDS = 8.0
@@ -155,10 +156,10 @@ def decode_ctc_window(logits, win_start_s, win_dur_s, core_start_s, core_end_s, 
     steps = logits.shape[0]
     if steps == 0:
         return [], [], [], [], [], []
-    step_s = win_dur_s / steps
     probs = softmax_last(logits.astype(np.float32))
     non_blank = np.clip(1.0 - probs[:, blank_id], 0.0, 1.0)
-    times = win_start_s + (np.arange(steps, dtype=np.float32) + 0.5) * step_s
+    # The network emits one logit per 320-sample hop over a 400-sample receptive field; centre each on that field.
+    times = win_start_s + (CTC_HOP_SAMPLES * np.arange(steps, dtype=np.float32) + 200.0) / SAMPLE_RATE
     seal = probs @ seal_w
     open_c = probs @ open_w
     spread = probs @ spread_w
@@ -178,7 +179,7 @@ def decode_ctc_window(logits, win_start_s, win_dur_s, core_start_s, core_end_s, 
     prev = blank_id
     for t_idx, raw_id in enumerate(ids):
         tok = int(raw_id)
-        t_sec = win_start_s + t_idx * step_s
+        t_sec = win_start_s + CTC_HOP_SAMPLES * t_idx / SAMPLE_RATE
         if tok != prev and tok != blank_id:
             if tok == delim_id:
                 if letters:
@@ -277,9 +278,7 @@ def run_ctc_windows(samples, infer_fn, vocab, total_frames, fixed_samples=0, *, 
                 norm = normalize_wave(seg)
                 if fixed_samples > 0 and norm.size != fixed_samples:
                     norm = np.pad(norm, (0, fixed_samples - norm.size)) if norm.size < fixed_samples else norm[:fixed_samples]
-                    win_dur_s = fixed_samples / SAMPLE_RATE
-                else:
-                    win_dur_s = seg.size / SAMPLE_RATE
+                win_dur_s = norm.size / SAMPLE_RATE
                 is_zero = not np.any(norm)
                 zkey = norm.shape
                 if not async_requests:
@@ -634,17 +633,14 @@ def analyze_request(request, args, device="CPU"):
         if voiced_ser:
             id2label = json.loads(ser_cfg.read_text(encoding="utf-8")).get("id2label", {})
             ser_samples = int(round(SER_WINDOW_SECONDS * SAMPLE_RATE))
-            if device != "CPU" and len(voiced_ser) >= 4:
-                ser_model, ser_gpu, ser_batch = avatar_ov_gpu.compile_batched_model(
-                    core, ser_path, device, batched_shape=[SER_BATCH_SIZE, ser_samples],
-                    single_shape=[1, ser_samples], gpu_precision="f16", cache_dir=cache_dir
-                )
-            else:
-                ser_model, ser_gpu = avatar_ov_gpu.compile_model(
-                    core, ser_path, device, gpu_precision="f16", cache_dir=cache_dir, static_shape=[1, ser_samples]
-                )
-                ser_batch = 1 if ser_gpu else 0
+            ser_model, ser_batch = None, 0
             try:
+                if device != "CPU" and len(voiced_ser) >= 4:
+                    # Batched GPU, else the single-window GPU or CPU model compile_batched_model fell back to.
+                    ser_model, ser_gpu, ser_batch = avatar_ov_gpu.compile_batched_model(
+                        core, ser_path, device, batched_shape=[SER_BATCH_SIZE, ser_samples],
+                        single_shape=[1, ser_samples], gpu_precision="f16", cache_dir=cache_dir
+                    )
                 if ser_batch > 1:
                     try:
                         hap, ang, sad = run_ser_windows(
@@ -655,23 +651,19 @@ def analyze_request(request, args, device="CPU"):
                         raise
                     except Exception as err:
                         print(f"Avatar SER batched fallback to B1: {err}", file=sys.stderr, flush=True)
-                        del ser_model
+                        ser_model, ser_batch = None, 0
                         gc.collect()
+                if ser_batch <= 1:
+                    if ser_model is None:
                         ser_model, ser_gpu = avatar_ov_gpu.compile_model(
-                            core, ser_path, device, gpu_precision="f16", cache_dir=cache_dir,
-                            static_shape=[1, ser_samples]
+                            core, ser_path, device, gpu_precision="f16", cache_dir=cache_dir, static_shape=[1, ser_samples]
                         )
-                        hap, ang, sad = run_ser_windows(
-                            samples, vad, _make_infer_fn(ser_model), id2label, total_frames,
-                            ser_samples if ser_gpu else 0
-                        )
-                else:
                     hap, ang, sad = run_ser_windows(
                         samples, vad, _make_infer_fn(ser_model), id2label, total_frames,
                         ser_samples if ser_gpu else 0
                     )
             finally:
-                del ser_model
+                ser_model = None
                 gc.collect()
             if gate is not None:
                 for curve in (hap, ang, sad):
@@ -735,7 +727,7 @@ def main():
             emit(dict(result=result))
         except Exception as error:
             gc.collect()
-            emit(dict(error=str(error)))
+            emit(dict(error=str(error) or type(error).__name__))
 
 
 if __name__ == "__main__":

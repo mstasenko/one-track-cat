@@ -1,29 +1,31 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import './avatar.css'
+import { avatarSlotGroups } from '@shared/avatar-items'
 import {
   avatarDeskOptions,
   avatarGlassesOptions,
   avatarHatOptions,
   avatarLightingOptions,
   avatarNeckwearOptions,
+  avatarPetOptions,
   avatarSpeechModeOptions,
-  randomizeAvatarSettings,
-  type AvatarGlasses,
-  type AvatarHat,
-  type AvatarNeckwear,
-  type AvatarOption
+  randomizeAvatarSettings
 } from '@shared/avatar-types'
 import type { AvatarAiStatus, AvatarOverlay, AvatarSettings, EditSession, Overlay } from '@shared/types'
 import {
   applyAvatarPreview,
-  avatarRenderKey,
-  avatarTimelineKey,
+  avatarFullPreviewKey,
   getAppliedAvatarPreview,
+  hydrateCachedAvatarPreview,
+  noteLatestOverlayKey,
   subscribeAvatarPreviews,
   type AvatarRenderProgress
 } from '../model/avatar-overlay'
+import { previewAvatarItem } from '../model/avatar-item-preview'
 import { useMediaUrl } from './useMediaUrl'
+import { AvatarItemPicker } from './AvatarItemPicker'
+import { formatEta } from './dialog-helpers'
 
 interface AvatarInspectorProps {
   overlay: AvatarOverlay
@@ -32,61 +34,10 @@ interface AvatarInspectorProps {
   onChange: (patch: Partial<Overlay>) => void
 }
 
-function formatEta(seconds: number | undefined): string {
-  if (seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return 'Estimating time remaining…'
-  if (seconds < 1) return 'Less than a second remaining'
-  const rounded = Math.ceil(seconds)
-  if (rounded < 60) return `${rounded}s remaining`
-  const mins = Math.floor(rounded / 60)
-  const rem = rounded % 60
-  return rem === 0 ? `${mins}m remaining` : `${mins}m ${rem}s remaining`
-}
-
-interface OptionGroup<T extends string> {
-  label: string
-  ids: readonly T[]
-}
-
-const hatGroups: readonly OptionGroup<AvatarHat>[] = [
-  { label: 'Classic', ids: ['beanie', 'cap', 'crown', 'witch', 'santa', 'antlers', 'party', 'wizard-sorting'] },
-  { label: 'Angel & Demon', ids: ['angel-halo', 'demon-horns'] },
-  { label: 'Stray', ids: ['stray-b12', 'stray-paperbag', 'stray-momo-hat', 'stray-sentinel'] },
-  { label: 'Hogwarts', ids: ['wizard-beanie-gryffindor', 'wizard-beanie-slytherin', 'wizard-beanie-ravenclaw', 'wizard-beanie-hufflepuff', 'wizard-diadem', 'wizard-snitch'] }
-]
-
-const glassesGroups: readonly OptionGroup<AvatarGlasses>[] = [
-  { label: 'Classic', ids: ['round', 'shades', 'star', 'wizard-round', 'cyber-hud'] },
-  { label: 'Stray', ids: ['stray-visor', 'stray-doc-goggles'] },
-  { label: 'Hogwarts', ids: ['wizard-spectrespecs', 'wizard-goggles'] }
-]
-
-const neckwearGroups: readonly OptionGroup<AvatarNeckwear>[] = [
-  { label: 'Classic', ids: ['bowtie', 'tie', 'bat-bowtie', 'scarf', 'gold-bowtie'] },
-  { label: 'Angel & Demon', ids: ['angel-wings', 'angel-light-wings', 'demon-wings', 'demon-collar', 'demon-wings-collar'] },
-  { label: 'Stray', ids: ['stray-harness', 'stray-defluxor', 'stray-outsider-scarf'] },
-  { label: 'Hogwarts', ids: ['wizard-scarf', 'wizard-tie', 'wizard-scarf-slytherin', 'wizard-tie-slytherin', 'wizard-scarf-ravenclaw', 'wizard-tie-ravenclaw', 'wizard-scarf-hufflepuff', 'wizard-tie-hufflepuff'] }
-]
-
-function GroupedOptions<T extends string>({
-  options, groups
-}: {
-  options: readonly AvatarOption<T>[]
-  groups: readonly OptionGroup<T>[]
-}): React.JSX.Element {
-  const labels = new Map<T, string>(options.map((opt) => [opt.value, opt.label]))
-  return (
-    <>
-      <option value="none">{labels.get('none' as T) ?? 'None'}</option>
-      {groups.map((group) => (
-        <optgroup key={group.label} label={group.label}>
-          {group.ids.map((id) => (
-            <option key={id} value={id}>{labels.get(id) ?? id}</option>
-          ))}
-        </optgroup>
-      ))}
-    </>
-  )
-}
+const hatGroups = avatarSlotGroups('hat')
+const glassesGroups = avatarSlotGroups('glasses')
+const neckwearGroups = avatarSlotGroups('neckwear')
+const petGroups = avatarSlotGroups('pet')
 
 function AvatarRange({
   label, value, min, max, step, onChange
@@ -101,7 +52,7 @@ function AvatarRange({
   return (
     <label className="control-row avatar-range-row">
       <span>{label}</span>
-      <span className="avatar-range-value">
+      <span className="range-value">
         <input
           type="range"
           aria-label={label}
@@ -139,7 +90,7 @@ function AvatarApplyDialog({
   const determinate = progress.phase === 'rendering' || progress.phase === 'downloading'
   return createPortal(
     <div className="modal-backdrop export-backdrop">
-      <div className="export-dialog" role="dialog" aria-modal="true" aria-labelledby="avatar-apply-title">
+      <div className="hud-dialog export-dialog" role="dialog" aria-modal="true" aria-labelledby="avatar-apply-title">
         <h2 id="avatar-apply-title">Applying 3D Cat Avatar</h2>
         <div className="export-progress-track">
           {determinate
@@ -154,9 +105,11 @@ function AvatarApplyDialog({
           <span>Phase: {phaseLabel}</span>
           <span>{cancelling ? 'Stopping render…' : `ETA: ${formatEta(progress.etaSeconds)}`}</span>
         </div>
-        <button autoFocus disabled={cancelling} onClick={onCancel}>
-          {cancelling ? 'Cancelling…' : 'Cancel'}
-        </button>
+        <div className="dialog-actions">
+          <button autoFocus disabled={cancelling} onClick={onCancel}>
+            {cancelling ? 'Cancelling…' : 'Cancel'}
+          </button>
+        </div>
       </div>
     </div>,
     document.body
@@ -173,14 +126,18 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
   const abortRef = useRef<AbortController | null>(null)
   const speechMode = overlay.avatar.speechMode ?? 'ai'
 
-  const renderKey = session
-    ? avatarRenderKey(avatarTimelineKey(session, overlay.start, overlay.duration, speechMode), overlay)
-    : ''
+  const renderKey = session ? avatarFullPreviewKey(session, overlay) : ''
   const applied = useSyncExternalStore(
     subscribeAvatarPreviews,
     () => (renderKey ? getAppliedAvatarPreview(overlay.id, renderKey) : null),
     () => null
   )
+
+  useEffect(() => {
+    if (!session) return
+    noteLatestOverlayKey(overlay.id, renderKey)
+    if (!applied) void hydrateCachedAvatarPreview(overlay, session)
+  }, [applied, overlay, session, renderKey])
 
   useEffect(() => () => { abortRef.current?.abort() }, [])
 
@@ -204,6 +161,7 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
   const updateAvatar = (patch: Partial<AvatarSettings>): void => {
     onChange({ avatar: { ...overlay.avatar, ...patch } })
   }
+  const previewItem = (patch: Partial<AvatarSettings> | null): void => { previewAvatarItem(overlay.id, patch) }
 
   const applyAvatar = async (): Promise<void> => {
     if (!session || applyProgress) return
@@ -275,53 +233,31 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
         <div className="avatar-apply-card">
           <button
             type="button"
-            className={`wide-button ${applied ? '' : 'primary'}`}
+            className={`wide-button${applied ? '' : ' btn-action'}`}
             disabled={Boolean(applyProgress)}
             onClick={() => void applyAvatar()}
           >
             {applied ? 'Re-apply Avatar' : 'Apply Avatar'}
           </button>
           {aiNotice}
-          {applyError && <p className="avatar-apply-error">{applyError}</p>}
+          {applyError && <p className="avatar-apply-error" role="alert">{applyError}</p>}
         </div>
       )}
 
       <button type="button" className="wide-button" onClick={randomizeAvatar}>Randomize avatar</button>
 
-      <label className="control-row">
-        <span>Hat</span>
-        <select aria-label="Hat" value={overlay.avatar.hat} onChange={(e) => updateAvatar({ hat: e.target.value as AvatarSettings['hat'] })}>
-          <GroupedOptions options={avatarHatOptions} groups={hatGroups} />
-        </select>
-      </label>
-
-      <label className="control-row">
-        <span>Glasses</span>
-        <select aria-label="Glasses" value={overlay.avatar.glasses} onChange={(e) => updateAvatar({ glasses: e.target.value as AvatarSettings['glasses'] })}>
-          <GroupedOptions options={avatarGlassesOptions} groups={glassesGroups} />
-        </select>
-      </label>
-
-      <label className="control-row">
-        <span>Neckwear</span>
-        <select aria-label="Neckwear" value={overlay.avatar.neckwear} onChange={(e) => updateAvatar({ neckwear: e.target.value as AvatarSettings['neckwear'] })}>
-          <GroupedOptions options={avatarNeckwearOptions} groups={neckwearGroups} />
-        </select>
-      </label>
-
-      <label className="control-row">
-        <span>Desk</span>
-        <select aria-label="Desk" value={overlay.avatar.desk} onChange={(e) => updateAvatar({ desk: e.target.value as AvatarSettings['desk'] })}>
-          {avatarDeskOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-        </select>
-      </label>
-
-      <label className="control-row">
-        <span>Lighting</span>
-        <select aria-label="Lighting" value={overlay.avatar.lighting} onChange={(e) => updateAvatar({ lighting: e.target.value as AvatarSettings['lighting'] })}>
-          {avatarLightingOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-        </select>
-      </label>
+      <AvatarItemPicker label="Hat" value={overlay.avatar.hat} options={avatarHatOptions} groups={hatGroups}
+        onChoose={(hat) => updateAvatar({ hat })} onPreview={(hat) => previewItem(hat === null ? null : { hat })} />
+      <AvatarItemPicker label="Glasses" value={overlay.avatar.glasses} options={avatarGlassesOptions} groups={glassesGroups}
+        onChoose={(glasses) => updateAvatar({ glasses })} onPreview={(glasses) => previewItem(glasses === null ? null : { glasses })} />
+      <AvatarItemPicker label="Neckwear" value={overlay.avatar.neckwear} options={avatarNeckwearOptions} groups={neckwearGroups}
+        onChoose={(neckwear) => updateAvatar({ neckwear })} onPreview={(neckwear) => previewItem(neckwear === null ? null : { neckwear })} />
+      <AvatarItemPicker label="Pet" value={overlay.avatar.pet} options={avatarPetOptions} groups={petGroups}
+        onChoose={(pet) => updateAvatar({ pet })} onPreview={(pet) => previewItem(pet === null ? null : { pet })} />
+      <AvatarItemPicker label="Desk" value={overlay.avatar.desk} options={avatarDeskOptions}
+        onChoose={(desk) => updateAvatar({ desk })} onPreview={(desk) => previewItem(desk === null ? null : { desk })} />
+      <AvatarItemPicker label="Lighting" value={overlay.avatar.lighting} options={avatarLightingOptions}
+        onChoose={(lighting) => updateAvatar({ lighting })} onPreview={(lighting) => previewItem(lighting === null ? null : { lighting })} />
 
       <AvatarRange label="Expressions" value={overlay.avatar.expressionStrength} min={0} max={1.5} step={0.05} onChange={(expressionStrength) => updateAvatar({ expressionStrength })} />
       <AvatarRange label="Head motion" value={overlay.avatar.headMotion} min={0} max={1.5} step={0.05} onChange={(headMotion) => updateAvatar({ headMotion })} />

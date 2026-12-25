@@ -14,7 +14,9 @@ import type { AvatarOverlay, ExportRequest } from '../types'
 import { parseExportRequest, parseSavedSession } from './validation'
 import { addVisualFilters } from './visual-filters'
 import { overlayInputArgs } from './export-inputs'
-import { AVATAR_MOTION_HEIGHT, AVATAR_MOTION_WIDTH, analyzeMotionStream, collectMotionRawFrames, flow, mergeMotionChunks } from './avatar-motion'
+import {
+  AVATAR_MOTION_HEIGHT, AVATAR_MOTION_WIDTH, collectMotionRawFrames, finalizeMotionFrames, flow, mergeMotionChunks
+} from './avatar-motion'
 import { analyzeSpeechStream } from './avatar-speech-stream'
 import { analyzeAvatarTimeline, buildAvatarAudioArgs, buildAvatarMotionArgs, clearAvatarAnalysisCache, motionSplitPlan } from './avatar-analysis'
 import * as exportEncoder from './export-encoder'
@@ -33,6 +35,9 @@ import { SessionPathRegistry } from './path-registry'
 import { ffmpegPath } from './binaries'
 
 const execFileAsync = promisify(execFile)
+// Production analysis collects the motion frames of one or two ffmpeg chunks, then finalizes them.
+const analyzeMotionStream = async (stream: Readable, fps: number): Promise<ReturnType<typeof finalizeMotionFrames>> =>
+  finalizeMotionFrames((await collectMotionRawFrames(stream, 18_000)).rawFrames, fps)
 
 function sampleRequest(overlays: ExportRequest['overlays'] = []): ExportRequest {
   return {
@@ -82,8 +87,9 @@ describe('avatar main-process validation, motion, and alpha export', () => {
     const valid = parseExportRequest(sampleRequest([sampleAvatar({ renderedVideoPath: '/tmp/avatar.webm' })]))
     expect(valid.overlays[0]?.type).toBe('avatar')
 
+    // An unknown hat id is one from a newer version and falls back to none (unknown-ids.test.ts); a non-string is malformed.
     expect(() => parseExportRequest(sampleRequest([
-      sampleAvatar({ avatar: { ...defaultAvatarSettings, hat: 'invalid-hat' as never } })
+      sampleAvatar({ avatar: { ...defaultAvatarSettings, hat: 42 as never } })
     ]))).toThrow(/Avatar hat/)
 
     expect(() => parseExportRequest(sampleRequest([
@@ -141,6 +147,21 @@ describe('avatar main-process validation, motion, and alpha export', () => {
     addVisualFilters(filters, [{ overlay: validWinged, index: 1 }], sampleRequest([validWinged]))
     expect(filters.join(';')).not.toContain('force_original_aspect_ratio=increase')
     expect(filters.join(';')).toContain('force_original_aspect_ratio=decrease')
+  })
+
+  it('loads saved desks unchanged and an unknown desk style as the gaming desk', () => {
+    const load = (desk: unknown): unknown => {
+      const saved = parseSavedSession({
+        ...sampleRequest([sampleAvatar({ avatar: { ...defaultAvatarSettings, desk: desk as never } })]),
+        selectedOverlayId: null, playhead: 0, marks: []
+      })
+      return (saved.overlays[0] as AvatarOverlay).avatar.desk
+    }
+    expect(load('gaming')).toBe('gaming')
+    expect(load('none')).toBe('none')
+    expect(load('retro')).toBe('retro')
+    expect(load('hologram-desk')).toBe('gaming')
+    expect(load(undefined)).toBe('gaming')
   })
 
   it('prepends libvpx-vp9 before -i for rendered avatar overlays and requires pre-render', async () => {
@@ -255,7 +276,7 @@ describe('avatar main-process validation, motion, and alpha export', () => {
 
   it('resamples before downscaling for single or homogeneous ordinary moving clips', () => {
     const request = sampleRequest()
-    const graph = (): string => buildAvatarMotionArgs(request, [0, 6], 10).join(' ')
+    const graph = (): string => buildAvatarMotionArgs(request, [0, 6], { fps: 10, stride: 1 }).join(' ')
     expect(graph()).toContain('fps=10.0000,trim=end_frame=60,scale=96:54')
     request.segments = [
       { id: 'a', sourceId: 'source-1', sourceStart: 0, sourceEnd: 2 },
@@ -269,7 +290,7 @@ describe('avatar main-process validation, motion, and alpha export', () => {
 
     // Intel VAAPI hardware motion decode scales on GPU before hwdownload.
     const vaapiReq = sampleRequest()
-    const vaapiArgs = buildAvatarMotionArgs(vaapiReq, [0, 6], 10, '/dev/dri/renderD128')
+    const vaapiArgs = buildAvatarMotionArgs(vaapiReq, [0, 6], { fps: 10, stride: 1 }, '/dev/dri/renderD128')
     expect(vaapiArgs).toEqual(expect.arrayContaining(['-hwaccel', 'vaapi', '-hwaccel_device', '/dev/dri/renderD128', '-hwaccel_output_format', 'vaapi']))
     expect(vaapiArgs).not.toContain('-skip_loop_filter')
     expect(vaapiArgs.join(' ')).toContain('fps=10.0000,trim=end_frame=60,scale_vaapi=w=96:h=54:format=nv12,hwdownload,format=nv12,format=gray,setsar=1[vout]')
@@ -281,7 +302,7 @@ describe('avatar main-process validation, motion, and alpha export', () => {
     expect(audioArgs).toContain('f32le')
     expect(audioArgs).toContain('16000')
 
-    const motionArgs = buildAvatarMotionArgs(req, [1, 4], 25)
+    const motionArgs = buildAvatarMotionArgs(req, [1, 4], { fps: 25, stride: 1 })
     expect(motionArgs).toContain('gray')
     expect(motionArgs.join(' ')).toContain('96:54')
 
@@ -298,7 +319,7 @@ describe('avatar main-process validation, motion, and alpha export', () => {
       { id: 'seg-1', sourceId: 'source-1', sourceStart: 0, sourceEnd: 3 },
       { id: 'seg-2', sourceId: 'source-2', sourceStart: 0, sourceEnd: 3 }
     ]
-    const homogeneousFilter = buildAvatarMotionArgs(multiCutReq, [0, 6], 10).join(' ')
+    const homogeneousFilter = buildAvatarMotionArgs(multiCutReq, [0, 6], { fps: 10, stride: 1 }).join(' ')
     expect(homogeneousFilter).toMatch(/concat=n=2:v=1:a=0,fps=10\.0000,trim=end_frame=60,scale=96:54/)
     const mixedReq: ExportRequest = {
       ...multiCutReq,
@@ -307,7 +328,7 @@ describe('avatar main-process validation, motion, and alpha export', () => {
         { id: 'source-2', metadata: { ...baseSrc.metadata, path: '/tmp/game2.mp4', width: 1920, height: 1080 } }
       ]
     }
-    const mixedFilter = buildAvatarMotionArgs(mixedReq, [0, 6], 10).join(' ')
+    const mixedFilter = buildAvatarMotionArgs(mixedReq, [0, 6], { fps: 10, stride: 1 }).join(' ')
     expect(mixedFilter).not.toMatch(/trim=end_frame=60,scale=96:54/)
 
     // Speech stream honors maxFrames while draining surplus PCM chunks cleanly.

@@ -7,6 +7,7 @@ import { scheduleScreenRoam } from '../avatar/drone-event'
 import { SoloDroneOverlay } from '../components/SoloDroneOverlay'
 import { computeDroneRoamBox, renderDroneRoamToWebm } from './drone-roam-export'
 import { avatarRenderKey } from './avatar-preview-cache'
+import { previewAvatarItem } from './avatar-item-preview'
 
 const mockRenderer = {
   cat: null,
@@ -37,7 +38,9 @@ function makeSession(duration: number): EditSession {
   }
 }
 
-function makeOverlay(duration: number, hat: 'none' | 'stray-b12' | 'stray-sentinel' | 'wizard-snitch' = 'stray-b12', seed = 123456): AvatarOverlay {
+type DronePet = 'none' | 'neon-helper-drone' | 'neon-patrol-drone' | 'wizard-winged-orb' | 'alley-goldfish-bag'
+
+function makeOverlay(duration: number, pet: DronePet = 'neon-helper-drone', seed = 123456): AvatarOverlay {
   return {
     id: 'av1',
     type: 'avatar',
@@ -52,7 +55,7 @@ function makeOverlay(duration: number, hat: 'none' | 'stray-b12' | 'stray-sentin
     height: 0.38,
     opacity: 1,
     animation: 'fade',
-    avatar: { ...defaultAvatarSettings, hat, droneSeed: seed }
+    avatar: { ...defaultAvatarSettings, pet, droneSeed: seed }
   }
 }
 
@@ -105,7 +108,7 @@ describe('Drone roam export and live solo overlay', () => {
     expect(computeDroneRoamBox(makeOverlay(900, 'none'), makeSession(900))).toBeNull()
 
     const session = makeSession(900)
-    const overlay = makeOverlay(900, 'stray-sentinel', 0x123456)
+    const overlay = makeOverlay(900, 'neon-patrol-drone', 0x123456)
     const box = computeDroneRoamBox(overlay, session)
     if (!box) throw new Error('Expected roam box')
     expect(box.x).toBeGreaterThanOrEqual(0)
@@ -116,7 +119,7 @@ describe('Drone roam export and live solo overlay', () => {
     expect(box.pixelHeight % 2).toBe(0)
     expect(Math.max(box.pixelWidth, box.pixelHeight)).toBeLessThanOrEqual(960)
 
-    const roam = scheduleScreenRoam(overlay.duration, overlay.avatar.droneSeed, overlay)
+    const roam = scheduleScreenRoam(overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, overlay)
     if (!roam) throw new Error('Expected roam schedule')
     const rendered = await renderDroneRoamToWebm(overlay, session)
     expect(rendered).toMatchObject({ path: '/out-drone.webm', start: overlay.start + roam.start, duration: roam.duration })
@@ -135,10 +138,27 @@ describe('Drone roam export and live solo overlay', () => {
     expect(avatarRenderKey('t', makeOverlay(120))).toBe(avatarRenderKey('t', { ...makeOverlay(120), x: 0.1 }))
   })
 
+  it('renders no roam for a grounded companion, live or in the export', async () => {
+    const session = makeSession(900)
+    const overlay = makeOverlay(900, 'alley-goldfish-bag', 0xabcdef)
+    const roam = scheduleScreenRoam(overlay.duration, overlay.avatar.droneSeed, 'neon-helper-drone', overlay)
+    if (!roam) throw new Error('Expected roam schedule')
+    expect(computeDroneRoamBox(overlay, session)).toBeNull()
+    expect(await renderDroneRoamToWebm(overlay, session)).toBeNull()
+    expect(window.otc.avatar?.encodeStart).not.toHaveBeenCalled()
+    await act(async () => {
+      root.render(<SoloDroneOverlay overlay={overlay} canvas={session.canvas} outputTime={overlay.start + roam.start + roam.duration * 0.5} />)
+      await Promise.resolve()
+    })
+    expect(container.querySelector('canvas')).toBeNull()
+    // Its box shapes no roam, so moving it keeps the cat render.
+    expect(avatarRenderKey('t', overlay)).toBe(avatarRenderKey('t', { ...overlay, x: 0.1 }))
+  })
+
   it('mounts SoloDroneOverlay only inside the active screen roam window', async () => {
     const session = makeSession(900)
-    const overlay = makeOverlay(900, 'stray-b12', 0xabcdef)
-    const roam = scheduleScreenRoam(overlay.duration, overlay.avatar.droneSeed, overlay)
+    const overlay = makeOverlay(900, 'neon-helper-drone', 0xabcdef)
+    const roam = scheduleScreenRoam(overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, overlay)
     if (!roam) throw new Error('Expected roam schedule')
 
     await act(async () => {
@@ -155,20 +175,78 @@ describe('Drone roam export and live solo overlay', () => {
     const el = container.querySelector('canvas.solo-drone-overlay')
     expect(el?.getAttribute('width')).toBe('160')
     expect(el?.getAttribute('height')).toBe('160')
-    expect(mockRenderer.draw).toHaveBeenCalledWith(expect.objectContaining({ soloDrone: true, hat: 'stray-b12' }), 0.5)
+    expect(mockRenderer.draw).toHaveBeenCalledWith(expect.objectContaining({ soloDrone: true, pet: 'neon-helper-drone' }), 0.5)
   })
 
-  it('computes roam box and renders VP9 webm for Golden Snitch', async () => {
+  it('roams the pet the item picker points at, and hides the roam for a hovered pet that does not roam', async () => {
     const session = makeSession(900)
-    const snitch = makeOverlay(900, 'wizard-snitch', 0x654321)
-    const box = computeDroneRoamBox(snitch, session)
-    if (!box) throw new Error('Expected Golden Snitch roam box')
+    const overlay = makeOverlay(900, 'neon-helper-drone', 0xabcdef)
+    const roam = scheduleScreenRoam(overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, overlay)
+    if (!roam) throw new Error('Expected roam schedule')
+    const hover = async (item: Partial<AvatarOverlay['avatar']> | null): Promise<void> => {
+      await act(async () => {
+        previewAvatarItem(overlay.id, item)
+        await new Promise((resolve) => requestAnimationFrame(resolve))
+      })
+    }
+    try {
+      // The cat canvas draws the pointed-at pet as detached, so the roaming overlay must be that one too.
+      await hover({ pet: 'wizard-winged-orb' })
+      await act(async () => {
+        root.render(<SoloDroneOverlay overlay={overlay} canvas={session.canvas} outputTime={overlay.start + roam.start + roam.duration * 0.5} />)
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(mockRenderer.draw).toHaveBeenLastCalledWith(expect.objectContaining({ soloDrone: true, pet: 'wizard-winged-orb' }), 0.5)
+      // A hovered hat leaves the chosen pet roaming. No pet, or a grounded one, has no roam; the canvas stays mounted
+      // (no WebGL context churn on hover).
+      await hover({ hat: 'beanie' })
+      const el = container.querySelector<HTMLCanvasElement>('canvas.solo-drone-overlay')
+      expect(el?.style.visibility).toBe('')
+      expect(mockRenderer.draw).toHaveBeenLastCalledWith(expect.objectContaining({ pet: 'neon-helper-drone' }), 0.5)
+      await hover({ pet: 'none' })
+      expect(el?.style.visibility).toBe('hidden')
+      await hover({ pet: 'alley-goldfish-bag' })
+      expect(el?.style.visibility).toBe('hidden')
+      await hover(null)
+      expect(container.querySelector('canvas.solo-drone-overlay')).toBe(el)
+      expect(el?.style.visibility).toBe('')
+      expect(mockRenderer.draw).toHaveBeenLastCalledWith(expect.objectContaining({ pet: 'neon-helper-drone' }), 0.5)
+      expect(mockRenderer.dispose).not.toHaveBeenCalled()
+    } finally {
+      await hover(null)
+    }
+  })
+
+  it('computes roam box and renders VP9 webm for the winged gold orb', async () => {
+    const session = makeSession(900)
+    const orbOverlay = makeOverlay(900, 'wizard-winged-orb', 0x654321)
+    const box = computeDroneRoamBox(orbOverlay, session)
+    if (!box) throw new Error('Expected winged orb roam box')
     expect(box.pixelWidth % 2).toBe(0)
     expect(box.pixelHeight % 2).toBe(0)
-    const roam = scheduleScreenRoam(snitch.duration, snitch.avatar.droneSeed, snitch)
-    if (!roam) throw new Error('Expected Golden Snitch roam schedule')
-    const rendered = await renderDroneRoamToWebm(snitch, session)
-    expect(rendered).toMatchObject({ path: '/out-drone.webm', start: snitch.start + roam.start, duration: roam.duration })
-    expect(mockRenderer.draw).toHaveBeenCalledWith(expect.objectContaining({ soloDrone: true, hat: 'wizard-snitch' }), expect.any(Number))
+    const roam = scheduleScreenRoam(orbOverlay.duration, orbOverlay.avatar.droneSeed, orbOverlay.avatar.pet, orbOverlay)
+    if (!roam) throw new Error('Expected winged orb roam schedule')
+    const rendered = await renderDroneRoamToWebm(orbOverlay, session)
+    expect(rendered).toMatchObject({ path: '/out-drone.webm', start: orbOverlay.start + roam.start, duration: roam.duration })
+    expect(mockRenderer.draw).toHaveBeenCalledWith(expect.objectContaining({ soloDrone: true, pet: 'wizard-winged-orb' }), expect.any(Number))
+  })
+
+  it('reuses cached drone roam renders and persists fresh ones', async () => {
+    const session = makeSession(900)
+    const overlay = makeOverlay(900, 'neon-helper-drone', 0x777777)
+    const lookupCached = vi.fn().mockResolvedValueOnce('/cache/roam.webm').mockResolvedValueOnce(null)
+    const storeCached = vi.fn().mockResolvedValue('/cache/roam-stored.webm')
+    Object.assign(window.otc.avatar ?? {}, { lookupCached, storeCached })
+
+    const hit = await renderDroneRoamToWebm(overlay, session)
+    expect(hit?.path).toBe('/cache/roam.webm')
+    expect(window.otc.avatar?.encodeStart).not.toHaveBeenCalled()
+    expect(mockRenderer.draw).not.toHaveBeenCalled()
+
+    const fresh = await renderDroneRoamToWebm(overlay, session)
+    expect(fresh?.path).toBe('/cache/roam-stored.webm')
+    expect(window.otc.avatar?.encodeStart).toHaveBeenCalledTimes(1)
+    expect(storeCached).toHaveBeenCalledWith(expect.any(String), '/out-drone.webm', expect.any(Object))
   })
 })

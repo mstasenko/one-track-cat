@@ -125,11 +125,14 @@ function extractFrame(
   }
 }
 
+/** Longest avatar audio span: speech frames, AI curves, motion and audio all end here. */
+export const AVATAR_MAX_AUDIO_SECONDS = 7200
+
 /** Stream 16 kHz mono f32le PCM into compact 100 Hz speech frames with O(1) RAM. */
 export async function analyzeSpeechStream(
   stream: Readable,
   rate = 16000,
-  maxFrames = 180_000
+  maxFrames = AVATAR_MAX_AUDIO_SECONDS * 100 + 1
 ): Promise<AvatarSpeechRawFrame[]> {
   const frames: AvatarSpeechRawFrame[] = []
   const re = new Float64Array(FFT_SIZE)

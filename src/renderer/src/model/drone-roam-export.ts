@@ -1,7 +1,17 @@
 import type { AvatarOverlay, EditSession } from '@shared/types'
-import { evaluateScreenRoam, isDroneCompanion, scheduleScreenRoam, type DroneBox } from '../avatar/drone-event'
+import { evaluateScreenRoam, scheduleScreenRoam, type DroneBox } from '../avatar/drone-event'
+import { SOLO_DRONE_FRACTION } from '../avatar/fit'
 import { createAvatarRenderer } from '../avatar/webgl'
-import { avatarRenderFps, type AvatarRenderProgress } from './avatar-preview-cache'
+import {
+  avatarInputPaths,
+  avatarRenderFps,
+  avatarTimelineKey,
+  compactCacheKey,
+  droneRoamDiskCacheKey,
+  markPersistedAvatarPath,
+  type AvatarRenderProgress
+} from './avatar-preview-cache'
+import { persistAvatarRender, throwIfSignalAborted } from './avatar-disk-cache'
 
 const SOLO_DRONE_CANVAS_SIZE = 160
 const MAX_ROAM_LONG_EDGE = 960
@@ -26,15 +36,14 @@ function evenDim(value: number): number {
 }
 
 function droneSpriteSize(overlayHeight: number, scale: number, canvasWidth: number, canvasHeight: number): [number, number] {
-  const height = overlayHeight * 0.34 * scale
+  const height = overlayHeight * SOLO_DRONE_FRACTION * scale
   const width = height * (canvasHeight / Math.max(1, canvasWidth))
   return [width, height]
 }
 
 export function computeDroneRoamBox(overlay: AvatarOverlay, session: EditSession): DroneRoamBox | null {
-  if (!isDroneCompanion(overlay.avatar.hat)) return null
   const box: DroneBox = { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height }
-  const roam = scheduleScreenRoam(overlay.duration, overlay.avatar.droneSeed, box)
+  const roam = scheduleScreenRoam(overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, box)
   if (!roam) return null
 
   let minX = roam.homeX
@@ -45,7 +54,7 @@ export function computeDroneRoamBox(overlay: AvatarOverlay, session: EditSession
   const [maxW, maxH] = droneSpriteSize(overlay.height, 1.15, session.canvas.width, session.canvas.height)
   for (let i = 1; i < steps; i += 1) {
     const t = roam.start + (roam.duration * i) / steps
-    const sample = evaluateScreenRoam(t, overlay.duration, overlay.avatar.droneSeed, overlay.avatar.hat, box)
+    const sample = evaluateScreenRoam(t, overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, box)
     if (!sample) continue
     if (sample.x < minX) minX = sample.x
     if (sample.x > maxX) maxX = sample.x
@@ -74,24 +83,44 @@ export function computeDroneRoamBox(overlay: AvatarOverlay, session: EditSession
 export async function renderDroneRoamToWebm(
   overlay: AvatarOverlay,
   session: EditSession,
-  options: { onProgress?: (progress: AvatarRenderProgress) => void; signal?: AbortSignal } = {}
+  options: { onProgress?: (progress: AvatarRenderProgress) => void; signal?: AbortSignal; leaseId?: string } = {}
 ): Promise<RenderedDroneRoam | null> {
   const api = window.otc.avatar
-  if (!api || !isDroneCompanion(overlay.avatar.hat)) return null
+  if (!api) return null
   const box: DroneBox = { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height }
-  const roam = scheduleScreenRoam(overlay.duration, overlay.avatar.droneSeed, box)
+  const roam = scheduleScreenRoam(overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, box)
   const bbox = computeDroneRoamBox(overlay, session)
   if (!roam || !bbox) return null
-  if (options.signal?.aborted) throw new Error('Avatar rendering cancelled')
+  const { signal } = options
+  throwIfSignalAborted(signal)
+  const placed = (path: string): RenderedDroneRoam =>
+    ({ path, start: overlay.start + roam.start, duration: roam.duration, x: bbox.x, y: bbox.y, width: bbox.width, height: bbox.height })
+
+  const fps = avatarRenderFps(session, overlay.duration)
+  const timelineKey = avatarTimelineKey(session, overlay.start, overlay.duration, overlay.avatar.speechMode ?? 'ai')
+  const roamKey = await compactCacheKey(
+    droneRoamDiskCacheKey(timelineKey, overlay, bbox, session.canvas, fps, roam.start, roam.duration)
+  )
+  const cacheOpts = {
+    inputPaths: avatarInputPaths(overlay, session),
+    ...(options.leaseId ? { leaseId: options.leaseId } : {})
+  }
+  if (api.lookupCached) {
+    const cached = await api.lookupCached(roamKey, cacheOpts).catch(() => null)
+    throwIfSignalAborted(signal)
+    if (cached) {
+      markPersistedAvatarPath(cached)
+      return placed(cached)
+    }
+  }
 
   const [defaults] = await Promise.all([api.defaults()])
   const [photoUrl, coatUrl] = await Promise.all([
     window.otc.getPathUrl(overlay.path),
     window.otc.getPathUrl(defaults.coatPath)
   ])
-  if (options.signal?.aborted) throw new Error('Avatar rendering cancelled')
+  throwIfSignalAborted(signal)
 
-  const fps = avatarRenderFps(session, overlay.duration)
   const totalFrames = Math.max(1, Math.ceil(roam.duration * fps))
   const glCanvas = document.createElement('canvas')
   glCanvas.width = SOLO_DRONE_CANVAS_SIZE
@@ -103,37 +132,33 @@ export async function renderDroneRoamToWebm(
   if (!ctx) throw new Error('2D canvas is unavailable for drone roam export')
 
   const renderer = await createAvatarRenderer(glCanvas, { photoUrl, coatUrl, preserveDrawingBuffer: true })
+  // One roam frame: the drone rendered alone on the GL canvas, scaled into the roam box at its position at that time.
+  const drawFrame = (localTime: number): void => {
+    ctx.clearRect(0, 0, bbox.pixelWidth, bbox.pixelHeight)
+    const sample = evaluateScreenRoam(localTime, overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, box)
+    if (!sample) return
+    renderer.draw({ soloDrone: true, pet: overlay.avatar.pet, lighting: overlay.avatar.lighting, time: localTime, droneBank: sample.bank }, 0.5)
+    const [droneW, droneH] = droneSpriteSize(overlay.height, sample.scale, session.canvas.width, session.canvas.height)
+    const drawW = (droneW / bbox.width) * bbox.pixelWidth
+    const drawH = (droneH / bbox.height) * bbox.pixelHeight
+    const cx = ((sample.x - bbox.x) / bbox.width) * bbox.pixelWidth
+    const cy = ((sample.y - bbox.y) / bbox.height) * bbox.pixelHeight
+    ctx.drawImage(glCanvas, cx - drawW * 0.5, cy - drawH * 0.5, drawW, drawH)
+  }
   let encodeId: string | null = null
   let pendingWrite: Promise<void> | null = null
   try {
     encodeId = await api.encodeStart({ width: bbox.pixelWidth, height: bbox.pixelHeight, fps })
     for (let i = 0; i < totalFrames; i += 1) {
-      if (options.signal?.aborted) throw new Error('Avatar rendering cancelled')
-      const localTime = roam.start + Math.min(roam.duration - 1e-4, (i + 0.5) / fps)
-      const sample = evaluateScreenRoam(localTime, overlay.duration, overlay.avatar.droneSeed, overlay.avatar.hat, box)
-      ctx.clearRect(0, 0, bbox.pixelWidth, bbox.pixelHeight)
-      if (sample) {
-        renderer.draw({
-          soloDrone: true,
-          hat: overlay.avatar.hat,
-          lighting: overlay.avatar.lighting,
-          time: localTime,
-          droneBank: sample.bank
-        }, 0.5)
-        const [droneW, droneH] = droneSpriteSize(overlay.height, sample.scale, session.canvas.width, session.canvas.height)
-        const drawW = (droneW / bbox.width) * bbox.pixelWidth
-        const drawH = (droneH / bbox.height) * bbox.pixelHeight
-        const cx = ((sample.x - bbox.x) / bbox.width) * bbox.pixelWidth
-        const cy = ((sample.y - bbox.y) / bbox.height) * bbox.pixelHeight
-        ctx.drawImage(glCanvas, cx - drawW * 0.5, cy - drawH * 0.5, drawW, drawH)
-      }
+      throwIfSignalAborted(signal)
+      drawFrame(roam.start + Math.min(roam.duration - 1e-4, (i + 0.5) / fps))
       const imageData = ctx.getImageData(0, 0, bbox.pixelWidth, bbox.pixelHeight)
       const frame = new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.byteLength)
       if (pendingWrite) {
         await pendingWrite
         pendingWrite = null
       }
-      if (options.signal?.aborted) throw new Error('Avatar rendering cancelled')
+      throwIfSignalAborted(signal)
       pendingWrite = api.encodeFrame(encodeId, frame)
     }
     if (pendingWrite) {
@@ -142,11 +167,17 @@ export async function renderDroneRoamToWebm(
     }
     const output = await api.encodeFinish(encodeId)
     encodeId = null
-    if (options.signal?.aborted) {
+    if (signal?.aborted) {
       await api.releaseRendered?.([output]).catch(() => undefined)
       throw new Error('Avatar rendering cancelled')
     }
-    return { path: output, start: overlay.start + roam.start, duration: roam.duration, x: bbox.x, y: bbox.y, width: bbox.width, height: bbox.height }
+    // The cache keeps its own copy when it can; a failed store keeps the encoder's file.
+    const finalPath = await persistAvatarRender(api, roamKey, output, cacheOpts)
+    if (signal?.aborted) {
+      if (finalPath === output) await api.releaseRendered?.([output]).catch(() => undefined)
+      throw new Error('Avatar rendering cancelled')
+    }
+    return placed(finalPath)
   } catch (error) {
     if (pendingWrite) await pendingWrite.catch(() => undefined)
     if (encodeId) await api.encodeCancel(encodeId).catch(() => undefined)

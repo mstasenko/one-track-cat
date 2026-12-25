@@ -1,11 +1,10 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { createInterface } from 'node:readline'
 import { join } from 'node:path'
 import type { AvatarAiSpeechTrack } from '../avatar-types'
 import { avatarWorkerScriptPath } from './avatar-models'
 import { detectSwearSpansFromWords, type TimedWord } from './avatar-profanity'
 import { accessibleIntelDecodeDevices, hardwareLabelForRenderNode } from './export-encoder'
 import { restrictedIntelRenderNode } from './intel-device'
+import { authorizationUnavailable, readJsonLines, spawnPackPython } from './pack-python'
 
 const MAX_LINE_BYTES = 64_000_000
 
@@ -81,15 +80,6 @@ function parseWorkerResult(raw: WorkerRawResult): { track: AvatarAiSpeechTrack; 
   }
 }
 
-export function shouldFallbackToCpu(
-  elevated: string | undefined,
-  readyReceived: boolean,
-  aborted: boolean,
-  code: number | null
-): boolean {
-  return Boolean(elevated) && !readyReceived && !aborted && (code === 126 || code === 127)
-}
-
 export async function resolveElevatedAvatarNode(useCpuOnly: boolean): Promise<string | undefined> {
   if (useCpuOnly) return undefined
   for (const node of await accessibleIntelDecodeDevices()) {
@@ -109,17 +99,9 @@ async function runAvatarAiWorkerAttempt(
   if (useCpuOnly) args.push('--cpu')
   const elevated = await resolveElevatedAvatarNode(useCpuOnly)
   if (options.signal?.aborted) throw new Error('Avatar AI analysis cancelled')
-  const child: ChildProcessWithoutNullStreams = spawn(
-    elevated ? '/usr/bin/pkexec' : python,
-    elevated ? ['--disable-internal-agent', python, ...args] : args,
-    { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }
-  )
-  let diagnostic = ''
+  const child = spawnPackPython(python, args, Boolean(elevated))
   let readyReceived = false
   let settled = false
-  child.stderr.on('data', (chunk: Buffer) => {
-    diagnostic = (diagnostic + chunk.toString('utf8')).slice(-4096)
-  })
   const cleanup = (): void => {
     // EOF triggers cooperative worker exit; never SIGKILL a pkexec wrapper and orphan its root child.
     try { child.stdin.end() } catch { /* ignore */ }
@@ -142,53 +124,47 @@ async function runAvatarAiWorkerAttempt(
         resolve(result)
       }
     }
-    const lines = createInterface({ input: child.stdout })
-    lines.on('line', (line) => {
-      if (line.length > MAX_LINE_BYTES) {
-        finish(new Error('Avatar AI worker response exceeded size limit'))
-        return
+    const diagnostic = readJsonLines(child, MAX_LINE_BYTES, (message) => {
+      const msg = message as {
+        ready?: boolean
+        progress?: { stage?: string; fraction?: number }
+        result?: WorkerRawResult
+        error?: string
       }
-      try {
-        const msg = JSON.parse(line) as {
-          ready?: boolean
-          progress?: { stage?: string; fraction?: number }
-          result?: WorkerRawResult
-          error?: string
+      if (msg.ready) {
+        if (options.signal?.aborted) {
+          finish(new Error('Avatar AI analysis cancelled'))
+          return
         }
-        if (msg.ready) {
-          if (options.signal?.aborted) {
-            finish(new Error('Avatar AI analysis cancelled'))
-            return
-          }
-          readyReceived = true
-          const payload = {
-            action: 'analyze',
-            audioPath: options.audioPath,
-            modelsDir: options.modelsDir,
-            enableEmotion: options.enableEmotion ?? true,
-            enableSeparator: Boolean(options.enableSeparator && options.separatorXml),
-            separatorXml: options.separatorXml ?? null
-          }
-          child.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
-            if (err) finish(err)
-          })
-        } else if (msg.progress) {
-          options.onProgress?.(msg.progress.stage ?? 'Analyzing speech', msg.progress.fraction ?? 0)
-        } else if (msg.error) {
-          finish(new Error(msg.error))
-        } else if (msg.result) {
-          finish(null, parseWorkerResult(msg.result).track)
+        readyReceived = true
+        const payload = {
+          action: 'analyze',
+          audioPath: options.audioPath,
+          modelsDir: options.modelsDir,
+          enableEmotion: options.enableEmotion ?? true,
+          enableSeparator: Boolean(options.enableSeparator && options.separatorXml),
+          separatorXml: options.separatorXml ?? null
         }
-      } catch {
-        finish(new Error('Invalid Avatar AI worker response'))
+        child.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
+          if (err) finish(err)
+        })
+      } else if (msg.progress) {
+        options.onProgress?.(msg.progress.stage ?? 'Analyzing speech', msg.progress.fraction ?? 0)
+      } else if (typeof msg.error === 'string') {
+        // An exception without text (MemoryError()) arrives as an empty error and must still end the analysis.
+        finish(new Error(msg.error || 'Avatar AI worker failed'))
+      } else if (msg.result) {
+        finish(null, parseWorkerResult(msg.result).track)
       }
+    }, (tooLarge) => {
+      finish(new Error(tooLarge ? 'Avatar AI worker response exceeded size limit' : 'Invalid Avatar AI worker response'))
     })
     child.stdin.on('error', (err) => finish(err))
     child.once('error', (err) => finish(err))
     child.once('close', (code) => {
       if (settled) return
       const aborted = Boolean(options.signal?.aborted)
-      if (shouldFallbackToCpu(elevated, readyReceived, aborted, code)) {
+      if (!aborted && authorizationUnavailable(Boolean(elevated), readyReceived, code)) {
         settled = true
         options.signal?.removeEventListener('abort', onAbort)
         options.onProgress?.('GPU authorization unavailable; continuing using CPU', 0)
@@ -197,7 +173,7 @@ async function runAvatarAiWorkerAttempt(
       }
       finish(new Error(aborted
         ? 'Avatar AI analysis cancelled'
-        : `Avatar AI worker exited (${code}): ${diagnostic.trim()}`))
+        : `Avatar AI worker exited (${code}): ${diagnostic().trim()}`))
     })
   })
 }

@@ -1,3 +1,4 @@
+import { avatarItem } from '../avatar-items'
 import {
   avatarCanvasExpansion,
   avatarDesks,
@@ -5,9 +6,12 @@ import {
   avatarHats,
   avatarLightings,
   avatarNeckwear,
+  avatarPets,
   avatarSpeechModes,
+  defaultAvatarSettings,
   type AvatarNeckwear
 } from '../avatar-types'
+import { currentId } from '../renamed-ids'
 import { mediaAnimationPresets } from '../types'
 import { number, oneOf, record, text, type UnknownRecord } from './validation-values'
 
@@ -17,11 +21,25 @@ function optionalNumberRange(value: unknown, label: string, minimum: number, max
 
 export function validateAvatarSettings(value: unknown): void {
   const input = record(value, 'Avatar settings')
-  oneOf(input.hat, avatarHats, 'Avatar hat')
-  oneOf(input.glasses, avatarGlasses, 'Avatar glasses')
-  oneOf(input.neckwear, avatarNeckwear, 'Avatar neckwear')
-  oneOf(input.desk, avatarDesks, 'Avatar desk')
-  oneOf(input.lighting, avatarLightings, 'Avatar lighting')
+  // Settings are validated in place and kept, so renamed ids are replaced in place (as the desk fallback below).
+  // A project from a newer version may name an item or lighting this one lacks: it gets the default (none, or the
+  // default lighting), not an error. Only strings fall back; any other value is malformed and fails.
+  // Pets were worn in the hat slot until they got their own: a stored pet hat moves to the pet slot and the hat becomes
+  // none, so the look is kept and saves back in the new form. Settings without a pet field have no pet.
+  const hat = currentId(input.hat)
+  if (typeof hat === 'string' && avatarItem(hat)?.slot === 'pet') {
+    input.pet = hat
+    input.hat = 'none'
+  }
+  input.pet ??= 'none'
+  const fields = { hat: avatarHats, glasses: avatarGlasses, neckwear: avatarNeckwear, pet: avatarPets, lighting: avatarLightings }
+  for (const [key, ids] of Object.entries(fields) as [keyof typeof fields, readonly string[]][]) {
+    const id = currentId(input[key])
+    input[key] = typeof id === 'string' && !ids.includes(id) ? defaultAvatarSettings[key] : id
+    oneOf(input[key], ids, `Avatar ${key}`)
+  }
+  // The same for a desk style, here for any value: it gets the gaming desk.
+  if (!(avatarDesks as readonly unknown[]).includes(input.desk)) input.desk = 'gaming'
   number(input.expressionStrength, 'Expression strength', 0, 1.5)
   number(input.headMotion, 'Head motion', 0, 1.5)
   number(input.pawReactivity, 'Paw reactivity', 0, 1.5)

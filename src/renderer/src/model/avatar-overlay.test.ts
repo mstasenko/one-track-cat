@@ -2,11 +2,14 @@ import { describe, expect, it, vi } from 'vitest'
 import type { EditSession, SavedSession } from '@shared/types'
 import { avatarCanvasExpansion, avatarExpandedBox, avatarExpandedSize, defaultAvatarSettings } from '@shared/avatar-types'
 import {
+  avatarFullPreviewKey,
   avatarRenderKey,
   avatarTimelineKey,
   buildAvatarPerformance,
+  candidateAvatarSpan,
   clearAvatarRendererCache,
   defaultAvatarOverlay,
+  findOverlappingAvatar,
   getAppliedAvatarPreview,
   loadAvatarAnalysis,
   renderAvatarToWebm,
@@ -15,6 +18,7 @@ import {
 import { setAppliedAvatarPreview } from './avatar-preview-cache'
 import { restoredEditorState, savedSession, sessionAfterMarkedRemoval } from './store-session'
 import { prepareExportRequest } from './export-request'
+import { useEditorStore } from './store'
 import { ExportFallbackError } from '../avatar/pixel-pack'
 import * as avatarWebgl from '../avatar/webgl'
 
@@ -56,11 +60,14 @@ function makeSession(marks: number[] = [], short = false): EditSession {
 
 describe('avatar overlay model and RAM cleanup helpers', () => {
   it('places avatar across the marked range when selected, or across the whole video otherwise', () => {
-    const whole = defaultAvatarOverlay(makeSession([]), '/assets/tilly.jpg')
+    const whole = defaultAvatarOverlay(makeSession([]), '/assets/tilly.jpg', () => 0.3)
     expect(whole.start).toBe(0)
     expect(whole.duration).toBeCloseTo(16, 4)
     expect(whole.width).toBeLessThan(whole.height) // Square in 16:9 pixels
     expect(whole.animation).toBe('fade')
+    // The appearance is drawn from every entrance but None.
+    const appearance = (sample: number): unknown => defaultAvatarOverlay(makeSession([]), '/assets/tilly.jpg', () => sample).animation
+    expect([0, 0.5, 0.999, 1].map(appearance)).toEqual(['pop', 'bounce', 'shake', 'shake'])
 
     const marked = defaultAvatarOverlay(makeSession([2, 8]), '/assets/tilly.jpg')
     expect(marked.start).toBe(2)
@@ -83,10 +90,14 @@ describe('avatar overlay model and RAM cleanup helpers', () => {
       const session = makeSession()
       expect(avatarTimelineKey(session, 0, 5)).toContain('main.mp4')
       expect(avatarTimelineKey(session, 0, 5, 'ai')).not.toBe(avatarTimelineKey(session, 0, 5, 'standard'))
-      const a = await loadAvatarAnalysis(session, 0, 5)
-      const b = await loadAvatarAnalysis(session, 0, 5)
+      const a = await loadAvatarAnalysis(session, 0, 5, 'standard')
+      const b = await loadAvatarAnalysis(session, 0, 5, 'standard')
       expect(a).toBe(b)
       expect(analyze).toHaveBeenCalledTimes(1)
+      // Degraded AI analysis (no aiTrack) is not retained so retries re-attempt AI.
+      await loadAvatarAnalysis(session, 0, 5, 'ai')
+      await loadAvatarAnalysis(session, 0, 5, 'ai')
+      expect(analyze).toHaveBeenCalledTimes(3)
       const perf = buildAvatarPerformance(a, 1)
       expect(perf.pose(0.1).yaw).toBe(0)
       const withSwear = buildAvatarPerformance({ ...a, swearSpans: [{ start: 1, end: 1.5, word: 'shit' }] }, 1)
@@ -131,9 +142,9 @@ describe('avatar overlay model and RAM cleanup helpers', () => {
       // Applied preview video is cached by render key (ignoring placement/opacity) and reused on export.
       const releaseRendered = vi.fn().mockResolvedValue(undefined)
       ;(globalThis as unknown as { window: unknown }).window = { otc: { avatar: { releaseRendered } } }
-      const key = avatarRenderKey(avatarTimelineKey(session, avatar.start, avatar.duration, 'ai'), avatar)
+      const key = avatarFullPreviewKey(session, avatar)
       const movedAvatar = { ...avatar, x: 0.1, y: 0.1, opacity: 0.5 }
-      expect(avatarRenderKey(avatarTimelineKey(session, movedAvatar.start, movedAvatar.duration, 'ai'), movedAvatar)).toBe(key)
+      expect(avatarFullPreviewKey(session, movedAvatar)).toBe(key)
       let changes = 0
       const unsub = subscribeAvatarPreviews(() => { changes += 1 })
       setAppliedAvatarPreview(avatar.id, { path: '/tmp/applied-1.webm', url: 'media:///tmp/applied-1.webm', key, fps: 24 })
@@ -280,10 +291,10 @@ describe('avatar overlay model and RAM cleanup helpers', () => {
         expect(outOverlay.renderedVideoPath).toBe('/tmp/wings.webm')
       }
     } finally {
+      clearAvatarRendererCache()
       webglSpy.mockRestore()
       ;(globalThis as unknown as { window: unknown }).window = prevWindow
       ;(globalThis as unknown as { document: unknown }).document = prevDocument
-      clearAvatarRendererCache()
     }
   })
 
@@ -390,6 +401,62 @@ describe('avatar overlay model and RAM cleanup helpers', () => {
       ;(globalThis as unknown as { window: unknown }).window = prevWindow
       ;(globalThis as unknown as { document: unknown }).document = prevDocument
       clearAvatarRendererCache()
+    }
+  })
+
+  it('detects overlapping Cat Avatar spans and guards concurrent store.addAvatar calls', async () => {
+    const withRange = (marks: number[], playhead: number): EditSession => ({ ...makeSession(marks), playhead })
+    const base = makeSession([])
+    const wholeAvatar = defaultAvatarOverlay(base, '/tmp/tilly.jpg')
+    expect(candidateAvatarSpan(base)).toEqual([0, 16])
+    expect(findOverlappingAvatar({ ...base, overlays: [wholeAvatar] })).toBe(wholeAvatar)
+    expect(findOverlappingAvatar({ ...withRange([2, 8], 5), overlays: [wholeAvatar] })).toBe(wholeAvatar)
+
+    const firstMarked = defaultAvatarOverlay(withRange([10], 5), '/tmp/tilly.jpg')
+    expect([firstMarked.start, firstMarked.duration]).toEqual([0, 10])
+    expect(findOverlappingAvatar({ ...withRange([5, 15], 10), overlays: [firstMarked] })).toBe(firstMarked)
+    expect(findOverlappingAvatar({ ...withRange([2, 8], 5), overlays: [firstMarked] })).toBe(firstMarked)
+    expect(findOverlappingAvatar({ ...withRange([], 7), overlays: [firstMarked] })).toBe(firstMarked)
+    expect(findOverlappingAvatar({ ...withRange([10], 12), overlays: [firstMarked] })).toBeUndefined()
+    expect(findOverlappingAvatar({ ...withRange([12], 14), overlays: [firstMarked] })).toBeUndefined()
+
+    const edge = withRange([15.95], 15.98)
+    expect(candidateAvatarSpan(edge)[0]).toBeCloseTo(15.9, 6)
+    expect(candidateAvatarSpan(edge)[1]).toBeCloseTo(16, 6)
+    expect(findOverlappingAvatar({ ...edge, overlays: [{ ...firstMarked, start: 15.8, duration: 0.15 }] })).toBeDefined()
+
+    const prevWindow = (globalThis as unknown as { window?: unknown }).window
+    const resolvers: ((value: { photoPath: string; coatPath: string }) => void)[] = []
+    const defaults = vi.fn(() => new Promise<{ photoPath: string; coatPath: string }>((resolve) => {
+      resolvers.push(resolve)
+    }))
+    ;(globalThis as unknown as { window: unknown }).window = { otc: { avatar: { defaults } } }
+    useEditorStore.setState({ session: withRange([10], 5), history: [], future: [], gesture: null, error: null })
+    try {
+      const p1 = useEditorStore.getState().addAvatar()
+      const p2 = useEditorStore.getState().addAvatar()
+      for (const resolve of resolvers) resolve({ photoPath: '/tmp/tilly.jpg', coatPath: '/tmp/coat.jpg' })
+      await Promise.all([p1, p2])
+      expect(useEditorStore.getState().session?.overlays).toHaveLength(1)
+      expect(useEditorStore.getState().history).toHaveLength(1)
+
+      // Overlapping marked range returns before calling defaults().
+      defaults.mockClear()
+      useEditorStore.setState((state) => ({ session: state.session ? { ...state.session, marks: [5, 15], playhead: 10 } : null }))
+      await useEditorStore.getState().addAvatar()
+      expect(defaults).not.toHaveBeenCalled()
+      expect(useEditorStore.getState().session?.overlays).toHaveLength(1)
+      expect(useEditorStore.getState().history).toHaveLength(1)
+
+      // Touching adjacent marked range [10, 16] succeeds cleanly.
+      defaults.mockResolvedValue({ photoPath: '/tmp/tilly.jpg', coatPath: '/tmp/coat.jpg' })
+      useEditorStore.setState((state) => ({ session: state.session ? { ...state.session, marks: [10], playhead: 12 } : null }))
+      await useEditorStore.getState().addAvatar()
+      expect(defaults).toHaveBeenCalledTimes(1)
+      expect(useEditorStore.getState().session?.overlays).toHaveLength(2)
+      expect(useEditorStore.getState().history).toHaveLength(2)
+    } finally {
+      ;(globalThis as unknown as { window: unknown }).window = prevWindow
     }
   })
 })

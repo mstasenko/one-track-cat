@@ -1,18 +1,21 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { avatarCanvasExpansion, avatarExpandedSize } from '@shared/avatar-types'
 import type { AvatarOverlay, EditSession } from '@shared/types'
 import { createAvatarRenderer, type AvatarRenderer } from '../avatar/webgl'
-import { applyAvatarSettings } from '../avatar/speech'
+import { evaluateScreenRoam, roamsScreen } from '../avatar/drone-event'
 import {
-  avatarRenderKey,
-  avatarTimelineKey,
+  avatarFullPreviewKey,
   getAppliedAvatarPreview,
+  hydrateCachedAvatarPreview,
+  noteLatestOverlayKey,
   subscribeAvatarPreviews,
   type AppliedAvatarPreview
 } from '../model/avatar-overlay'
-import { useMediaUrl } from './useMediaUrl'
+import { avatarItemPreview, subscribeAvatarItemPreview } from '../model/avatar-item-preview'
+import { useAvatarCoatUrl, useMediaUrl } from './useMediaUrl'
 import { mediaSource, overlayNeedsResync } from './preview-media'
 import { overlayAnimationStyle } from './overlay-animation'
+import { useAvatarStageDraw } from './useAvatarStageDraw'
 
 interface AvatarCanvasProps {
   session: EditSession
@@ -28,8 +31,8 @@ function previewTargetTime(video: HTMLVideoElement, expected: number, fallbackDu
   return Math.min(expected, duration)
 }
 
-function avatarElementStyle(overlay: AvatarOverlay, outputTime: number): React.CSSProperties {
-  const base = overlayAnimationStyle(overlay, outputTime)
+function avatarElementStyle(overlay: AvatarOverlay, outputTime: number, bypassAnimation = false): React.CSSProperties {
+  const base = bypassAnimation ? {} : overlayAnimationStyle(overlay, outputTime)
   const { xPad, topPad } = avatarCanvasExpansion(overlay.avatar.neckwear)
   if (xPad === 0 && topPad === 0) return base
   return {
@@ -76,6 +79,7 @@ function AppliedAvatarVideo({
 
   return (
     <video
+      key={applied.url}
       ref={videoRef}
       className="avatar-preview-canvas"
       src={mediaSource(applied.url)}
@@ -91,29 +95,27 @@ function AppliedAvatarVideo({
 
 function StaticAvatarCanvas({
   overlay,
-  outputTime
+  chosenPet,
+  outputTime,
+  playing,
+  turning
 }: {
   overlay: AvatarOverlay
+  chosenPet: AvatarOverlay['avatar']['pet']
   outputTime: number
+  playing: boolean
+  /** The wardrobe points at an item: the cat turns and talks, wherever the playhead is (PreviewOverlays keeps it shown). */
+  turning: boolean
 }): React.JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const rendererRef = useRef<AvatarRenderer | null>(null)
   const loadedPhotoUrlRef = useRef<string | null>(null)
   const photoUrl = useMediaUrl(overlay.path)
-  const [coatPath, setCoatPath] = useState<string | undefined>(undefined)
-  const coatUrl = useMediaUrl(coatPath)
+  const coatUrl = useAvatarCoatUrl()
   const [renderEpoch, setRenderEpoch] = useState(0)
   const [contextGeneration, setContextGeneration] = useState(0)
   const [contextLost, setContextLost] = useState(false)
   const { width, height } = avatarExpandedSize(overlay.avatar.neckwear, PREVIEW_CANVAS_SIZE)
-
-  useEffect(() => {
-    let active = true
-    void window.otc.avatar?.defaults().then((defaults) => {
-      if (active) setCoatPath(defaults.coatPath)
-    }).catch(() => undefined)
-    return () => { active = false }
-  }, [])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -174,14 +176,16 @@ function StaticAvatarCanvas({
     return () => { active = false }
   }, [photoUrl, renderEpoch])
 
-  // Draw static styled pose ONLY when portrait, appearance, or expanded canvas dimensions change.
-  useEffect(() => {
-    const renderer = rendererRef.current
-    if (!renderer || contextLost || renderer.isContextLost()) return
-    const pose = applyAvatarSettings({ yaw: 0, pitch: 0, roll: 0, open: 0 }, overlay.avatar, 0)
-    renderer.draw(pose, true)
-  }, [renderEpoch, contextLost, overlay.avatar, width, height])
+  // SoloDroneOverlay draws the roaming pet; the cat must not keep a second one at home meanwhile. It roams only while
+  // the chosen pet roams (and then shows a pointed-at roaming pet), so the roam follows the chosen pet.
+  const localTime = Math.max(0, Math.min(overlay.duration, outputTime - overlay.start))
+  const droneDetached = roamsScreen(overlay.avatar.pet) && evaluateScreenRoam(localTime, overlay.duration,
+    overlay.avatar.droneSeed, chosenPet, { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height }) !== null
 
+  // A still picture when the portrait, the look or the roam state changes; a turning cat while the wardrobe points.
+  useAvatarStageDraw(rendererRef, renderEpoch, overlay.avatar, droneDetached, turning, { width, height })
+
+  // Entrance and exit animations would fade the cat out while the wardrobe shows it outside its span.
   return (
     <canvas
       ref={canvasRef}
@@ -189,22 +193,32 @@ function StaticAvatarCanvas({
       width={width}
       height={height}
       aria-label={overlay.name}
-      style={avatarElementStyle(overlay, outputTime)}
+      style={avatarElementStyle(overlay, outputTime, !playing || turning)}
     />
   )
 }
 
 export function AvatarCanvas({ session, overlay, outputTime, playing }: AvatarCanvasProps): React.JSX.Element {
-  const speechMode = overlay.avatar.speechMode ?? 'ai'
-  const timelineKey = avatarTimelineKey(session, overlay.start, overlay.duration, speechMode)
-  const renderKey = avatarRenderKey(timelineKey, overlay)
+  const renderKey = avatarFullPreviewKey(session, overlay)
   const applied = useSyncExternalStore(
     subscribeAvatarPreviews,
     () => getAppliedAvatarPreview(overlay.id, renderKey),
     () => null
   )
-  if (applied) {
+  const itemPreview = useSyncExternalStore(subscribeAvatarItemPreview, () => avatarItemPreview(overlay.id), () => null)
+  // Memoized: the static canvas redraws whenever the avatar settings object changes, and playback re-renders every frame.
+  const shown = useMemo(
+    () => itemPreview ? { ...overlay, avatar: { ...overlay.avatar, ...itemPreview } } : overlay,
+    [overlay, itemPreview]
+  )
+  // Cache keys come from the real overlay only: an item the picker points at is never applied or cached.
+  useEffect(() => {
+    noteLatestOverlayKey(overlay.id, renderKey)
+    if (!applied) void hydrateCachedAvatarPreview(overlay, session)
+  }, [applied, overlay, session, renderKey])
+  // The applied video shows the chosen wardrobe; a pointed-at item is drawn live instead, on a turning cat.
+  if (applied && !itemPreview) {
     return <AppliedAvatarVideo applied={applied} overlay={overlay} outputTime={outputTime} playing={playing} />
   }
-  return <StaticAvatarCanvas overlay={overlay} outputTime={outputTime} />
+  return <StaticAvatarCanvas overlay={shown} chosenPet={overlay.avatar.pet} outputTime={outputTime} playing={playing} turning={itemPreview !== null} />
 }

@@ -8,6 +8,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import avatar_speaker as speaker
+from test_output import run_tests
 
 
 class SpeakerTests(unittest.TestCase):
@@ -168,4 +169,4 @@ class SpeakerTests(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    raise SystemExit(run_tests())

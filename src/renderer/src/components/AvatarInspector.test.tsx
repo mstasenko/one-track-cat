@@ -8,6 +8,7 @@ import {
   avatarHats,
   avatarLightings,
   avatarNeckwear,
+  avatarPets,
   defaultAvatarSettings,
   randomizeAvatarSettings
 } from '@shared/avatar-types'
@@ -27,6 +28,24 @@ afterEach(() => {
   container = null
   vi.restoreAllMocks()
 })
+
+function trigger(slot: string): HTMLButtonElement {
+  const button = container?.querySelector<HTMLButtonElement>(`button[role="combobox"][aria-label="${slot}"]`)
+  if (!button) throw new Error(`no ${slot} picker`)
+  return button
+}
+
+function openPicker(slot: string): HTMLElement {
+  act(() => { trigger(slot).click() })
+  const list = container?.querySelector<HTMLElement>(`[role="listbox"][aria-label="${slot}"]`)
+  if (!list) throw new Error(`${slot} picker did not open`)
+  return list
+}
+
+function chooseItem(slot: string, value: string): void {
+  const item = openPicker(slot).querySelector<HTMLElement>(`[role="option"][data-value="${value}"]`)
+  act(() => { item?.click() })
+}
 
 function sampleOverlay(): AvatarOverlay {
   return {
@@ -63,36 +82,22 @@ describe('AvatarInspector', () => {
       await Promise.resolve()
     })
 
-    const hatSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Hat"]')
-    expect(hatSelect).toBeTruthy()
-    act(() => {
-      if (!hatSelect) return
-      hatSelect.value = 'wizard-sorting'
-      hatSelect.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    chooseItem('Hat', 'wizard-crooked-hat')
     expect(onChange).toHaveBeenCalledWith({
-      avatar: expect.objectContaining({ hat: 'wizard-sorting' }) as unknown
+      avatar: expect.objectContaining({ hat: 'wizard-crooked-hat' }) as unknown
     })
 
-    const neckwear = container.querySelector<HTMLSelectElement>('select[aria-label="Neckwear"]')
-    const angel = neckwear?.querySelector('optgroup[label="Angel & Demon"] option[value="angel-wings"]')
+    const neckwear = openPicker('Neckwear')
+    const angel = neckwear.querySelector('[role="group"] [role="option"][data-value="angel-wings"]')
+    expect(angel?.closest('[role="group"]')?.firstElementChild?.textContent).toBe('Angel & Demon')
     expect(angel?.nextElementSibling?.textContent).toBe('Light Wings')
-    act(() => {
-      if (!neckwear) return
-      neckwear.value = 'angel-light-wings'
-      neckwear.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    act(() => { trigger('Neckwear').click() })
+    chooseItem('Neckwear', 'angel-light-wings')
     expect(onChange).toHaveBeenCalledWith({
       avatar: expect.objectContaining({ neckwear: 'angel-light-wings' }) as unknown
     })
 
-    const lightingSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Lighting"]')
-    expect(lightingSelect).toBeTruthy()
-    act(() => {
-      if (!lightingSelect) return
-      lightingSelect.value = 'cyberpunk'
-      lightingSelect.dispatchEvent(new Event('change', { bubbles: true }))
-    })
+    chooseItem('Lighting', 'cyberpunk')
     expect(onChange).toHaveBeenCalledWith({
       avatar: expect.objectContaining({ lighting: 'cyberpunk' }) as unknown
     })
@@ -135,6 +140,7 @@ describe('AvatarInspector', () => {
     expect(avatarHats).toContain(lastCall?.avatar?.hat)
     expect(avatarGlasses).toContain(lastCall?.avatar?.glasses)
     expect(avatarNeckwear).toContain(lastCall?.avatar?.neckwear)
+    expect(avatarPets).toContain(lastCall?.avatar?.pet)
     expect(avatarDesks).toContain(lastCall?.avatar?.desk)
     expect(avatarLightings).toContain(lastCall?.avatar?.lighting)
     expect(lastCall?.avatar?.speechMode).toBe('ai')
@@ -145,6 +151,54 @@ describe('AvatarInspector', () => {
     expect(forcedZero.speechMode).toBe('standard')
     expect(forcedZero.fluffiness).toBeGreaterThanOrEqual(0.5)
     expect(forcedZero.fluffiness).toBeLessThanOrEqual(1.5)
+  })
+
+  it('randomizes a pet apart from the hat, with no pet in most looks', () => {
+    let pets = 0
+    let hatAndPet = 0
+    for (let i = 0; i < 300; i += 1) {
+      // A fixed sequence that visits every part of [0, 1) for each draw.
+      let k = i
+      const look = randomizeAvatarSettings(defaultAvatarSettings, () => (k = (k * 7919 + 104729) % 1000) / 1000)
+      if (look.pet !== 'none') pets += 1
+      if (look.pet !== 'none' && look.hat !== 'none') hatAndPet += 1
+    }
+    expect(pets / 300).toBeGreaterThan(0.2)
+    expect(pets / 300).toBeLessThan(0.5)
+    expect(hatAndPet).toBeGreaterThan(0)
+  })
+
+  it('randomizes to a desk style and never removes the desk', () => {
+    const picked = new Set<string>()
+    for (let i = 0; i < 64; i += 1) {
+      const sample = (i + 0.5) / 64
+      picked.add(randomizeAvatarSettings({ ...defaultAvatarSettings, desk: 'none' }, () => sample).desk)
+    }
+    expect(picked.has('none')).toBe(false)
+    expect([...picked].sort()).toEqual(avatarDesks.filter((desk) => desk !== 'none').sort())
+  })
+
+  it('keeps the item picker groups, order and labels', async () => {
+    ;(window as unknown as { otc: unknown }).otc = { getPathUrl: vi.fn().mockResolvedValue('media:///assets/tilly.jpg'), avatar: {} }
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+    await act(async () => {
+      root?.render(<AvatarInspector overlay={sampleOverlay()} onChange={vi.fn()} />)
+      await Promise.resolve()
+    })
+    const line = (option: Element): string => `${option.getAttribute('data-value') ?? ''}: ${option.textContent}`
+    const listing = (list: Element): string[] => Array.from(list.children).flatMap((child) =>
+      child.getAttribute('role') === 'group'
+        ? [`# ${child.firstElementChild?.textContent ?? ''}`, ...Array.from(child.querySelectorAll('[role="option"]')).map(line)]
+        : [line(child)])
+    const picker = ['Hat', 'Glasses', 'Neckwear', 'Pet'].flatMap((slot) => {
+      const list = openPicker(slot)
+      const lines = [`## ${slot}`, ...listing(list)]
+      act(() => { trigger(slot).click() })
+      return lines
+    })
+    await expect(picker.join('\n') + '\n').toMatchFileSnapshot('./avatar-picker.golden.txt')
   })
 
   it('keeps the inspector free of AI status notes and uses Precise/Basic speech labels', async () => {
@@ -189,7 +243,7 @@ describe('AvatarInspector', () => {
       marks: [],
       focusZooms: []
     }
-    const { avatarRenderKey, avatarTimelineKey, clearAvatarRendererCache } = await import('../model/avatar-overlay')
+    const { avatarFullPreviewKey, clearAvatarRendererCache } = await import('../model/avatar-overlay')
     const { setAppliedAvatarPreview } = await import('../model/avatar-preview-cache')
     clearAvatarRendererCache()
     ;(window as unknown as { otc: unknown }).otc = {
@@ -218,7 +272,7 @@ describe('AvatarInspector', () => {
       opts?.onProgress?.({ phase: 'rendering', fraction: 0.9, etaSeconds: 0.4, message: 'Rendering 90%' })
       opts?.onProgress?.({ phase: 'rendering', fraction: 0.95, etaSeconds: 120, message: 'Rendering 95%' })
       opts?.onProgress?.({ phase: 'rendering', fraction: 0.98, etaSeconds: 12, message: 'Rendering 98%' })
-      const previewKey = avatarRenderKey(avatarTimelineKey(session, overlay.start, overlay.duration, 'ai'), overlay)
+      const previewKey = avatarFullPreviewKey(session, overlay)
       const applied = { path: '/tmp/preview.webm', url: 'media:///tmp/preview.webm', key: previewKey, fps: 24 }
       setAppliedAvatarPreview(overlay.id, applied)
       return Promise.resolve(applied)
@@ -329,5 +383,59 @@ describe('AvatarInspector', () => {
       await Promise.resolve()
     })
     expect(container.querySelector('.avatar-ai-notice')).toBeNull()
+  })
+
+  it('keeps unapplied avatar visible when paused on fade start frame while playing and applied views still fade', async () => {
+    const fadeOverlay: AvatarOverlay = { ...sampleOverlay(), animation: 'fade' }
+    const session = {
+      canvas: { width: 1920, height: 1080, fps: 30, fit: 'contain' as const },
+      sources: [],
+      segments: [],
+      overlays: [fadeOverlay],
+      selectedOverlayId: fadeOverlay.id,
+      playhead: 0,
+      marks: [],
+      focusZooms: []
+    }
+    const { avatarFullPreviewKey, clearAvatarRendererCache } = await import('../model/avatar-overlay')
+    const { setAppliedAvatarPreview } = await import('../model/avatar-preview-cache')
+    const avatarWebgl = await import('../avatar/webgl')
+    vi.spyOn(avatarWebgl, 'createAvatarRenderer').mockRejectedValue(new Error('no webgl in jsdom'))
+    clearAvatarRendererCache()
+    ;(window as unknown as { otc: unknown }).otc = {
+      getPathUrl: vi.fn().mockResolvedValue('media:///assets/tilly.jpg'),
+      avatar: {
+        defaults: vi.fn().mockResolvedValue({ photoPath: '/assets/tilly.jpg', coatPath: '/assets/coat.jpg' }),
+        releaseRendered: vi.fn().mockResolvedValue(undefined)
+      }
+    }
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => undefined)
+    container = document.createElement('div')
+    document.body.appendChild(container)
+    root = createRoot(container)
+
+    await act(async () => {
+      root?.render(<AvatarCanvas session={session} overlay={fadeOverlay} outputTime={fadeOverlay.start} playing={false} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(container.querySelector('canvas')?.style.opacity).not.toBe('0')
+
+    await act(async () => {
+      root?.render(<AvatarCanvas session={session} overlay={fadeOverlay} outputTime={fadeOverlay.start} playing={true} />)
+      await Promise.resolve()
+    })
+    expect(container.querySelector('canvas')?.style.opacity).toBe('0')
+
+    const key = avatarFullPreviewKey(session, fadeOverlay)
+    await act(async () => {
+      setAppliedAvatarPreview(fadeOverlay.id, { path: '/tmp/preview.webm', url: 'media:///tmp/preview.webm', key, fps: 24 })
+      root?.render(<AvatarCanvas session={session} overlay={fadeOverlay} outputTime={fadeOverlay.start} playing={false} />)
+      await Promise.resolve()
+    })
+    expect(container.querySelector('video')?.style.opacity).toBe('0')
+
+    act(() => { root?.unmount(); root = null })
+    clearAvatarRendererCache()
   })
 })

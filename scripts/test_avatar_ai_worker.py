@@ -6,6 +6,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import avatar_ai_worker as worker
+from test_output import run_tests
 
 
 SAMPLE_VOCAB = {
@@ -15,6 +16,16 @@ SAMPLE_VOCAB = {
     "C": 19, "F": 20, "G": 21, "Y": 22, "P": 23, "B": 24, "V": 25,
     "K": 26, "'": 27, "X": 28, "J": 29, "Q": 30, "Z": 31,
 }
+
+
+def spelled(steps, letters):
+    """CTC logits that are blank at every step except the {step: character} ones."""
+    logits = np.full((steps, 32), -8.0, dtype=np.float32)
+    logits[:, 0] = 6.0
+    for step, ch in letters.items():
+        logits[step, 0] = -8.0
+        logits[step, SAMPLE_VOCAB[ch]] = 8.0
+    return logits
 
 
 class AvatarAiWorkerTests(unittest.TestCase):
@@ -32,12 +43,7 @@ class AvatarAiWorkerTests(unittest.TestCase):
     def test_decode_ctc_window_extracts_words_and_bilabial_seal(self):
         tables = worker.build_ctc_viseme_tables(SAMPLE_VOCAB)
         # 10 steps over 0.2s -> 0.02s/step: spell "POP"
-        logits = np.full((10, 32), -8.0, dtype=np.float32)
-        logits[:, 0] = 6.0  # blank default
-        seq = {1: "P", 3: "O", 5: "P", 7: "|"}
-        for step, ch in seq.items():
-            logits[step, 0] = -8.0
-            logits[step, SAMPLE_VOCAB[ch]] = 8.0
+        logits = spelled(10, {1: "P", 3: "O", 5: "P", 7: "|"})
         times, seal, open_c, spread, round_c, words = worker.decode_ctc_window(
             logits, 0.0, 0.2, 0.0, 0.2, tables
         )
@@ -54,14 +60,20 @@ class AvatarAiWorkerTests(unittest.TestCase):
 
     def test_decode_ctc_window_respects_core_ownership(self):
         tables = worker.build_ctc_viseme_tables(SAMPLE_VOCAB)
-        logits = np.full((20, 32), -8.0, dtype=np.float32)
-        logits[:, 0] = 6.0
         # Put word "HI" in context [0..0.1) and "OK" in core [0.1..0.3)
-        for idx, ch in [(1, "H"), (2, "I"), (3, "|"), (8, "O"), (9, "K"), (10, "|")]:
-            logits[idx, 0] = -8.0
-            logits[idx, SAMPLE_VOCAB[ch]] = 8.0
+        logits = spelled(20, {1: "H", 2: "I", 3: "|", 8: "O", 9: "K", 10: "|"})
         _, _, _, _, _, words = worker.decode_ctc_window(logits, 0.0, 0.4, 0.1, 0.3, tables)
         self.assertEqual([w[2] for w in words], ["OK"])
+
+    def test_decode_ctc_window_times_follow_the_network_hop(self):
+        tables = worker.build_ctc_viseme_tables(SAMPLE_VOCAB)
+        # A 9 s window gives 449 logits: a 320-sample hop with a 400-sample receptive field.
+        logits = spelled(449, {100: "O", 101: "K", 110: "|"})
+        times, _, _, _, _, words = worker.decode_ctc_window(logits, 0.0, 9.0, 0.0, 9.0, tables)
+        self.assertAlmostEqual(float(times[0]), 0.0125, places=6)
+        self.assertAlmostEqual(float(times[448]), 8.9725, places=4)
+        self.assertAlmostEqual(words[0][0], 2.0, places=6)
+        self.assertAlmostEqual(words[0][1], 2.2, places=6)
 
     def test_run_ser_windows_skips_unvoiced_regions(self):
         calls = []
@@ -74,9 +86,7 @@ class AvatarAiWorkerTests(unittest.TestCase):
         silent_vad = np.zeros(400, dtype=np.float32)
         hap, ang, sad = worker.run_ser_windows(samples, silent_vad, fake_ser, {"0": "neu", "1": "hap", "2": "ang", "3": "sad"}, 400)
         self.assertEqual(len(calls), 0)
-        self.assertEqual(float(np.max(hap)), 0.0)
-        self.assertEqual(float(np.max(ang)), 0.0)
-        self.assertEqual(float(np.max(sad)), 0.0)
+        self.assertEqual([float(np.max(curve)) for curve in (hap, ang, sad)], [0.0, 0.0, 0.0])
 
         voiced_vad = np.ones(400, dtype=np.float32)
         hap2, _, _ = worker.run_ser_windows(samples, voiced_vad, fake_ser, {"0": "neu", "1": "hap", "2": "ang", "3": "sad"}, 400)
@@ -163,10 +173,7 @@ class AvatarAiWorkerTests(unittest.TestCase):
 
         def fake_ctc(batch):
             seen_ctc.append(batch.shape)
-            steps = batch.shape[1] // 320
-            logits = np.full((steps, 32), -8.0, dtype=np.float32)
-            logits[:, 0] = 6.0
-            return logits
+            return spelled(batch.shape[1] // 320, {})
 
         samples = np.sin(np.linspace(0, 50, 2 * worker.SAMPLE_RATE, dtype=np.float32))
         worker.run_ctc_windows(samples, fake_ctc, SAMPLE_VOCAB, 200, fixed_samples=144000)
@@ -224,12 +231,7 @@ class AvatarAiWorkerTests(unittest.TestCase):
 
         def fake_ctc(batch):
             calls.append(batch.shape)
-            steps = batch.shape[1] // 320
-            logits = np.full((steps, 32), -8.0, dtype=np.float32)
-            logits[:, 0] = 6.0
-            logits[5, 0] = -8.0
-            logits[5, SAMPLE_VOCAB["A"]] = 8.0
-            return logits
+            return spelled(batch.shape[1] // 320, {5: "A"})
 
         # 25 s of silence -> 4 CTC windows (3 full 9 s + 1 tail) -> only 1 GPU call for matching zero shape.
         samples = np.zeros(25 * worker.SAMPLE_RATE, dtype=np.float32)
@@ -444,16 +446,8 @@ class AvatarAiWorkerTests(unittest.TestCase):
         samples[25 * worker.SAMPLE_RATE : 31 * worker.SAMPLE_RATE] = 0.3 * np.sin(2.0 * np.pi * 310.0 * t[25 * worker.SAMPLE_RATE : 31 * worker.SAMPLE_RATE])
 
         def fake_logits(batch):
-            steps = batch.shape[1] // 320
-            logits = np.full((steps, 32), -8.0, dtype=np.float32)
-            logits[:, 0] = 6.0
-            if np.any(batch):
-                idx = SAMPLE_VOCAB["A"] if float(np.max(np.abs(batch[:1000]))) > 0.1 else SAMPLE_VOCAB["O"]
-                logits[10, 0] = -8.0
-                logits[10, idx] = 8.0
-                logits[11, 0] = -8.0
-                logits[11, SAMPLE_VOCAB["|"]] = 8.0
-            return logits
+            letter = "A" if float(np.max(np.abs(batch[:1000]))) > 0.1 else "O"
+            return spelled(batch.shape[1] // 320, {10: letter, 11: "|"} if np.any(batch) else {})
 
         sync_res = worker.run_ctc_windows(samples, fake_logits, SAMPLE_VOCAB, 4800, fixed_samples=144000)
 
@@ -511,4 +505,4 @@ class AvatarAiWorkerTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    raise SystemExit(run_tests())

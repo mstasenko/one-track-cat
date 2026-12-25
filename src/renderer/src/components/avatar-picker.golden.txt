@@ -1,0 +1,261 @@
+## Hat
+none: None
+# Classic
+beanie: Knit Beanie
+cap: Baseball Cap
+crown: Royal Crown
+witch: Halloween Witch Hat
+santa: Christmas Santa Hat
+antlers: Christmas Reindeer Antlers
+party: New Year Party Hat
+new-year-sparkler-headband: New Year Sparkler Headband
+wizard-crooked-hat: Crooked Leather Hat
+# Angel & Demon
+angel-halo: Angel Halo
+demon-horns: Demon Horns
+# Wizard Club
+wizard-club-beanie-red: Club Beanie, Red & Gold
+wizard-club-beanie-green: Club Beanie, Green & Silver
+wizard-club-beanie-blue: Club Beanie, Blue & Bronze
+wizard-club-beanie-yellow: Club Beanie, Yellow & Black
+wizard-diadem: Winged Diadem
+# Alley Cat
+alley-paper-bag: Paper Bag
+alley-straw-hat: Mended Straw Hat
+alley-watch-cap: Dockside Watch Cap
+alley-cone-tip: Street Cone Tip
+alley-cap-crown: Bottle-Cap Crown
+alley-newsboy-cap: Newsboy Cap
+alley-dot-workcap: Dotted Work Cap
+alley-sweep-cap: Sweep’s Cap
+alley-bucket-hat: Dented Bucket Hat
+alley-storm-hat: Storm Hat
+alley-noodle-lid: Noodle-Box Lid
+alley-leaf-cap: Gutter-Leaf Cap
+alley-card-visor: Cardboard Visor
+alley-sardine-helm: Sardine-Tin Helmet
+alley-news-boat: Newsprint Boat
+alley-tin-crown: Tin-Can Crown
+alley-sign-hat: Blank Road-Sign Hat
+alley-straw-tiara: Drinking-Straw Tiara
+alley-knot-bandana: Knotted Bandana Cap
+# Neon City
+neon-antenna-beanie: Antenna Beanie
+neon-aerial-circlet: Rooftop Aerial Circlet
+neon-pixel-beanie: Pixel-Melt Beanie
+neon-loading-ring: Loading Ring
+neon-fan-cap: Vent-Fan Cap
+neon-tick-cap: Tick-Mark Bill Cap
+neon-headlamp: Night-Shift Headlamp
+neon-fin-strip: Fin Strip
+# Wizard School
+school-apprentice-hat: Apprentice Point Hat
+school-candle-crown: Candle Crown
+school-star-chart-hat: Star-Chart Hat
+school-night-study-cap: Night-Study Cap
+school-moon-circlet: Moon-Phase Circlet
+school-ivy-wreath: Ivy Wreath
+school-zigzag-band: Zigzag Headband
+school-gilded-laurel: Gilded Laurel
+school-crescent-pin: Crescent Pin
+school-hedge-hat: Hedge Hat
+school-frost-hat: Frost Hat
+school-botanist-hat: Botanist’s Straw Hat
+school-toadstool-cap: Toadstool Cap
+school-quill-beret: Quill Beret
+school-inkblot-beret: Ink-Blot Beret
+school-bell-hat: Two-Point Bell Hat
+school-cloud-tip-hat: Cloud-Tip Hat
+school-comet-cap: Comet Cap
+school-notes-hat: Folded-Notes Hat
+school-mortarboard: Mortarboard
+school-lid-hat: Cauldron-Lid Hat
+school-alchemist-cap: Alchemist’s Skullcap
+school-feather-cap: Feathered Scholar Cap
+school-gear-cap: Gear Thinking-Cap
+school-bookmark-cap: Bookmark Cap
+school-page-halo: Page Halo
+school-songbird-nest: Songbird Nest
+# Circus
+circus-rainbow-wig: Rainbow Curl Wig
+circus-bald-cap: Bald Cap & Side Tufts
+circus-puff-wig: Two-Tone Puff Wig
+circus-mini-top-hat: Mini Top Hat & Daisy
+circus-flower-bowler: Spring-Flower Bowler
+circus-pompom-cone: Pom-Pom Cone Hat
+## Glasses
+none: None
+# Classic
+round: Round Glasses
+shades: Dark Shades
+star: New Year Star Glasses
+christmas-reindeer-nose: Christmas Glowing Reindeer Nose
+wizard-round: Round Glasses & Brow Mark
+cyber-hud: Cyberpunk AR HUD
+# Wizard Club
+wizard-novelty-specs: Novelty Specs
+wizard-goggles: Leather Flight Goggles
+# Pirate
+pirate-black-patch: Black Eye Patch
+pirate-stitched-patch: Stitched Leather Eye Patch
+pirate-captain-patch: Captain’s Skull Eye Patch
+# Alley Cat
+alley-workshop-goggles: Workshop Goggles
+alley-taped-browline: Taped Browline Frames
+alley-heart-lenses: Heart Lenses
+alley-teardrop-lenses: Scratched Teardrop Lenses
+alley-bottle-specs: Bottle-Bottom Specs
+alley-chain-monocle: Monocle on a Chain
+alley-welding-goggles: Flip-Up Welding Goggles
+alley-rain-goggles: Rain Goggles
+alley-louvre-shades: Louvre Shades
+alley-flip-clipons: Flip-Up Clip-Ons
+# Neon City
+neon-band-visor: Neon Band Visor
+neon-tube-rims: Glow Tube Rims
+neon-scanline-visor: Scanline Visor
+neon-split-lenses: Split-Tone Lenses
+neon-trace-frames: Circuit-Trace Frames
+neon-side-scope: Side-Scope Monocle
+# Wizard School
+school-horn-rectangles: Horn Rectangle Glasses
+school-honeycomb-rims: Honeycomb Rims
+school-soot-squares: Soot-Top Squares
+school-quill-specs: Quill-Temple Specs
+school-filter-discs: Filter Discs
+school-tick-monocle: Tick-Ring Monocle
+school-ribbon-pince-nez: Ribbon Pince-Nez
+school-potion-goggles: Potion Goggles
+school-loupe-stack: Loupe Stack
+school-moth-lorgnette: Moth-Wing Lorgnette
+school-scry-eyepiece: Scrying Eyepiece
+school-brow-lamp: Brow Reading Lamp
+# Circus
+circus-red-nose: Round Red Nose
+circus-nose-cheeks: Red Nose & Rosy Cheeks
+## Neckwear
+none: None
+# Classic
+bowtie: Red Bowtie
+tie: Silk Tie
+bat-bowtie: Halloween Bat Bowtie
+scarf: Winter Knit Scarf
+new-year-midnight-clock: New Year Midnight Clock Pendant
+christmas-string-lights-scarf: Christmas String-Lights Scarf
+gold-bowtie: New Year Gold Bowtie
+st-patricks-clover: St Patrick's Four-Leaf Clover Charm
+# Angel & Demon
+angel-wings: Angel Wings
+angel-light-wings: Light Wings
+demon-wings: Demon Wings
+demon-collar: Demon Collar
+demon-wings-collar: Demon Wings + Collar
+# Wizard Club
+wizard-club-scarf-red: Club Scarf, Red & Gold
+wizard-club-tie-red: Club Tie, Red & Gold
+wizard-club-scarf-green: Club Scarf, Green & Silver
+wizard-club-tie-green: Club Tie, Green & Silver
+wizard-club-scarf-blue: Club Scarf, Blue & Bronze
+wizard-club-tie-blue: Club Tie, Blue & Bronze
+wizard-club-scarf-yellow: Club Scarf, Yellow & Black
+wizard-club-tie-yellow: Club Tie, Yellow & Black
+# Alley Cat
+alley-harness-pack: Canvas Harness Pack
+alley-pin-bandana: Pinned Bandana
+alley-bell-collar: Brass Bell Collar
+alley-fishbone-pendant: Fish-Bone Pendant
+alley-key-ring: Key Ring
+alley-cap-tag-collar: Cap-Tag Collar
+alley-padlock-chain: Padlock Chain
+alley-bike-chain: Bike-Chain Collar
+alley-safety-collar: Reflective Safety Collar
+alley-tin-whistle: Tin Whistle
+alley-fishing-float: Fishing Float
+alley-rope-collar: Frayed Rope Collar
+alley-triangle-bandana: Triangle Bandana
+alley-denim-kerchief: Denim Neckerchief
+alley-shoelace-bow: Shoelace Bow
+alley-darned-scarf: Darned Alley Scarf
+alley-bedroll: Bedroll
+alley-shoebox-pack: Shoebox Pack
+alley-fish-crate: Fish Crate
+alley-instrument-case: Small Instrument Case
+alley-bindle: Bindle
+alley-slung-umbrella: Slung Umbrella
+# Neon City
+neon-lamp-pack: Lamp-Arm Pack
+neon-ticker-collar: Ticker Collar
+neon-glow-loop: Glow-Stick Loop
+neon-hex-tag: Hex-Tag Collar
+neon-contact-choker: Contact-Pad Choker
+neon-tag-stack: Blank Tag Stack
+neon-outline-bow: Outline Bow Tie
+neon-fibre-ruff: Fibre-Optic Ruff
+# Wizard School
+school-vial-pendant: Glowing Vial Pendant
+school-moon-lariat: Moon & Star Lariat
+school-knit-scarf: Study-Hall Scarf
+school-library-key: Library Key
+school-acorn-locket: Acorn Locket
+school-compass-locket: Compass Locket
+school-tea-ball: Tea-Ball Charm
+school-ink-bottle: Ink-Bottle Necklace
+school-seal-medallion: Wax-Seal Medallion
+school-knot-cord: Nine-Knot Cord
+school-quartz-choker: Quartz Choker
+school-wax-collar: Wax-Drip Collar
+school-herb-sachet: Herb Sachet
+school-bookmark-bow: Bookmark Bow
+school-stripe-tie: Scholar’s Tie
+school-wing-collar: Wing Collar
+school-mantle-collar: Mantle Collar
+school-down-ruff: Down Ruff
+school-book-strap: Book Strap
+school-scroll-case: Scroll Case
+school-spyglass: Spyglass
+school-star-map: Rolled Star Map
+school-slung-besom: Slung Besom
+school-cauldron-pack: Cauldron Pack
+# Circus
+circus-dot-ruff: Polka-Dot Ruff
+circus-tiered-ruff: Two-Tier Ruff
+circus-giant-bowtie: Giant Dotted Bow Tie
+circus-pompom-collar: Pom-Pom Collar
+## Pet
+none: None
+# Classic
+halloween-little-ghost: Halloween Little Ghost
+christmas-snow-globe: Christmas Snow Globe
+halloween-bat: Halloween Bat
+christmas-gingerbread-cat: Christmas Gingerbread Cat
+# Wizard Club
+wizard-winged-orb: Winged Gold Orb
+# Alley Cat
+alley-paper-plane: Paper Plane
+alley-sparrow: Sparrow
+alley-moth: Alley Moth
+alley-firefly-trio: Firefly Trio
+alley-balloon: Balloon
+alley-soap-bubbles: Soap Bubbles
+alley-rain-cloud: Rain Cloud
+alley-messenger-pigeon: Messenger Pigeon
+alley-windup-mouse: Wind-Up Mouse
+alley-goldfish-bag: Goldfish Bag
+# Neon City
+neon-helper-drone: Helper Drone
+neon-patrol-drone: Patrol Drone
+neon-lantern-bug: Lantern Bug-Bot
+neon-jellyfish: Neon Jellyfish
+neon-cube-swarm: Cube Swarm
+neon-light-koi: Light Koi
+neon-magnet-bot: Magnet-Bot
+neon-vending-cube: Vending Cube
+neon-kite-drone: Delta Kite-Drone
+neon-umbrella-bot: Umbrella Bot
+# Wizard School
+school-wisp: Wisp
+school-star-motes: Star Motes
+school-candle-stub: Candle Stub
+school-book-moth: Book Moth
+school-paper-crane: Paper Crane
+school-jack-o-lantern: Jack-o’-Lantern
