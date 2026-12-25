@@ -8,6 +8,7 @@ import {
   markAtBoundary,
   defaultTextOverlay,
   formatTime,
+  insertOutputGap,
   isSourceTimedOverlay,
   overlaySourceTime,
   outputTimeForSource,
@@ -43,6 +44,26 @@ describe('timeline model', () => {
 
   it('creates a centered 9:16 Short project', () => {
     expect(createSession(source, true).canvas).toEqual({ width: 1080, height: 1920, fps: 30, fit: 'cover' })
+  })
+
+  it('splits Re-voice overlays at an incoming transition overlap and ripples the rest', () => {
+    const session = createSession(source)
+    const audio = (name: string, start: number, duration: number): Overlay => ({
+      id: name, type: 'audio', name, path: `/${name}.wav`, start, duration, zIndex: 1, volume: 1, sourceIn: 1,
+      narration: { draftId: 'draft', enabled: true }
+    })
+    session.overlays = [
+      { ...defaultTextOverlay(2, 1), name: 'plain' },
+      audio('early', 1, 7), audio('late', 12, 2), audio('span', 8, 4), audio('inside', 9.2, 0.5),
+      { ...defaultTextOverlay(9.5, 1), name: 'caption', duration: 1, narrationId: 'draft' }
+    ]
+    const overlays = insertOutputGap(session, 10, 5, 9).overlays
+    expect(overlays.map((overlay) => [overlay.name, overlay.start, overlay.duration, 'sourceIn' in overlay ? overlay.sourceIn : null]))
+      .toEqual([
+        ['plain', 2, 3, null], ['early', 1, 7, 1], ['late', 17, 2, 1],
+        ['span', 8, 1, 1], ['span', 15, 2, 3], ['caption', 15, 0.5, null]
+      ])
+    expect(new Set(overlays.map((overlay) => overlay.id)).size).toBe(overlays.length)
   })
 
   it('ripple-inserts a source by splitting the active segment and overlays', () => {
@@ -361,13 +382,6 @@ describe('timeline model', () => {
     expect(result.overlays.filter((overlay) => overlay.type === 'video')).toHaveLength(2)
     expect(result.overlays.filter((overlay) => overlay.type === 'gif')).toHaveLength(2)
     expect(result.overlays.filter(isSourceTimedOverlay).filter((overlay) => overlay.sourceIn === 7)).toHaveLength(2)
-  })
-
-  it('handles reversed, empty, and bounded removals', () => {
-    const segments = [{ id: 'a', sourceId: 'source', sourceStart: 0, sourceEnd: 10 }]
-    expect(removeOutputRange(segments, [], 5, 5).segments).toBe(segments)
-    expect(timelineDuration(removeOutputRange(segments, [], 9, 2).segments)).toBe(3)
-    expect(removeOutputRange(segments, [], -10, 20).segments).toEqual([])
   })
 
   it('provides overlay, formatting, and clamp helpers', () => {

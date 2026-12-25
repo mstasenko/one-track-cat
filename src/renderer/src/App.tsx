@@ -11,9 +11,10 @@ import { useVideoPickerStore } from './model/video-picker'
 import { primarySource, timelineDuration } from './model/timeline'
 import { stepOutputFrame } from './model/frame'
 import { useFacePreview } from './model/use-face-preview'
-import { prepareExportRequest } from './model/export-request'
-import { clearAvatarRendererCache } from './model/avatar-overlay'
+import { prepareExportRequestWithCleanup } from './model/export-request'
+import { clearAvatarAnalysisOnly } from './model/avatar-overlay'
 import { saveCurrentSession, startAutosave } from './session-persistence'
+import { useExternalOpen } from './external-open'
 
 function exportName(name: string): string {
   const dot = name.lastIndexOf('.')
@@ -27,13 +28,15 @@ function shortcutId(event: KeyboardEvent): string {
 function ignoresShortcut(event: KeyboardEvent): boolean {
   const target = event.target
   if (!(target instanceof Element)) return false
-  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)
+  return ['INPUT', 'TEXTAREA', 'SELECT', 'AUDIO', 'VIDEO'].includes(target.tagName)
     || (event.code === 'Space' && target.closest('button') !== null)
 }
 
+// Exact texts only: a declined GPU prompt also says "cancelled" and must be shown.
+const cancelMessages = new Set(['Job cancelled', 'Avatar rendering cancelled', 'Export cancelled'])
+
 function exportWasCancelled(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
-  return message.toLowerCase().includes('cancelled')
+  return cancelMessages.has(error instanceof Error ? error.message : String(error))
 }
 
 const defaultUpscaleCanvas = {
@@ -54,7 +57,7 @@ export default function App(): React.JSX.Element {
   const [exportDialogOpen, setExportDialogOpen] = useState(false)
 
   useEffect(() => window.otc.avatar?.subscribeAiDownload?.((progress) => {
-    if (progress.phase === 'ready') clearAvatarRendererCache()
+    if (progress.phase === 'ready') clearAvatarAnalysisOnly()
   }), [])
   const cancelModelDownload = useCallback((): void => { void window.otc.cancelModelDownload?.() }, [])
   const [gpuWarningDismissed, setGpuWarningDismissed] = useState(false)
@@ -77,11 +80,14 @@ export default function App(): React.JSX.Element {
   const startFacePreview = facePreview.start
   const previewActive = facePreview.rendering
   const resetBlockedRef = useRef(false)
-  const resetDialogOpenRef = useRef(false)
+  const workspaceBusy = useCallback((): boolean => resetBlockedRef.current
+    || document.querySelector('[data-narration-busy="true"], [data-avatar-applying="true"]') !== null, [])
+  const externalOpen = useExternalOpen(store.initialized, workspaceBusy)
+  // Both project dialogs (Reset, and Open from the desktop) hold shortcuts, drops and other project switches back.
+  const projectDialogOpen = resetDialogOpen || externalOpen.asking !== null
   useLayoutEffect(() => {
-    resetBlockedRef.current = exporting || previewActive || pickerOpen || exportDialogOpen
-    resetDialogOpenRef.current = resetDialogOpen
-  }, [exporting, previewActive, pickerOpen, exportDialogOpen, resetDialogOpen])
+    resetBlockedRef.current = exporting || previewActive || pickerOpen || exportDialogOpen || projectDialogOpen
+  }, [exporting, previewActive, pickerOpen, exportDialogOpen, projectDialogOpen])
 
   useEffect(() => useVideoPickerStore.subscribe((next, previous) => {
     if (next.open && !previous.open) setPlaying(false)
@@ -120,9 +126,8 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     void store.initialize()
     const removeJobListener = window.otc.onJobProgress(store.setJob)
-    const removeOpenListener = window.otc.onOpenPath((path) => void store.loadVideo(path))
     const removeResetListener = window.otc.onResetProject(() => {
-      if (resetBlockedRef.current || resetDialogOpenRef.current || document.querySelector('[data-narration-busy="true"], [data-avatar-applying="true"]')) return
+      if (workspaceBusy()) return
       setPlaying(false)
       setSelectedFaceBlurId(null)
       setResetDialogOpen(true)
@@ -133,7 +138,6 @@ export default function App(): React.JSX.Element {
     })
     return () => {
       removeJobListener()
-      removeOpenListener()
       removeResetListener()
       removeSaveListener()
       stopAutosave()
@@ -144,7 +148,7 @@ export default function App(): React.JSX.Element {
 
   const onKeyDown = useCallback((event: KeyboardEvent): void => {
     if (document.querySelector('[data-narration-busy="true"], [data-avatar-applying="true"]')) return
-    if (resetDialogOpen || exportDialogOpen || pickerOpen) return
+    if (projectDialogOpen || exportDialogOpen || pickerOpen) return
     if (exporting || previewActive || ignoresShortcut(event)) return
     const currentStore = useEditorStore.getState()
     const actions: Record<string, () => void> = {
@@ -187,8 +191,10 @@ export default function App(): React.JSX.Element {
     const action = actions[shortcutId(event)]
     if (!action) return
     event.preventDefault()
+    // A held Delete would remove one marked section after another, a held Space toggle playback on and off.
+    if (event.repeat && (event.code === 'Delete' || event.code === 'Space')) return
     action()
-  }, [exportDialogOpen, exporting, pickerOpen, previewActive, resetDialogOpen, selectedFaceBlurId])
+  }, [exportDialogOpen, exporting, pickerOpen, previewActive, projectDialogOpen, selectedFaceBlurId])
 
   useEffect(() => {
     window.addEventListener('keydown', onKeyDown)
@@ -212,7 +218,7 @@ export default function App(): React.JSX.Element {
       if (saved) {
         const controller = new AbortController()
         exportPrepareAbortRef.current = controller
-        const request = await prepareExportRequest(saved, outputPath, {
+        const prepared = await prepareExportRequestWithCleanup(saved, outputPath, {
           materializeAvatars: true,
           signal: controller.signal,
           onAvatarProgress: (progress) => {
@@ -227,10 +233,15 @@ export default function App(): React.JSX.Element {
             })
           }
         })
-        exportPrepareAbortRef.current = null
-        setPreparingJob(null)
-        const exportRequest = upscale ? { ...request, upscale } : request
-        await window.otc.exportVideo(exportRequest)
+        try {
+          if (controller.signal.aborted) throw new Error('Export cancelled')
+          exportPrepareAbortRef.current = null
+          setPreparingJob(null)
+          const exportRequest = upscale ? { ...prepared.request, upscale } : prepared.request
+          await window.otc.exportVideo(exportRequest)
+        } finally {
+          await prepared.dispose()
+        }
       }
     } catch (error) {
       if (!exportWasCancelled(error)) {
@@ -245,7 +256,7 @@ export default function App(): React.JSX.Element {
 
   const dropVideo = async (event: React.DragEvent, short = false): Promise<void> => {
     event.preventDefault()
-    if (exporting || exportDialogOpen || pickerOpen || previewActive || resetDialogOpen) return
+    if (exporting || exportDialogOpen || pickerOpen || previewActive || projectDialogOpen) return
     const file = event.dataTransfer.files[0]
     if (!file) return
     try {
@@ -302,6 +313,20 @@ export default function App(): React.JSX.Element {
           void store.resetProject()
         }}
       />
+      <ConfirmDialog
+        open={externalOpen.asking !== null}
+        title="Open another video?"
+        description={`Opening ${externalOpen.asking?.split('/').at(-1) ?? ''} ${session
+          ? 'replaces the current project. Its edits, Undo history and Re-voice audio are discarded.'
+          : 'discards the Re-voice audio and template media of the project that could not be restored.'}`}
+        confirmLabel="Open video"
+        onCancel={externalOpen.cancel}
+        onConfirm={() => {
+          setPlaying(false)
+          setSelectedFaceBlurId(null)
+          externalOpen.confirm()
+        }}
+      />
       {!session
         ? <Welcome
             onOpen={() => void store.loadVideo()}
@@ -318,7 +343,7 @@ export default function App(): React.JSX.Element {
             playing={playing}
             zoom={zoom}
             exporting={exporting}
-            resetting={resetDialogOpen || exportDialogOpen}
+            resetting={projectDialogOpen || exportDialogOpen}
             facePreviewing={previewActive}
             renderedPreview={facePreview.renderedPreview}
             renderedPreviews={facePreview.renderedPreviews}

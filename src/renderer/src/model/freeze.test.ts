@@ -1,16 +1,22 @@
 import { describe, expect, it } from 'vitest'
-import type { MediaMetadata } from '@shared/types'
-import { insertFreezeFrame, removeFreezeFrame } from './freeze'
+import type { MediaMetadata, TextOverlay } from '@shared/types'
+import { freezeBlockedAt, insertFreezeFrame, removeFreezeFrame } from './freeze'
 import { createSession, isFreezeSegment, positionAtOutputTime, removeOutputRange, timelineDuration } from './timeline'
 
-const source: MediaMetadata = { path: '/video.mp4', name: 'video.mp4', size: 1, modifiedAt: 1, duration: 10, width: 320, height: 180, fps: 30, videoCodec: 'h264', hasAudio: true }
+const source: MediaMetadata = {
+  path: '/video.mp4', name: 'video.mp4', size: 1, modifiedAt: 1, duration: 10, width: 320, height: 180, fps: 30, videoCodec: 'h264', hasAudio: true
+}
+const text = (id: string, start: number, duration: number): TextOverlay => ({
+  id, type: 'text', name: id, start, duration, zIndex: 1, x: 0, y: 0, width: 1, height: 1, opacity: 1, text: 'x', fontFamily: 'sans', fontSize: 4,
+  color: '#fff', outlineColor: '#000', outlineWidth: 0, shadow: false, align: 'center'
+})
 
 describe('freeze frame', () => {
   it('splits at the exact source moment and ripples timed content', () => {
     const session = createSession(source)
     session.playhead = 4
     session.marks = [6]
-    session.overlays = [{ id: 'text', type: 'text', name: 'text', start: 5, duration: 1, zIndex: 1, x: 0, y: 0, width: 1, height: 1, opacity: 1, text: 'x', fontFamily: 'sans', fontSize: 4, color: '#fff', outlineColor: '#000', outlineWidth: 0, shadow: false, align: 'center' }]
+    session.overlays = [text('text', 5, 1)]
     const frozen = insertFreezeFrame(session, 4, 1)
     expect(timelineDuration(frozen.segments)).toBe(11)
     expect(frozen.segments).toHaveLength(3)
@@ -22,6 +28,16 @@ describe('freeze frame', () => {
     expect(positionAtOutputTime(frozen.segments, 4.5)?.sourceTime).toBe(4)
     const restored = removeFreezeFrame(frozen, freeze.id)
     expect(timelineDuration(restored.segments)).toBe(10)
+  })
+
+  it('keeps a join made by Remove when Freeze is chosen at the cut or inside its mix', () => {
+    const session = createSession(source)
+    session.segments = removeOutputRange(session.segments, [], 2, 4, { effect: 'zipper', duration: 0.35 }).segments
+    // Remove parks the playhead on the cut at 1.65 s, half a frame before the snapped mix starts on frame 50.
+    for (const time of [1.65, 1.8, 1.99]) expect(freezeBlockedAt(session, time)).toBe(true)
+    expect(insertFreezeFrame(session, 1.65, 1)).toBe(session)
+    expect(freezeBlockedAt(session, 1.6)).toBe(false)
+    expect(freezeBlockedAt(session, 2.05)).toBe(false)
   })
 
   it('uses source mapping inside slowed video and ignores nested freezes', () => {
@@ -40,8 +56,8 @@ describe('freeze frame', () => {
     const session = createSession(source)
     session.marks = [0, 0.5, 2]
     session.overlays = [
-      { id: 'inside', type: 'text', name: 'inside', start: 0.5, duration: 1, zIndex: 1, x: 0, y: 0, width: 1, height: 1, opacity: 1, text: 'x', fontFamily: 'sans', fontSize: 4, color: '#fff', outlineColor: '#000', outlineWidth: 0, shadow: false, align: 'center' },
-      { id: 'after', type: 'text', name: 'after', start: 2, duration: 1, zIndex: 1, x: 0, y: 0, width: 1, height: 1, opacity: 1, text: 'x', fontFamily: 'sans', fontSize: 4, color: '#fff', outlineColor: '#000', outlineWidth: 0, shadow: false, align: 'center' }
+      text('inside', 0.5, 1),
+      text('after', 2, 1)
     ]
     session.focusZooms = [{ id: 'zoom', start: 0.25, duration: 2, zoom: 1.5, focusX: 0.5, focusY: 0.5 }]
     const frozen = insertFreezeFrame(session, 0, 1)
@@ -54,6 +70,14 @@ describe('freeze frame', () => {
     const atEnd = insertFreezeFrame(session, 10, 2)
     expect(atEnd.segments.at(-1)?.kind).toBe('freeze')
     expect(insertFreezeFrame(createSession(source), 3, 0.5).focusZooms).toEqual([])
+  })
+
+  it('keeps an overlay inside the video when a freeze before it is removed', () => {
+    const frozen = insertFreezeFrame(createSession(source), 9, 2)
+    frozen.overlays = [text('late', 10, 2)]
+    const freeze = frozen.segments.find(isFreezeSegment)
+    const removed = removeFreezeFrame(frozen, freeze?.id ?? '')
+    expect(removed.overlays[0]).toMatchObject({ start: 9, duration: 1 })
   })
 
   it('keeps the freeze frame before the source EOF', () => {

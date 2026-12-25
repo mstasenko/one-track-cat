@@ -48,4 +48,12 @@ export class SessionPathRegistry {
       return false
     }
   }
+
+  revokeRead(path: string): void {
+    try {
+      this.readable.delete(absolutePath(path))
+    } catch {
+      // Ignore malformed paths when revoking grants.
+    }
+  }
 }

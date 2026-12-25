@@ -1,17 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { api, metadata } from '../../../../tests/editor-store-fixtures'
+import { metadata, resetEditorStore } from '../../../../tests/editor-store-fixtures'
 import { useEditorStore } from './store'
 import { createSession } from './timeline'
 
 vi.mock('./video-picker', () => ({ chooseVideo: () => window.otc.openVideo() }))
 
-beforeEach(() => {
-  Object.defineProperty(window, 'otc', { value: api(), configurable: true })
-  useEditorStore.setState({
-    initialized: false, session: null, history: [], future: [], gesture: null, assets: [],
-    gpu: null, job: null, busy: null, error: null
-  })
-})
+beforeEach(() => { resetEditorStore() })
 
 describe('editor mark clearing', () => {
   it('clears either actual boundary mark without deleting media', () => {

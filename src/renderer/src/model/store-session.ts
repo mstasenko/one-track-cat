@@ -60,9 +60,11 @@ export function mutation(
   if (!changed) return {}
   return {
     session: next,
-    // Session edits are immutable, so Undo can share large waveform/source arrays safely.
-    history: [...state.history.slice(-49), previous],
-    future: []
+    // Session edits are immutable, so Undo can share large waveform/source arrays safely. An edit during a drag
+    // ends the drag: one Undo step goes back to before it.
+    history: [...state.history.slice(-49), state.gesture ?? previous],
+    future: [],
+    gesture: null
   }
 }
 

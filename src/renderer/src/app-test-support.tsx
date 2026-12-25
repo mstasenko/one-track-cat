@@ -90,8 +90,10 @@ function bridge(): void {
     value: {
       onJobProgress: vi.fn(() => () => undefined),
       onOpenPath: vi.fn(() => () => undefined),
+      openReady: vi.fn().mockResolvedValue(null),
       onResetProject: vi.fn(() => () => undefined),
       onSaveRequest: vi.fn(() => () => undefined),
+      onTransitionFrame: vi.fn(() => () => undefined),
       previewFaces: vi.fn().mockResolvedValue('preview-url'),
       restoreFacePreview: vi.fn().mockResolvedValue([]),
       getDroppedPath: vi.fn().mockResolvedValue('/dropped.mp4'),

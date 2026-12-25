@@ -124,7 +124,7 @@ describe('speed edits', () => {
         id: 'av', type: 'avatar', name: 'Cat Avatar', path: 'builtin:tilly',
         start: 0, duration: 10, x: 0.72, y: 0.56, width: 0.26, height: 0.42, opacity: 1, zIndex: 1,
         avatar: {
-          hat: 'none', glasses: 'none', neckwear: 'none', desk: 'gaming', lighting: 'studio',
+          hat: 'none', glasses: 'none', neckwear: 'none', pet: 'none', desk: 'gaming', lighting: 'studio',
           expressionStrength: 1, headMotion: 1, pawReactivity: 1, fluffiness: 1
         }
       },

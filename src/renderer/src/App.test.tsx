@@ -2,6 +2,12 @@ import { act } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { root, container, mockStore, mockStoreHook, workspaceProps, saveCurrentSessionMock, autosaveCallback, mount, dispatch, createSession } from './app-test-support'
 import App from './App'
+import { prepareExportRequestWithCleanup, type PreparedExportRequest } from './model/export-request'
+
+vi.mock('./model/export-request', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./model/export-request')>()
+  return { ...actual, prepareExportRequestWithCleanup: vi.fn(actual.prepareExportRequestWithCleanup) }
+})
 
 describe('editor keyboard shortcuts', () => {
   it('leaves Space activation to focused buttons', () => {
@@ -86,6 +92,17 @@ describe('editor keyboard shortcuts', () => {
     expect(ignored.defaultPrevented).toBe(false)
     dispatch(app, 'KeyA')
     expect(currentStore.undo).not.toHaveBeenCalled()
+  })
+
+  it('ignores a held Delete key so one press removes one marked section', () => {
+    const currentStore = { ...mockStore, session: createSession() } as unknown as typeof mockStore
+    mockStoreHook.mockReturnValue(currentStore)
+    mockStoreHook.getState.mockReturnValue(currentStore)
+    const app = mount()
+    dispatch(app, 'Delete')
+    dispatch(app, 'Delete', { repeat: true })
+    dispatch(app, 'Delete', { repeat: true })
+    expect(currentStore.removeMarked).toHaveBeenCalledOnce()
   })
 
   it('deletes an explicitly selected face effect without deleting the mark selection', () => {
@@ -249,7 +266,7 @@ describe('export actions', () => {
     expect(window.otc.exportVideo).toHaveBeenCalledWith(expect.objectContaining({ outputPath: '/exported.mp4' }))
     expect(vi.mocked(window.otc.exportVideo).mock.calls[0]?.[0]).not.toHaveProperty('upscale')
 
-    vi.mocked(window.otc.chooseExportPath).mockRejectedValueOnce(new Error('cancelled by user'))
+    vi.mocked(window.otc.chooseExportPath).mockRejectedValueOnce(new Error('Avatar rendering cancelled'))
     await act(async () => {
       onExport()
       const dialogStart = container?.querySelector('[data-upscale-export-start]')
@@ -258,6 +275,18 @@ describe('export actions', () => {
       await Promise.resolve()
     })
     expect(currentStore.showError).not.toHaveBeenCalled()
+
+    // A declined GPU prompt mentions "cancelled" but is a failure the user has to see.
+    vi.mocked(window.otc.chooseExportPath).mockRejectedValueOnce(new Error(
+      "Error invoking remote method 'export:start': FaceAuthorizationError: GPU worker authorization was denied, cancelled, or unavailable"))
+    await act(async () => {
+      onExport()
+      const dialogStart = container?.querySelector('[data-upscale-export-start]')
+      if (!(dialogStart instanceof HTMLButtonElement)) throw new Error('Upscale export start button missing')
+      dialogStart.click()
+      await Promise.resolve()
+    })
+    expect(currentStore.showError).toHaveBeenCalledWith(expect.stringContaining('authorization was denied'))
 
     vi.mocked(window.otc.chooseExportPath).mockRejectedValueOnce(new Error('disk unavailable'))
     await act(async () => {
@@ -270,4 +299,44 @@ describe('export actions', () => {
     expect(currentStore.showError).toHaveBeenCalledWith(expect.stringContaining('disk unavailable'))
   })
 
+  it('stays silent when Cancel comes after the Avatar preparation finished', async () => {
+    const session = createSession()
+    const currentStore = { ...mockStore, session } as unknown as typeof mockStore
+    mockStoreHook.mockReturnValue(currentStore)
+    mockStoreHook.getState.mockReturnValue(currentStore)
+    saveCurrentSessionMock.mockResolvedValueOnce(session)
+    let finishPrepare: (() => void) | undefined
+    const dispose = vi.fn().mockResolvedValue(undefined)
+    vi.mocked(prepareExportRequestWithCleanup).mockImplementationOnce((_session, outputPath, options) => {
+      options?.onAvatarProgress?.({ phase: 'rendering', fraction: 0.9, message: 'Rendering Avatar', etaSeconds: 1 })
+      return new Promise<PreparedExportRequest>((resolve) => {
+        finishPrepare = () => { resolve({ request: { outputPath } as PreparedExportRequest['request'], dispose }) }
+      })
+    })
+    mount()
+    const action = workspaceProps.current?.onExport
+    if (typeof action !== 'function') throw new Error('export action missing')
+    act(() => { (action as () => void)() })
+    const start = container?.querySelector('[data-upscale-export-start]')
+    if (!(start instanceof HTMLButtonElement)) throw new Error('Upscale export start button missing')
+    await act(async () => {
+      start.click()
+      await vi.waitFor(() => { expect(finishPrepare).toBeDefined() })
+    })
+    const cancel = [...(container?.querySelectorAll('.export-dialog button') ?? [])]
+      .find((button) => button.textContent === 'Cancel')
+    if (!(cancel instanceof HTMLButtonElement)) throw new Error('Avatar preparation Cancel button missing')
+
+    // The prepare step has passed its last signal check; the abort lands before the export starts.
+    await act(async () => {
+      cancel.click()
+      finishPrepare?.()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(window.otc.exportVideo).not.toHaveBeenCalled()
+    expect(dispose).toHaveBeenCalled()
+    expect(currentStore.showError).not.toHaveBeenCalled()
+  })
 })

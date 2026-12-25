@@ -1,19 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { otcApi, MediaMetadata } from '@shared/types'
-import { api, metadata, video } from '../../../../tests/editor-store-fixtures'
+import { metadata, resetEditorStore, video } from '../../../../tests/editor-store-fixtures'
 import { useEditorStore } from './store'
 import { savedSession } from './store-session'
-import { createSession } from './timeline'
+import { createSession, timelineDuration } from './timeline'
 vi.mock('./video-picker', () => ({ chooseVideo: () => window.otc.openVideo() }))
 
-
-beforeEach(() => {
-  Object.defineProperty(window, 'otc', { value: api(), configurable: true })
-  useEditorStore.setState({
-    initialized: false, session: null, history: [], future: [], gesture: null, assets: [],
-    gpu: null, job: null, busy: null, error: null
-  })
-})
+beforeEach(() => { resetEditorStore() })
 
 describe('editor store', () => {
   it('initializes diagnostics and assets', async () => {
@@ -44,6 +37,18 @@ describe('editor store', () => {
     expect(useEditorStore.getState().session?.sources.map((source) => source.playbackPath)).toEqual([
       'media:/source.mp4', 'media:/inserted.mp4'
     ])
+  })
+
+  it('shows what a restored project left out', async () => {
+    const notice = 'Missing files were left out of the project: sticker.png.'
+    vi.mocked(window.otc.loadSession).mockResolvedValue({ ...savedSession(createSession(metadata)), restoreNotice: notice })
+    await useEditorStore.getState().initialize()
+    expect(useEditorStore.getState()).toMatchObject({ error: notice, session: { segments: [expect.anything()] } })
+    // A project that could not be restored at all opens nothing and says where its copy is.
+    resetEditorStore()
+    vi.mocked(window.otc.loadSession).mockResolvedValue({ restoreNotice: 'kept in /copy.json' })
+    await useEditorStore.getState().initialize()
+    expect(useEditorStore.getState()).toMatchObject({ error: 'kept in /copy.json', session: null, initialized: true, keptProject: true })
   })
 
   it('restores bounded undo and redo history', async () => {
@@ -204,6 +209,14 @@ describe('editor store', () => {
     expect(video).toMatchObject({ type: 'video', audioEnabled: false, sourceDuration: 2 })
     useEditorStore.getState().removeSelectedOverlay()
     expect(useEditorStore.getState().session?.overlays).toHaveLength(1)
+  })
+
+  it('adds visible text at the end of the video', async () => {
+    await useEditorStore.getState().loadVideo('/source.mp4')
+    const end = timelineDuration(useEditorStore.getState().session?.segments ?? [])
+    useEditorStore.getState().setPlayhead(end)
+    useEditorStore.getState().addText()
+    expect(useEditorStore.getState().session?.overlays[0]).toMatchObject({ start: end - 0.1, duration: 0.1 })
   })
 
   it('keeps Appears at fixed when Visible for reaches the timeline end', async () => {

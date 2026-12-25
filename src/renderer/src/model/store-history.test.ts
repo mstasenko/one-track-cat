@@ -1,14 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { MediaMetadata, otcApi } from '@shared/types'
+import { metadata, resetEditorStore } from '../../../../tests/editor-store-fixtures'
 import { useEditorStore } from './store'
 import { createSession } from './timeline'
 
 vi.mock('./video-picker', () => ({ chooseVideo: () => window.otc.openVideo() }))
-
-const metadata: MediaMetadata = {
-  path: '/source.mp4', name: 'source.mp4', size: 100, modifiedAt: 1, duration: 10,
-  width: 1280, height: 720, fps: 30, videoCodec: 'h264', hasAudio: true
-}
 
 function deepFreeze<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -18,41 +13,6 @@ function deepFreeze<T>(value: T): T {
   return value
 }
 
-function api(): otcApi {
-  return {
-    openVideo: vi.fn().mockResolvedValue('/source.mp4'),
-    openVideoPath: vi.fn().mockResolvedValue('/source.mp4'),
-    listVideoDirectory: vi.fn().mockResolvedValue({ path: '/videos', parent: null, entries: [], truncated: false }),
-    authorizeVideo: vi.fn().mockResolvedValue('/source.mp4'),
-    searchTemplates: vi.fn().mockResolvedValue([]),
-    importTemplate: vi.fn().mockResolvedValue({ type: 'image', name: 'template.png', path: '/template.png' }),
-    openTemplatePage: vi.fn().mockResolvedValue(undefined),
-    openMedia: vi.fn().mockResolvedValue(null),
-    probe: vi.fn().mockResolvedValue(metadata),
-    probeAsset: vi.fn().mockResolvedValue({ duration: 2, hasAudio: true }),
-    waveform: vi.fn().mockResolvedValue([0.1, 0.8]),
-    scanAssets: vi.fn().mockResolvedValue([]),
-    chooseExportPath: vi.fn().mockResolvedValue('/output.mp4'),
-    exportVideo: vi.fn().mockResolvedValue(undefined),
-    facePackStatus: vi.fn().mockResolvedValue({ available: false, message: 'Face model pack unavailable' }),
-    upscalePackStatus: vi.fn().mockResolvedValue({ available: false, message: 'Upscaling pack unavailable' }),
-    previewFaces: vi.fn().mockResolvedValue('/preview.mp4'),
-    restoreFacePreview: vi.fn().mockResolvedValue([]),
-    loadSession: vi.fn().mockResolvedValue(null),
-    saveSession: vi.fn().mockResolvedValue(undefined),
-    resetSession: vi.fn().mockResolvedValue(undefined),
-    clearFaceCache: vi.fn().mockResolvedValue(undefined),
-    cancelJob: vi.fn().mockResolvedValue(true),
-    getGpuDiagnostics: vi.fn().mockResolvedValue({ hardwareAcceleration: true, videoDecode: 'enabled', gpuCompositing: 'enabled' }),
-    getPathUrl: vi.fn((path: string) => Promise.resolve(`media:${path}`)),
-    getSvgDataUrl: vi.fn((path: string) => Promise.resolve(`data:image/svg+xml,${path}`)),
-    getDroppedPath: vi.fn().mockResolvedValue('/drop.mp4'),
-    onOpenPath: vi.fn(() => () => undefined),
-    onResetProject: vi.fn(() => () => undefined),
-    onJobProgress: vi.fn(() => () => undefined),
-    onSaveRequest: vi.fn(() => () => undefined)
-  }
-}
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   let resolve!: (value: T) => void
@@ -60,13 +20,7 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   return { promise, resolve }
 }
 
-beforeEach(() => {
-  Object.defineProperty(window, 'otc', { value: api(), configurable: true })
-  useEditorStore.setState({
-    initialized: false, session: null, history: [], future: [], gesture: null, assets: [],
-    gpu: null, job: null, busy: null, error: null
-  })
-})
+beforeEach(() => { resetEditorStore() })
 
 describe('editor history immutability', () => {
   it('shares waveform storage across many edits and preserves frozen snapshots', () => {
@@ -109,6 +63,44 @@ describe('editor history immutability', () => {
     useEditorStore.getState().updateOverlayGesture(overlay.id, { x: 0.4 })
     useEditorStore.getState().commitOverlayGesture()
     expect(useEditorStore.getState().history.at(-1)).toBe(beforeGesture)
+  })
+
+  it('undo during a drag cancels the drag and keeps later moves out of the session', () => {
+    useEditorStore.setState({ session: createSession(metadata), history: [], future: [] })
+    const store = useEditorStore.getState
+    store().addText()
+    const beforeEdit = store().session
+    const id = beforeEdit?.overlays[0]?.id ?? ''
+    store().updateOverlay(id, { x: 0.2 })
+    const edited = store().session
+    store().beginOverlayGesture()
+    store().updateOverlayGesture(id, { start: 4 })
+    store().undo()
+    expect(store().session).toBe(edited)
+    store().updateOverlayGesture(id, { start: 6 })
+    store().commitOverlayGesture()
+    expect(store().session).toBe(edited)
+    store().undo()
+    expect(store().session).toBe(beforeEdit)
+  })
+
+  it('deleting an item while dragging it records one Undo step from before the drag', () => {
+    useEditorStore.setState({ session: createSession(metadata), history: [], future: [] })
+    const store = useEditorStore.getState
+    const empty = store().session
+    store().addText()
+    const beforeDrag = store().session
+    const id = beforeDrag?.overlays[0]?.id ?? ''
+    store().beginOverlayGesture()
+    store().updateOverlayGesture(id, { start: 5 })
+    store().removeSelectedOverlay()
+    store().updateOverlayGesture(id, { start: 6 })
+    store().commitOverlayGesture()
+    expect(store().session?.overlays).toEqual([])
+    store().undo()
+    expect(store().session).toBe(beforeDrag)
+    store().undo()
+    expect(store().session).toBe(empty)
   })
 
   it('does not add an Undo entry for a normalized no-op', () => {

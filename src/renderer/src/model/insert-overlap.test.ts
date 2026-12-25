@@ -41,8 +41,9 @@ describe('inserted transition overlaps', () => {
     const late = transitionPreviewAtOutputTime(result, 9.85)
     if (!early || !late) throw new Error('transition preview missing')
     expect(early.previousPath).toBe(source.path)
-    expect(early.previousSourceTime).toBeCloseTo(9.35)
-    expect(late.previousSourceTime).toBeCloseTo(9.85)
+    // The outgoing picture is the export's: output frame 280 of the clip at 9.35 s, frame 295 at 9.85 s.
+    expect(early.previousSourceTime).toBeCloseTo(280 / 30)
+    expect(late.previousSourceTime).toBeCloseTo(295 / 30)
     expect(late.previousSourceTime).toBeGreaterThan(early.previousSourceTime)
     expect(late.previousSourceTime).toBeLessThan(source.duration)
   })

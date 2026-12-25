@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest'
-import type { MediaMetadata } from '@shared/types'
-import { defaultTextOverlay, createSession } from './timeline'
+import { describe, expect, it, vi } from 'vitest'
+import type { MediaMetadata, SourceSegment } from '@shared/types'
+import { defaultTextOverlay, createSession, timelineDuration } from './timeline'
+import { transitionPreviewAtOutputTime } from './transitions'
 import { useEditorStore } from './store'
 import { patchedOverlaySession, restoredEditorState, savedSession } from './store-session'
 
@@ -68,5 +69,41 @@ describe('overlay session patches', () => {
     expect(patched.overlays[1]).toBe(unrelated)
     expect(session.overlays[0]).toBe(target)
     expect(target.text).toBe('Your text')
+  })
+})
+
+describe('saved project reload', () => {
+  async function reopened(segments: (sourceId: string) => SourceSegment[], playhead = 0) {
+    const session = createSession(metadata)
+    const inserted = { ...metadata, path: '/inserted.mp4', name: 'inserted.mp4', duration: 2 }
+    session.sources.push({ id: 'inserted', metadata: inserted, playbackPath: inserted.path, waveform: [] })
+    session.segments = segments(session.sources[0]?.id ?? 'source')
+    session.playhead = playhead
+    Object.defineProperty(window, 'otc', { configurable: true, value: { getPathUrl: vi.fn((path: string) => Promise.resolve(path)) } })
+    const restored = await restoredEditorState(savedSession(session, [session], [session]))
+    return [restored.session, ...restored.history, ...restored.future]
+  }
+
+  it('keeps explicit hard cuts in the project and its Undo and Redo snapshots without adding fades', async () => {
+    const snapshots = await reopened((sourceId) => [
+      { id: 'left', sourceId, sourceStart: 0, sourceEnd: 3 },
+      { id: 'right', sourceId, sourceStart: 5, sourceEnd: 10 }
+    ])
+    for (const item of snapshots) {
+      expect(timelineDuration(item.segments)).toBe(8)
+      expect(item.segments[1]).not.toHaveProperty('transition')
+      for (const time of [0, 3.25, 7.9]) expect(transitionPreviewAtOutputTime(item, time)).toBeNull()
+    }
+  })
+
+  it('does not shorten a clip whose fade asks for footage past its source end, nor move the playhead', async () => {
+    const snapshots = await reopened((sourceId) => [
+      { id: 'source-segment', sourceId, sourceStart: 0, sourceEnd: 10 },
+      { id: 'inserted-segment', sourceId: 'inserted', sourceStart: 0, sourceEnd: 2, transition: { effect: 'fade', duration: 1 } }
+    ], 10.5)
+    for (const item of snapshots) {
+      expect(item.segments[0]).toMatchObject({ sourceEnd: 10 })
+      expect(item.playhead).toBe(10.5)
+    }
   })
 })

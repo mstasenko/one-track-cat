@@ -19,6 +19,8 @@ import type { MarkSide } from './timeline'
 export interface EditorState {
   initialized: boolean
   session: EditSession | null
+  /** The saved project could not be restored; its Re-voice audio and template media stay until another video opens. */
+  keptProject: boolean
   history: EditSession[]
   future: EditSession[]
   gesture: EditSession | null

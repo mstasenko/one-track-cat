@@ -56,7 +56,7 @@ describe('reset project dialog', () => {
     expect(mockStore.resetProject).toHaveBeenCalledOnce()
   })
 
-  it('blocks delete, reset, and drops while the video picker is open', async () => {
+  it('blocks delete, reset, drops and open requests while the video picker is open', async () => {
     const session = createSession()
     const currentStore = { ...mockStore, session } as unknown as typeof mockStore
     mockStoreHook.mockReturnValue(currentStore)
@@ -69,6 +69,11 @@ describe('reset project dialog', () => {
     act(() => { resetListener() })
     const resetDialog = container?.querySelector('[data-confirm-dialog]')
     expect(resetDialog instanceof HTMLDialogElement && resetDialog.open).toBe(false)
+
+    // A later app launch forwards its video here; it must not replace the project during a dialog or a job.
+    const openListener = vi.mocked(window.otc.onOpenPath).mock.calls[0]?.[0]
+    if (typeof openListener !== 'function') throw new Error('open listener missing')
+    act(() => { openListener('/other.mp4') })
 
     const shortcut = dispatch(app, 'Delete')
     expect(shortcut.defaultPrevented).toBe(false)

@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   ORPHAN_AGE_MS,
@@ -94,7 +94,8 @@ describe('disk hygiene', () => {
     expect(await readdir(templateDir)).toEqual([])
   })
 
-  it('protects cross-UUID narration chains across session, history, and future', async () => {
+  // editor-state.json is flat: the current snapshot's fields sit at the top level beside history and future.
+  it('protects cross-UUID narration chains across the current snapshot, history, and future', async () => {
     const narRoot = join(userData, 'narration')
     for (const id of [uuidA, uuidB, uuidC, uuidD]) {
       const dir = join(narRoot, id)
@@ -107,7 +108,7 @@ describe('disk hygiene', () => {
     }))
     await writeFile(join(narRoot, uuidB, 'draft.json'), JSON.stringify({ speechPath: join(narRoot, uuidB, 'speech.wav') }))
     await writeFile(join(userData, 'editor-state.json'), JSON.stringify({
-      session: { overlays: [{ narration: { draftId: uuidA } }] },
+      overlays: [{ narration: { draftId: uuidA } }],
       history: [{ overlays: [] }],
       future: []
     }))
@@ -119,6 +120,38 @@ describe('disk hygiene', () => {
     const report = await runDiskHygiene({ userDataDir: userData, tempDir, proxyCacheDir: proxyDir, nowMs })
     expect(report.removedNarrationDirs).toBe(1)
     expect((await readdir(narRoot)).sort()).toEqual([uuidA, uuidB, uuidC])
+  })
+
+  it('keeps a deleted section folder that holds the shared voice reference of a surviving section', async () => {
+    // prepareNarrationVoiceReference writes narration/<A>/.narration-reference-*/speech.wav; section B reuses it after A is gone.
+    const narRoot = join(userData, 'narration')
+    const reference = join(narRoot, uuidA, '.narration-reference-Ab12Cd', 'speech.wav')
+    await mkdir(dirname(reference), { recursive: true })
+    await mkdir(join(narRoot, uuidB), { recursive: true })
+    await Promise.all([age(join(narRoot, uuidA), oldDate), age(join(narRoot, uuidB), oldDate)])
+    await writeFile(join(narRoot, uuidB, 'draft.json'), JSON.stringify({ voiceReference: { path: reference } }))
+    await writeFile(join(userData, 'editor-state.json'), JSON.stringify({ overlays: [{ narration: { draftId: uuidB } }] }))
+
+    expect([...(await readReachableProjectState(userData)).narrationIds].sort()).toEqual([uuidA, uuidB])
+    const report = await runDiskHygiene({ userDataDir: userData, tempDir, proxyCacheDir: proxyDir, nowMs })
+    expect(report.removedNarrationDirs).toBe(0)
+    expect((await readdir(narRoot)).sort()).toEqual([uuidA, uuidB])
+  })
+
+  it('keeps the Re-voice folders that only a kept copy of a partly restored project names', async () => {
+    const narRoot = join(userData, 'narration')
+    for (const id of [uuidA, uuidB, uuidC]) {
+      await mkdir(join(narRoot, id), { recursive: true })
+      await age(join(narRoot, id), oldDate)
+    }
+    await writeFile(join(userData, 'editor-state.json'), JSON.stringify({ overlays: [{ narration: { draftId: uuidA } }] }))
+    await writeFile(join(userData, 'editor-state.unrestored-0123456789ab.json'), JSON.stringify({
+      overlays: [{ narration: { draftId: uuidB } }]
+    }))
+
+    const report = await runDiskHygiene({ userDataDir: userData, tempDir, proxyCacheDir: proxyDir, nowMs })
+    expect(report.removedNarrationDirs).toBe(1)
+    expect((await readdir(narRoot)).sort()).toEqual([uuidA, uuidB])
   })
 
   it('fails safe when editor-state.json or a referenced draft is corrupt', async () => {
@@ -134,7 +167,7 @@ describe('disk hygiene', () => {
 
     await mkdir(join(narRoot, uuidA), { recursive: true })
     await writeFile(join(narRoot, uuidA, 'draft.json'), '{bad')
-    await writeFile(join(userData, 'editor-state.json'), JSON.stringify({ session: { overlays: [{ narration: { draftId: uuidA } }] } }))
+    await writeFile(join(userData, 'editor-state.json'), JSON.stringify({ overlays: [{ narration: { draftId: uuidA } }] }))
     const badDraft = await readReachableProjectState(userData)
     expect(badDraft.protectedAll).toBe(true)
   })

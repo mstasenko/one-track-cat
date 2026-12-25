@@ -1,3 +1,4 @@
+import type { RunnerTransitionEffect, TransitionEffect } from './transitions/registry'
 import type { VideoDirectory } from './video-picker'
 import type { OnlineTemplate, TemplateCategory, TemplateSource } from './online-templates'
 import type { AvatarApi, AvatarOverlay } from './avatar-types'
@@ -18,6 +19,7 @@ export type {
   AvatarMotionFrame,
   AvatarNeckwear,
   AvatarOverlay,
+  AvatarPet,
   AvatarSettings,
   AvatarSpeechMode,
   AvatarSpeechRawFrame,
@@ -36,6 +38,14 @@ export interface MediaMetadata {
   fps: number
   videoCodec: string
   hasAudio: boolean
+  pixFmt?: string
+  bitDepth?: number
+  colorTransfer?: string
+  colorPrimaries?: string
+  colorSpace?: string
+  colorRange?: string
+  /** Counter-clockwise display rotation of the coded frames (90, 180 or 270), as ffprobe reports it; absent when upright. */
+  rotation?: number
 }
 
 export interface AssetMetadata {
@@ -44,18 +54,8 @@ export interface AssetMetadata {
   playbackPath?: string
 }
 
-export const transitionEffects = [
-  'fade', 'dissolve', 'fadewhite', 'fadeblack',
-  'glitch', 'cyberglitch', 'cyberscan', 'holowipe', 'datamosh',
-  'straydigitize', 'straydefluxor', 'strayneon', 'straysentinel',
-  'matrix', 'pullout', 'vortex', 'ripple', 'shockwave', 'hexshatter',
-  'nyancat', 'catlaser', 'catclaw', 'cateye', 'catpaw', 'cathead', 'catpounce',
-  'wipeleft', 'wiperight', 'slideleft', 'slideright', 'slideup',
-  'diagtl', 'radial', 'circleopen', 'vertopen', 'horzopen',
-  'zoomin', 'squeezeh', 'squeezev', 'pixelize', 'hblur', 'spin'
-] as const
-
-export type TransitionEffect = typeof transitionEffects[number]
+export { legacyTransitionEffects, transitionEffects } from './transitions/registry'
+export type { LegacyTransitionEffect, RunnerTransitionEffect, TransitionEffect } from './transitions/registry'
 
 export interface VideoTransition {
   effect: TransitionEffect
@@ -136,7 +136,7 @@ export interface InsertTransitions {
   back?: VideoTransition
 }
 
-export const videoRangeTransitionEffects = transitionEffects
+export { legacyTransitionEffects as videoRangeTransitionEffects } from './transitions/registry'
 
 export interface VideoRangeTransition {
   id: string
@@ -194,9 +194,12 @@ export const upscaleTargetLongEdge = 3840
 export const upscaleTargetFps = 60
 export type UpscaleMode = 'turbo' | 'base'
 
+export type UpscaleScope = 'all' | 'effects' | 'interpolate'
+
 /** Export-only AI work selected by the user; the actual needs are bounded by the canvas. */
 export interface UpscaleOptions {
   mode?: UpscaleMode
+  scope?: UpscaleScope
 }
 
 interface OverlayBase {
@@ -240,6 +243,8 @@ export interface RenderedTextBitmap {
   y: number
   anchorX: number
   anchorY: number
+  width?: number
+  height?: number
 }
 
 export interface ImageOverlay extends VisualOverlayBase {
@@ -333,6 +338,23 @@ export interface ExportRequest {
   shortFramePoints?: ShortFramePoint[]
   /** Export-only AI upscaling/interpolation; never persisted as a project edit. */
   upscale?: UpscaleOptions
+  /** Main process only: joins drawn by the transition runner into files it created; never read from the renderer. */
+  renderedTransitions?: readonly RenderedTransition[]
+}
+
+export interface RenderedTransition {
+  /** Id of the segment the join leads into: an id, not an index, so requests that drop segments (spans) keep it. */
+  segmentId: string
+  path: string
+}
+
+export interface TransitionFrameRequest {
+  effect: RunnerTransitionEffect
+  progress: number
+  width: number
+  height: number
+  /** yuv420p of the outgoing picture stacked above the incoming one: width x 2*height. */
+  pictures: Uint8Array
 }
 
 export interface FacePreviewRequest extends ExportRequest {
@@ -364,7 +386,12 @@ export interface SavedSessionSnapshot {
 export interface SavedSession extends SavedSessionSnapshot {
   history?: SavedSessionSnapshot[]
   future?: SavedSessionSnapshot[]
+  /** Set only on a restored project that left something out; never saved. */
+  restoreNotice?: string
 }
+
+/** session:load answers the restored project, or only a notice when the saved project could not be restored at all. */
+export type LoadedSession = SavedSession | { restoreNotice: string }
 
 export type JobKind = 'proxy' | 'export'
 
@@ -403,6 +430,7 @@ export interface FacePackStatus {
 export interface UpscalePackStatus extends FacePackStatus {
   downloadable?: boolean
   downloadBytes?: number
+  nativeResolution?: boolean
 }
 
 export type UpscaleModelDownloadPhase = 'downloading' | 'verifying' | 'preparing'
@@ -434,7 +462,7 @@ export interface otcApi {
   scanAssets: () => Promise<AssetItem[]>
   chooseExportPath: (defaultName: string, path?: string) => Promise<string | null>
   exportVideo: (request: ExportRequest) => Promise<void>
-  loadSession: () => Promise<SavedSession | null>
+  loadSession: () => Promise<LoadedSession | null>
   saveSession: (session: SavedSession) => Promise<void>
   resetSession: () => Promise<void>
   cancelJob: (id: string) => Promise<boolean>
@@ -451,7 +479,11 @@ export interface otcApi {
   getSvgDataUrl: (path: string) => Promise<string>
   getDroppedPath: (file: File) => Promise<string>
   onOpenPath: (callback: (path: string) => void) => () => void
+  /** Called once the saved project is restored: later desktop opens arrive by onOpenPath, the one that waited is returned. */
+  openReady: () => Promise<string | null>
   onResetProject: (callback: () => void) => () => void
   onJobProgress: (callback: (progress: JobProgress) => void) => () => void
+  /** Export asks the renderer to draw runner transition frames; the callback returns NV12 bytes. */
+  onTransitionFrame: (callback: (frame: TransitionFrameRequest) => Uint8Array | Promise<Uint8Array>) => () => void
   onSaveRequest: (callback: () => Promise<void>) => () => void
 }

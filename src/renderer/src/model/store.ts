@@ -1,21 +1,17 @@
 import { create } from 'zustand'
 import { isNarrationSubtitle, withoutNarrationOverlay } from './narration-subtitles'
 import { faceBlurMaxEffects } from '@shared/types'
-import type { FaceBlurSettings, Overlay, TimelineSource } from '@shared/types'
+import type { FaceBlurSettings } from '@shared/types'
 import type { EditorState } from './editor-state'
 import {
   clamp,
-  createSession,
   defaultTextOverlay,
   deletionRange,
-  makeId,
   markAtBoundary,
-  primarySource,
   timelineDuration,
   positionAtOutputTime,
   isFreezeSegment
 } from './timeline'
-import { insertSourceAtOutputTime } from './segment-ranges'
 import { applySpeedToOutputRange } from './speed'
 import { addFocusZoom, removeFocusZoomFromRange } from './focus-zoom'
 import { insertFreezeFrame, removeFreezeFrame } from './freeze'
@@ -24,38 +20,17 @@ import { removeFaceBlurById, replaceFaceBlurRange, updateFaceBlurById } from './
 import { replaceVideoEndTransition } from './video-range-transition'
 import { nudgeShortFrame } from './short-frame'
 import { isShortCanvas } from '@shared/short-frame'
-import { chooseVideo } from './video-picker'
-import { clearAvatarRendererCache, defaultAvatarOverlay } from './avatar-overlay'
-import {
-  mutation,
-  normalizeOverlay,
-  patchedOverlaySession,
-  queueSessionWrite,
-  restoredEditorState,
-  retainEditorState,
-  sessionAfterMarkedRemoval
-} from './store-session'
+import { clearAppliedAvatarPreview } from './avatar-overlay'
+import { mutation, normalizeOverlay, patchedOverlaySession, retainEditorState, sessionAfterMarkedRemoval } from './store-session'
+import { projectActions } from './store-project'
 
 export const useEditorStore = create<EditorState>((set, get) => {
-  let projectGeneration = 0
-
-  const patchSource = (id: string, patch: Partial<TimelineSource>): void => set((state) => state.session ? {
-    session: {
-      ...state.session,
-      sources: state.session.sources.map((source) => source.id === id ? { ...source, ...patch } : source)
-    }
-  } : state)
-
-  const loadWaveform = (source: TimelineSource): void => {
-    if (!source.metadata.hasAudio || source.waveform.length > 0) return
-    void window.otc.waveform(source.metadata.path)
-      .then((waveform) => patchSource(source.id, { waveform }))
-      .catch(() => undefined)
-  }
-
+  const { actions, loadWaveform } = projectActions(set, get)
   return {
+  ...actions,
   initialized: false,
   session: null,
+  keptProject: false,
   history: [],
   future: [],
   gesture: null,
@@ -65,105 +40,6 @@ export const useEditorStore = create<EditorState>((set, get) => {
   busy: null,
   error: null,
 
-  async initialize() {
-    if (get().initialized) return
-    const generation = projectGeneration
-    try {
-      const [gpu, assets, saved] = await Promise.all([
-        window.otc.getGpuDiagnostics(),
-        window.otc.scanAssets(),
-        window.otc.loadSession()
-      ])
-      const restored = saved ? await restoredEditorState(saved) : null
-      const restoreProject = generation === projectGeneration
-      set({
-        gpu,
-        assets,
-        initialized: true,
-        ...(restoreProject
-          ? { session: restored?.session ?? null, history: restored?.history ?? [], future: restored?.future ?? [] }
-          : {})
-      })
-      if (restoreProject) restored?.session.sources.forEach(loadWaveform)
-    } catch {
-      set({ initialized: true, error: 'OneTrackCat could not finish starting. Close it and try again.' })
-    }
-  },
-  async loadVideo(providedPath, short = false) {
-    let generation = projectGeneration
-    try {
-      const path = providedPath ?? await chooseVideo()
-      if (!path) return
-      generation = ++projectGeneration
-      set({ busy: 'Opening video…', error: null })
-      const [metadata, url] = await Promise.all([
-        window.otc.probe(path),
-        window.otc.getPathUrl(path)
-      ])
-      if (generation !== projectGeneration) return
-      await window.otc.clearFaceCache()
-      clearAvatarRendererCache()
-      if (generation !== projectGeneration) return
-      const session = createSession(metadata, short)
-      const source = primarySource(session)
-      source.playbackPath = url
-      set({ session, history: [], future: [], gesture: null, busy: null })
-      loadWaveform(source)
-    } catch {
-      if (generation === projectGeneration) {
-        set({ busy: null, error: 'OneTrackCat could not open this video. Try another file.' })
-      }
-    }
-  },
-  async openShort() {
-    await get().loadVideo(undefined, true)
-  },
-  async insertVideo(transitions = {}) {
-    const generation = projectGeneration
-    try {
-      const path = await chooseVideo()
-      if (!path || !get().session || generation !== projectGeneration) return
-      set({ busy: 'Inserting video…', error: null })
-      const [metadata, playbackPath] = await Promise.all([
-        window.otc.probe(path),
-        window.otc.getPathUrl(path)
-      ])
-      const sourceId = makeId('source')
-      const source: TimelineSource = { id: sourceId, metadata, playbackPath, waveform: [] }
-      if (generation !== projectGeneration) return
-      set((state) => {
-        if (!state.session) return { busy: null }
-        return {
-          ...mutation(state, (session) => insertSourceAtOutputTime(
-            session,
-            source,
-            session.playhead,
-            transitions
-          )),
-          busy: null
-        }
-      })
-      loadWaveform(source)
-    } catch {
-      if (generation === projectGeneration) {
-        set({ busy: null, error: 'OneTrackCat could not insert this video. Try another file.' })
-      }
-    }
-  },
-  async resetProject() {
-    const generation = ++projectGeneration
-    try {
-      await queueSessionWrite(async () => {
-        await window.otc.resetSession()
-        clearAvatarRendererCache()
-        if (generation === projectGeneration) {
-          set({ session: null, history: [], future: [], gesture: null, job: null, busy: null, error: null })
-        }
-      })
-    } catch {
-      if (generation === projectGeneration) set({ error: 'OneTrackCat could not reset this project. Try again.' })
-    }
-  },
   setPlayhead(time) {
     set((state) => {
       if (!state.session) return state
@@ -326,89 +202,10 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const duration = timelineDuration(session.segments)
       const overlay = normalizeOverlay({
         ...defaultTextOverlay(session.playhead, session.overlays.length + 1),
-        duration: Math.min(3, duration - session.playhead)
+        duration: Math.min(3, Math.max(0.1, duration - session.playhead))
       }, duration)
       return { ...session, overlays: [...session.overlays, overlay], selectedOverlayId: overlay.id }
     }))
-  },
-  async addAvatar() {
-    const generation = projectGeneration
-    try {
-      const defaults = await window.otc.avatar?.defaults()
-      if (!defaults || generation !== projectGeneration) return
-      set((state) => mutation(state, (session) => {
-        const overlay = normalizeOverlay(defaultAvatarOverlay(session, defaults.photoPath), timelineDuration(session.segments))
-        return { ...session, overlays: [...session.overlays, overlay], selectedOverlayId: overlay.id }
-      }))
-    } catch {
-      if (generation === projectGeneration) set({ error: 'OneTrackCat could not add the 3D cat avatar.' })
-    }
-  },
-  async addAsset(asset) {
-    const session = get().session
-    if (!session) return
-    const generation = projectGeneration
-    try {
-      const metadata = await window.otc.probeAsset(asset.path)
-      if (generation !== projectGeneration) return
-      const remaining = Math.max(0.1, timelineDuration(session.segments) - session.playhead)
-      const naturalDuration = metadata.duration > 0 ? metadata.duration : 3
-      const duration = Math.min(remaining, asset.type === 'image' ? 3 : naturalDuration)
-      let overlay: Overlay
-      if (asset.type === 'audio') {
-        overlay = {
-          id: makeId('audio'), type: 'audio', name: asset.name, path: asset.path,
-          start: session.playhead, duration, zIndex: session.overlays.length + 1,
-          volume: 1, sourceIn: 0
-        }
-      } else if (asset.type === 'video') {
-        overlay = {
-          id: makeId('video'), type: 'video', name: asset.name, path: asset.path,
-          start: session.playhead, duration, zIndex: session.overlays.length + 1,
-          x: 0.6, y: 0.06, width: 0.34, height: 0.34,
-          opacity: 1, loop: false, audioEnabled: false, hasAudio: metadata.hasAudio,
-          volume: 1, sourceIn: 0, sourceDuration: naturalDuration
-        }
-      } else if (asset.type === 'gif') {
-        overlay = {
-          id: makeId('gif'), type: 'gif', name: asset.name, path: asset.path,
-          playbackPath: metadata.playbackPath,
-          start: session.playhead, duration, zIndex: session.overlays.length + 1,
-          x: 0.62, y: 0.08, width: 0.3, height: 0.3, opacity: 1,
-          sourceIn: 0, sourceDuration: naturalDuration
-        }
-      } else {
-        overlay = {
-          id: makeId('image'), type: 'image', name: asset.name, path: asset.path,
-          start: session.playhead, duration, zIndex: session.overlays.length + 1,
-          x: 0.62, y: 0.08, width: 0.3, height: 0.3, opacity: 1
-        }
-      }
-      set((state) => mutation(state, (current) => {
-        const added = normalizeOverlay(overlay, timelineDuration(current.segments))
-        return {
-          ...current,
-          overlays: [...current.overlays, added],
-          selectedOverlayId: added.id
-        }
-      }))
-    } catch {
-      if (generation === projectGeneration) set({ error: 'OneTrackCat could not add this item. Try another file.' })
-    }
-  },
-  async addExternalMedia() {
-    const generation = projectGeneration
-    try {
-      const selection = await window.otc.openMedia()
-      if (!selection || generation !== projectGeneration) return
-      await get().addAsset({
-        type: selection.type,
-        name: selection.name,
-        path: selection.path
-      })
-    } catch {
-      if (generation === projectGeneration) set({ error: 'OneTrackCat could not add this item. Try another file.' })
-    }
   },
   selectOverlay(id) {
     set((state) => state.session && !state.session.overlays.some((overlay) => overlay.id === id && isNarrationSubtitle(overlay))
@@ -423,7 +220,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
       : state)
   },
   updateOverlayGesture(id, patch) {
-    set((state) => state.session
+    // Moves after an Undo or Redo ended the drag stay out of the session, which has no history entry for them.
+    set((state) => state.session && state.gesture
       ? { session: patchedOverlaySession(state.session, id, patch) }
       : state)
   },
@@ -448,14 +246,15 @@ export const useEditorStore = create<EditorState>((set, get) => {
   },
 
   removeSelectedOverlay() {
+    const removedId = get().session?.selectedOverlayId
     set((state) => mutation(state, (session) => ({
-      ...session,
-      overlays: withoutNarrationOverlay(session.overlays, session.selectedOverlayId),
-      selectedOverlayId: null
+      ...session, overlays: withoutNarrationOverlay(session.overlays, session.selectedOverlayId), selectedOverlayId: null
     })))
+    if (removedId && !get().session?.overlays.some((overlay) => overlay.id === removedId)) clearAppliedAvatarPreview(removedId)
   },
 
   undo() {
+    if (get().gesture) { get().cancelOverlayGesture(); return } // Undo or Redo during a drag only abandons the drag.
     set((state) => {
       const previous = state.history.at(-1)
       if (!previous || !state.session) return state
@@ -468,8 +267,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
     })
     get().session?.sources.forEach(loadWaveform)
   },
-
   redo() {
+    if (get().gesture) { get().cancelOverlayGesture(); return }
     set((state) => {
       const next = state.future[0]
       if (!next || !state.session) return state

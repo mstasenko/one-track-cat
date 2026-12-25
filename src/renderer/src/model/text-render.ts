@@ -64,6 +64,8 @@ export async function renderTextBitmap(overlay: TextOverlay, width: number, heig
     x: anchorX - canvas.width / 2,
     y: anchorY - canvas.height / 2,
     anchorX,
-    anchorY
+    anchorY,
+    width: canvas.width,
+    height: canvas.height
   }
 }

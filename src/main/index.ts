@@ -2,15 +2,16 @@ import { dirname, join, resolve } from 'node:path'
 import { stat } from 'node:fs/promises'
 import { app, BrowserWindow, dialog, ipcMain, Menu, protocol, shell } from 'electron'
 import packageMetadata from '../../package.json'
-import type { ExportRequest, GpuDiagnostics, MediaMetadata, Overlay, SavedSession, SavedSessionSnapshot } from '../types'
+import type { ExportRequest, GpuDiagnostics, Overlay, SavedSession, SavedSessionSnapshot } from '../types'
 import { categoryFor, scanAssets } from './assets'
 import { registerFileDialogs } from './file-dialogs'
 import { exportVideo } from './exporter'
 import { hasActiveJobs, jobs } from './jobs'
-import { clearProxyCache, createProxy, probeAsset, probeMedia, shutdownProxyJobs, waveformFor } from './media'
+import { clearProxyCache, probeMedia, shutdownProxyJobs, waveformFor } from './media'
 import { mediaResponse, mediaUrl } from './media-protocol'
 import { installDesktopIntegration } from './desktop'
-import { loadSessionFile, resetSessionFile, saveSessionFile } from './session-state'
+import { resetSessionFile, saveSessionFile } from './session-state'
+import { restoreSavedSession, trustedAssetMetadata } from './session-restore'
 import { SessionPathRegistry } from './path-registry'
 import { svgDataUrl } from './svg'
 import { parseExportRequest, parseUpscaleMode, parseJobId, parseMediaMetadata, parsePath, parseSavedSession } from './validation'
@@ -21,15 +22,17 @@ import { upscalePackStatus, cancelUpscaleModelDownload, shutdownUpscaleModelDown
 import { clearFaceCache } from './face-cache-cleanup'
 import { scheduleDiskHygiene } from './disk-hygiene'
 import { cancelFaceExport, hasActiveFaceExports, shutdownFaceExports } from './face-process'
+import { claimSingleInstance, LaunchOpens, openSecondLaunch, showWhenReady } from './single-instance'
 import { initialVideoDirectory, listVideoDirectory } from './video-picker'
 import { clearOnlineTemplateCache, importTemplate, searchTemplates, templatePage } from './online-templates'
 import { clearNarrationCache, registerNarrationIpc, shutdownNarration } from './narration-ipc'
 import {
-  authorizeAvatarOverlay, clearAvatarAnalysisCache, clearAvatarTempDirectories,
-  collectRenderedAvatarPaths, hasActiveAvatarEncoders, refreshAvatarOverlay,
+  authorizeAvatarOverlay, clearAvatarAnalysisCache, clearAvatarCache, clearAvatarTempDirectories,
+  collectRenderedAvatarPaths, hasActiveAvatarEncoders, protectCachedAvatarPaths,
   registerAvatarIpc, releaseAvatarRenderPaths, resolveAvatarPortraitPath, shutdownAvatarEncoders
 } from './avatar-ipc'
 import { configureIntelUiGpu } from './ui-gpu'
+import { registerTransitionIpc } from './transition-ipc'
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -41,7 +44,12 @@ protocol.registerSchemesAsPrivileged([
 const uiGpuPolicy = configureIntelUiGpu()
 Object.assign(process.env, uiGpuPolicy.environment)
 app.setName('OneTrackCat')
-if (uiGpuPolicy.disableHardwareAcceleration || process.env.otc_CPU_ONLY === '1') app.disableHardwareAcceleration()
+if (uiGpuPolicy.disableHardwareAcceleration || process.env.otc_CPU_ONLY === '1') {
+  app.disableHardwareAcceleration()
+  // Chromium no longer falls back to software WebGL by itself, and transitions are drawn and exported through WebGL2.
+  // The renderer loads only the packaged local page under a strict CSP, the case this opt-in is meant for.
+  app.commandLine.appendSwitch('enable-unsafe-swiftshader')
+}
 app.setDesktopName('OneTrackCat.desktop')
 if (uiGpuPolicy.renderNode) app.commandLine.appendSwitch('render-node-override', uiGpuPolicy.renderNode)
 app.commandLine.appendSwitch('ozone-platform', 'wayland')
@@ -60,7 +68,7 @@ if (headlessTest) {
   app.commandLine.appendSwitch('disable-renderer-backgrounding')
 }
 
-function startupVideo(): string | undefined { return process.argv.find((arg, i) => i > 0 && categoryFor(arg) === 'video') }
+function startupVideo(argv = process.argv): string | undefined { return argv.find((arg, i) => i > 0 && categoryFor(arg) === 'video') }
 function closeFailureDetail(value: unknown): string { return typeof value === 'string' && value.length > 0 ? value.slice(0, 2000) : 'Check the available disk space and folder permissions, then try again.' }
 
 function gpuDiagnostics(): GpuDiagnostics {
@@ -71,6 +79,8 @@ function gpuDiagnostics(): GpuDiagnostics {
     gpuCompositing: forceGpuOff ? 'disabled_off' : status.gpu_compositing
   }
 }
+
+const launchOpens = new LaunchOpens()
 
 function createWindow(paths: SessionPathRegistry, requestedPath?: string): BrowserWindow {
   const windowSize = compactTest ? { width: 1100, height: 720 } : { width: 1500, height: 940 }
@@ -95,7 +105,8 @@ function createWindow(paths: SessionPathRegistry, requestedPath?: string): Brows
     }
   })
 
-  window.once('ready-to-show', () => window.show())
+  registerTransitionIpc(window)
+  showWhenReady(window)
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event) => event.preventDefault())
   Menu.setApplicationMenu(Menu.buildFromTemplate([{
@@ -158,12 +169,9 @@ function createWindow(paths: SessionPathRegistry, requestedPath?: string): Brows
     ? window.loadURL(rendererUrl)
     : window.loadFile(join(__dirname, '../renderer/index.html'))
   void renderer.catch((error: unknown) => console.error('Renderer failed to load:', error))
+  window.webContents.on('did-start-loading', () => launchOpens.forget(window.webContents))
   if (requestedPath) {
-    window.webContents.once('did-finish-load', () => {
-      void paths.allowRead(resolve(requestedPath))
-        .then((path) => window.webContents.send('app:open-path', path))
-        .catch(() => undefined)
-    })
+    void paths.allowRead(resolve(requestedPath)).then((path) => launchOpens.offer(window.webContents, path)).catch(() => undefined)
   }
   return window
 }
@@ -241,81 +249,7 @@ async function saveSession(value: unknown, paths: SessionPathRegistry): Promise<
   await saveSessionFile(statePath(), session)
 }
 
-async function loadSession(paths: SessionPathRegistry): Promise<SavedSession | null> {
-  try {
-    const saved = await loadSessionFile(statePath())
-    if (!saved) return null
-    const metadata = new Map<string, Promise<MediaMetadata>>()
-    const gifPlaybackPaths = new Map<string, Promise<string | undefined>>()
-    const session = await refreshSavedSnapshot(saved, paths, metadata, gifPlaybackPaths)
-    const [history, future] = await Promise.all([
-      refreshSessionStack(saved.history, paths, metadata, gifPlaybackPaths),
-      refreshSessionStack(saved.future, paths, metadata, gifPlaybackPaths)
-    ])
-    return parseSavedSession({ ...session, history, future })
-  } catch {
-    return null
-  }
-}
-
-async function refreshSavedSnapshot(
-  snapshot: SavedSessionSnapshot,
-  paths: SessionPathRegistry,
-  metadata: Map<string, Promise<MediaMetadata>>,
-  gifPlaybackPaths: Map<string, Promise<string | undefined>>
-): Promise<SavedSessionSnapshot> {
-  const sources = await Promise.all(snapshot.sources.map(async (source) => {
-    let refreshed = metadata.get(source.metadata.path)
-    if (!refreshed) {
-      refreshed = paths.allowRead(source.metadata.path).then(probeMedia)
-      metadata.set(source.metadata.path, refreshed)
-    }
-    return { id: source.id, metadata: await refreshed }
-  }))
-  const overlays = await Promise.all(snapshot.overlays.map(async (overlay) => {
-    if (overlay.type === 'text') return overlay
-    if (overlay.type === 'avatar') return refreshAvatarOverlay(overlay, paths)
-    const path = await paths.allowRead(overlay.path)
-    if (overlay.type !== 'gif') return { ...overlay, path }
-    let playbackPath = gifPlaybackPaths.get(path)
-    if (!playbackPath) {
-      playbackPath = trustedAssetMetadata(path, paths).then((item) => item.playbackPath)
-      gifPlaybackPaths.set(path, playbackPath)
-    }
-    return { ...overlay, path, playbackPath: await playbackPath }
-  }))
-  return { ...snapshot, sources, overlays }
-}
-
-async function refreshSessionStack(
-  snapshots: SavedSessionSnapshot[] | undefined,
-  paths: SessionPathRegistry,
-  metadata: Map<string, Promise<MediaMetadata>>,
-  gifPlaybackPaths: Map<string, Promise<string | undefined>>
-): Promise<SavedSessionSnapshot[]> {
-  const restored = await Promise.all((snapshots ?? []).map(async (snapshot) => {
-    try {
-      return await refreshSavedSnapshot(snapshot, paths, metadata, gifPlaybackPaths)
-    } catch {
-      // A missing file used only by an old undo entry must not hide the current project.
-      return null
-    }
-  }))
-  return restored.filter((snapshot): snapshot is SavedSessionSnapshot => snapshot !== null)
-}
-
-async function trustedAssetMetadata(path: string, paths: SessionPathRegistry): Promise<Awaited<ReturnType<typeof probeAsset>>> {
-  const metadata = await probeAsset(path)
-  if (categoryFor(path) !== 'gif') return metadata
-  const proxyPath = await createProxy(await probeMedia(path))
-  return { ...metadata, playbackPath: await paths.allowRead(proxyPath) }
-}
-
-function registerIpc(
-  directories: { open: string; export: string; media: string },
-  paths: SessionPathRegistry,
-  requestedPath?: string
-): void {
+function registerIpc(directories: { open: string; export: string; media: string }, paths: SessionPathRegistry): void {
   registerFileDialogs(directories, paths, { video: testVideoPath, media: testMediaPath, output: testOutputPath })
   registerNarrationIpc(paths, trustedExport)
   registerAvatarIpc(directories, paths, trustedTimeline)
@@ -375,15 +309,21 @@ function registerIpc(
   ipcMain.handle('faces:restore', (_event, value: unknown) => restoreFaces(value, paths, trustedExport))
   const isIdle = (): boolean => !hasActiveJobs() && !hasActiveFaceExports() && !isFacePreviewRendering() && !hasActiveAvatarEncoders()
   const clearProjectCaches = async (): Promise<void> => {
-    if (!isIdle()) return
     clearAvatarAnalysisCache()
-    await Promise.allSettled([clearFaceCache(), clearNarrationCache(), clearProxyCache(), clearOnlineTemplateCache(app.getPath('userData')), clearAvatarTempDirectories()])
+    const avatarClear = clearAvatarCache()
+    if (!isIdle()) {
+      await avatarClear
+      return
+    }
+    await Promise.allSettled([clearFaceCache(), clearNarrationCache(), clearProxyCache(), clearOnlineTemplateCache(app.getPath('userData')), clearAvatarTempDirectories(), avatarClear])
   }
   ipcMain.handle('face-cache:clear', async () => {
     await clearProjectCaches()
     scheduleDiskHygiene(app.getPath('userData'), () => !isIdle())
   })
-  ipcMain.handle('session:load', () => requestedPath ? null : loadSession(paths))
+  // A video passed at launch reaches the renderer through app:open-ready, which asks before it replaces this project.
+  ipcMain.handle('session:load', () => restoreSavedSession(statePath(), paths))
+  ipcMain.handle('app:open-ready', (event) => launchOpens.take(event.sender))
   ipcMain.handle('session:save', (_event, value: unknown) => saveSession(value, paths))
   ipcMain.handle('session:reset', async () => {
     await resetSessionFile(statePath())
@@ -391,20 +331,25 @@ function registerIpc(
   })
   ipcMain.handle('export:start', async (_event, value: unknown) => {
     let ownedRenders: string[] = []
+    let releaseProtected: (() => void) | undefined
     try {
       const request = await trustedExport(value, paths)
       ownedRenders = collectRenderedAvatarPaths(request.overlays)
+      releaseProtected = protectCachedAvatarPaths(ownedRenders)
       await exportVideo(request)
     } catch (error) {
       if (error instanceof Error && error.message === 'Job cancelled') return
       throw error
     } finally {
+      releaseProtected?.()
       await releaseAvatarRenderPaths(ownedRenders)
     }
   })
   ipcMain.handle('job:cancel', (_event, value: unknown) => {
     const id = parseJobId(value)
-    return cancelFaceExport(id) || jobs.cancel(id)
+    const faceCancelled = cancelFaceExport(id)
+    const jobCancelled = jobs.cancel(id)
+    return faceCancelled || jobCancelled
   })
   ipcMain.handle('gpu:diagnostics', gpuDiagnostics)
 }
@@ -435,7 +380,7 @@ async function startApplication(): Promise<void> {
     open: initialVideoDirectory(requestedPath, videos),
     export: videos,
     media: downloads
-  }, paths, requestedPath)
+  }, paths)
   const removeModelDownloadProgress = subscribeUpscaleModelDownload((progress) => {
     for (const window of BrowserWindow.getAllWindows()) {
       if (!window.isDestroyed()) window.webContents.send('upscale:model-download:progress', progress)
@@ -448,12 +393,18 @@ async function startApplication(): Promise<void> {
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow(paths, requestedPath)
   })
+  app.on('second-instance', (_event, argv, workingDirectory) => {
+    void openSecondLaunch(BrowserWindow.getAllWindows()[0], startupVideo(argv), workingDirectory, (path) => paths.allowRead(path), launchOpens)
+      .catch(() => undefined)
+  })
 }
 
-void app.whenReady().then(startApplication).catch((error: unknown) => {
-  console.error('OneTrackCat failed to start:', error)
-  app.quit()
-})
+if (claimSingleInstance(app)) {
+  void app.whenReady().then(startApplication).catch((error: unknown) => {
+    console.error('OneTrackCat failed to start:', error)
+    app.quit()
+  })
+}
 
 let shutdownStarted = false
 let shutdownComplete = false

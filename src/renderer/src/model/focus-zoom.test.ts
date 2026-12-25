@@ -48,6 +48,17 @@ describe('focus zoom', () => {
     expect(addFocusZoom(createSession(source), 1, 2, 2, 0.5, 0.5, 0.5, 'circle').focusZooms[0]?.mode).toBe('circle')
   })
 
+  it('clamps smoothstep and keeps nonfinite values safe', () => {
+    expect(smoothstep(-1)).toBe(0)
+    expect(smoothstep(0)).toBe(0)
+    expect(smoothstep(0.5)).toBe(0.5)
+    expect(smoothstep(1)).toBe(1)
+    expect(smoothstep(2)).toBe(1)
+    expect(smoothstep(Number.NEGATIVE_INFINITY)).toBe(0)
+    expect(smoothstep(Number.POSITIVE_INFINITY)).toBe(1)
+    expect(smoothstep(Number.NaN)).toBe(0)
+  })
+
   it('uses a fractional smoothstep transition and caps it at half the effect', () => {
     const effect = { id: 'z', start: 0, duration: 2, transitionDuration: 5, zoom: 2 as const, focusX: 0.5, focusY: 0.5 }
     expect(focusZoomDefaultTransitionDuration).toBe(0.5)

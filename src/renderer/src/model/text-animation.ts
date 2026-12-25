@@ -1,4 +1,5 @@
 import type { AnimationTiming, TextAnimationPreset } from '@shared/types'
+import { smoothstep } from '@shared/focus-zoom'
 
 export interface TextAnimationFrame {
   opacity: number
@@ -19,11 +20,6 @@ const identityFrame = (): TextAnimationFrame => ({
 function clampUnit(value: number): number {
   if (Number.isNaN(value)) return 0
   return Math.min(1, Math.max(0, value))
-}
-
-export function smoothstep(value: number): number {
-  const clamped = clampUnit(value)
-  return clamped * clamped * (3 - 2 * clamped)
 }
 
 function safeDuration(duration: number): number {

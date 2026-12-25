@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { smoothstep, textAnimationAtTime, type TextAnimationFrame } from './text-animation'
+import { smoothstep } from '@shared/focus-zoom'
+import { textAnimationAtTime, type TextAnimationFrame } from './text-animation'
 
 const presets = ['none', 'pop', 'fade', 'bounce', 'shake'] as const
 
@@ -12,17 +13,6 @@ function expectIdentity(frame: TextAnimationFrame): void {
 }
 
 describe('text animation math', () => {
-  it('clamps smoothstep and keeps nonfinite values safe', () => {
-    expect(smoothstep(-1)).toBe(0)
-    expect(smoothstep(0)).toBe(0)
-    expect(smoothstep(0.5)).toBe(0.5)
-    expect(smoothstep(1)).toBe(1)
-    expect(smoothstep(2)).toBe(1)
-    expect(smoothstep(Number.NEGATIVE_INFINITY)).toBe(0)
-    expect(smoothstep(Number.POSITIVE_INFINITY)).toBe(1)
-    expect(smoothstep(Number.NaN)).toBe(0)
-  })
-
   it('returns identity for none and undefined at every time', () => {
     for (const preset of ['none', undefined] as const) {
       for (const time of [-1, 0, 0.5, 3, Number.NaN, Number.POSITIVE_INFINITY]) {

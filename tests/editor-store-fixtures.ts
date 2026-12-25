@@ -1,5 +1,6 @@
 import { vi } from 'vitest'
 import type { otcApi, MediaMetadata, SourceSegment, VideoSegment } from '@shared/types'
+import { useEditorStore } from '../src/renderer/src/model/store'
 
 export const metadata: MediaMetadata = {
   path: '/source.mp4', name: 'source.mp4', size: 100, modifiedAt: 1, duration: 10,
@@ -42,8 +43,20 @@ export function api(): otcApi {
     getSvgDataUrl: vi.fn((path: string) => Promise.resolve(`data:image/svg+xml,${path}`)),
     getDroppedPath: vi.fn().mockResolvedValue('/drop.mp4'),
     onOpenPath: vi.fn(() => () => undefined),
+    openReady: vi.fn().mockResolvedValue(null),
     onResetProject: vi.fn(() => () => undefined),
     onJobProgress: vi.fn(() => () => undefined),
-    onSaveRequest: vi.fn(() => () => undefined)
+    onSaveRequest: vi.fn(() => () => undefined),
+    onTransitionFrame: vi.fn(() => () => undefined)
   }
+}
+
+/** Install a fresh bridge mock and an uninitialized editor store; returns the bridge for per-test stubs. */
+export function resetEditorStore(bridge: otcApi = api()): otcApi {
+  Object.defineProperty(window, 'otc', { value: bridge, configurable: true })
+  useEditorStore.setState({
+    initialized: false, session: null, history: [], future: [], gesture: null, assets: [],
+    gpu: null, job: null, busy: null, error: null
+  })
+  return bridge
 }

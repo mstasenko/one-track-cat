@@ -1,6 +1,6 @@
 import { lstat, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 export const ORPHAN_AGE_MS = 24 * 60 * 60 * 1000
 export const FACE_PREVIEW_MAX_BYTES = 2 * 1024 ** 3
@@ -16,6 +16,7 @@ const tmpDirPattern = /^otc-(?:avatar|avatar-ai|narration-ff)-[A-Za-z0-9_-]{6,}$
 const detectionJobPattern = /^detections-job-[A-Za-z0-9]+$/
 const faceTempPattern = new RegExp(`^(?:preview(?:-[0-9]+-[0-9]+)?\\.(?:mp4|json)|detections\\.cache\\.json)\\.${uuidBody}\\.tmp$`)
 const faceRangePattern = /^(preview-[0-9]+-[0-9]+)\.(?:mp4|json)$/
+const keptCopyPattern = /^editor-state\.unrestored-[0-9a-f]+\.json$/
 const structuralTempPattern = /^\.flash-structural-[A-Za-z0-9_-]+$/
 const proxyPartialPattern = new RegExp(`^\\.[0-9a-f]{24}\\.${uuidBody}\\.partial\\.mp4$`)
 const templateStem = '(?:(?:memefact|imgflip|wikimedia)-[0-9]{1,12}|imkg-[0-9a-z]{1,12})'
@@ -125,7 +126,9 @@ function collectNarrationIdFromPath(value: unknown, narrationRoot: string, out: 
   const resolved = resolve(value)
   const prefix = `${resolve(narrationRoot)}/`
   if (!resolved.startsWith(prefix)) return
-  const folder = basename(dirname(resolved))
+  // The section folder is the first level below the root: a shared voice reference sits deeper, in
+  // narration/<section>/.narration-reference-*/speech.wav, and keeps that section's folder alive.
+  const folder = resolved.slice(prefix.length).split('/')[0] ?? ''
   if (uuidPattern.test(folder)) out.add(folder)
 }
 
@@ -186,19 +189,22 @@ async function expandNarrationChains(narrationRoot: string, narrationIds: Set<st
 
 export async function readReachableProjectState(userDataDir: string): Promise<ReachableProjectState> {
   const narrationIds = new Set<string>()
-  const stateFile = join(userDataDir, 'editor-state.json')
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(await readFile(stateFile, 'utf8'))
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { protectedAll: false, narrationIds }
-    return { protectedAll: true, narrationIds }
+  // A partial restore keeps the project as saved beside it (session-restore.ts); its Re-voice audio must survive too.
+  const keptCopies = (await readdir(userDataDir).catch(() => [] as string[])).filter((name) => keptCopyPattern.test(name))
+  for (const name of ['editor-state.json', ...keptCopies]) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(await readFile(join(userDataDir, name), 'utf8'))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      return { protectedAll: true, narrationIds }
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { protectedAll: true, narrationIds }
+    }
+    // The saved file is flat (current snapshot fields beside history and future), so walk all of it.
+    walkStateForIds(parsed, narrationIds)
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { protectedAll: true, narrationIds }
-  }
-  const state = parsed as Record<string, unknown>
-  walkStateForIds([state.session, state.history, state.future], narrationIds)
   const failed = await expandNarrationChains(join(userDataDir, 'narration'), narrationIds)
   return { protectedAll: failed, narrationIds }
 }

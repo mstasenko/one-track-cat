@@ -4,12 +4,16 @@ import { dirname } from 'node:path'
 import type { SavedSession } from '../types'
 import { parseSavedSession } from './validation'
 
+/** Null only when nothing was saved; an unreadable or invalid file throws so it is not silently replaced. */
 export async function loadSessionFile(path: string): Promise<SavedSession | null> {
+  let text: string
   try {
-    return parseSavedSession(JSON.parse(await readFile(path, 'utf8')))
-  } catch {
-    return null
+    text = await readFile(path, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
   }
+  return parseSavedSession(JSON.parse(text))
 }
 
 export async function saveSessionFile(path: string, value: unknown): Promise<void> {

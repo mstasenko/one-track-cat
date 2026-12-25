@@ -3,7 +3,8 @@ import type { ExportRequest, otcApi } from './types'
 import type { VideoDirectory } from './video-picker'
 import type { OnlineTemplate } from './online-templates'
 
-const listeners = new Map<string, () => void>()
+const listeners = new Map<string, (...args: unknown[]) => void>()
+const removeListener = vi.fn()
 const send = vi.fn()
 const invoke = vi.fn()
 let exposedApi: otcApi
@@ -16,8 +17,8 @@ vi.mock('electron', () => ({
   } },
   ipcRenderer: {
     invoke,
-    on: vi.fn((channel: string, listener: () => void) => listeners.set(channel, listener)),
-    removeListener: vi.fn(),
+    on: vi.fn((channel: string, listener: (...args: unknown[]) => void) => listeners.set(channel, listener)),
+    removeListener,
     send
   },
   webUtils: { getPathForFile: vi.fn() }
@@ -48,6 +49,25 @@ describe('close-time session saving', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(send).not.toHaveBeenCalledWith('session:close-ready')
     expect(send).toHaveBeenCalledWith('session:close-failed', 'disk full')
+  })
+})
+
+describe('transition frame bridge', () => {
+  const frame = { effect: 'blinds', progress: 0.5, width: 2, height: 2, pictures: new Uint8Array(12) }
+
+  it('returns drawn frames to the export under the request id', async () => {
+    const drawn = new Uint8Array(6)
+    exposedApi.onTransitionFrame(() => drawn)
+    listeners.get('transition:frame')?.({}, 'frame-1', frame)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(send).toHaveBeenCalledWith('transition:frame-done', 'frame-1', drawn)
+  })
+
+  it('reports a frame the renderer could not draw', async () => {
+    exposedApi.onTransitionFrame(() => { throw new Error('no WebGL2') })
+    listeners.get('transition:frame')?.({}, 'frame-2', frame)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(send).toHaveBeenCalledWith('transition:frame-failed', 'frame-2', 'no WebGL2')
   })
 })
 
@@ -129,6 +149,9 @@ describe('video picker bridge', () => {
 
     await expect(exposedApi.openVideoPath('/videos/clip.mp4')).resolves.toBe('/videos/clip.mp4')
     expect(invoke).toHaveBeenCalledWith('video:open-path', '/videos/clip.mp4')
+    invoke.mockResolvedValueOnce('/launched.mp4')
+    await expect(exposedApi.openReady()).resolves.toBe('/launched.mp4')
+    expect(invoke).toHaveBeenLastCalledWith('app:open-ready')
   })
 
   it('forwards directory listing requests to the video channel', async () => {
@@ -178,5 +201,33 @@ describe('online template bridge', () => {
     invoke.mockResolvedValueOnce(undefined)
     await exposedApi.openTemplatePage('imgflip', '123')
     expect(invoke).toHaveBeenCalledWith('templates:open-page', 'imgflip', '123')
+  })
+})
+
+describe('main-process events', () => {
+  type Subscribe = (callback: (value: unknown) => void) => () => void
+  const api = (): Record<string, Subscribe> => ({
+    'narration:progress': (callback) => exposedApi.narration?.progress(callback) ?? (() => undefined),
+    'avatar:ai-download:progress': (callback) => exposedApi.avatar?.subscribeAiDownload?.(callback) ?? (() => undefined),
+    'upscale:model-download:progress': (callback) => exposedApi.subscribeModelDownload?.(callback) ?? (() => undefined),
+    'app:open-path': (callback) => exposedApi.onOpenPath(callback),
+    'job:progress': (callback) => exposedApi.onJobProgress(callback)
+  })
+  it.each(['narration:progress', 'avatar:ai-download:progress', 'upscale:model-download:progress', 'app:open-path', 'job:progress'])(
+    'passes %s payloads without the IPC event and unsubscribes the same listener', (channel) => {
+    const callback = vi.fn()
+    const unsubscribe = api()[channel]?.(callback)
+    const listener = listeners.get(channel)
+    listener?.({ sender: 'event' }, { value: 1 }, 'extra')
+    expect(callback.mock.calls).toEqual([[{ value: 1 }]])
+    unsubscribe?.()
+    expect(removeListener).toHaveBeenLastCalledWith(channel, listener)
+  })
+
+  it('calls the reset callback without arguments', () => {
+    const callback = vi.fn()
+    exposedApi.onResetProject(callback)
+    listeners.get('project:reset-request')?.({ sender: 'event' })
+    expect(callback.mock.calls).toEqual([[]])
   })
 })

@@ -101,12 +101,12 @@ describe('saved editor state', () => {
     expect(await readdir(dirname(path))).toEqual(['editor-state.json'])
   })
 
-  it('ignores missing, malformed, and invalid state', async () => {
+  it('returns nothing for missing state and rejects malformed or invalid state', async () => {
     const path = await statePath()
     expect(await loadSessionFile(path)).toBeNull()
     await saveSessionFile(path, persistedSession)
     await writeFile(path, '{')
-    expect(await loadSessionFile(path)).toBeNull()
+    await expect(loadSessionFile(path)).rejects.toThrow(SyntaxError)
     await expect(saveSessionFile(path, { ...persistedSession, playhead: 99 })).rejects.toThrow('Playhead')
   })
 })
