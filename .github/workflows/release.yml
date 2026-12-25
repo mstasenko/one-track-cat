@@ -340,5 +340,6 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS --clobber
           else
             git log -1 --format=%b | sed '/^Validation:/,$d' > "$RUNNER_TEMP/release-notes.md"
-            gh release create "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" SHA256SUMS \
+              --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/release-notes.md" --verify-tag
           fi
