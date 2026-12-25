@@ -18,7 +18,8 @@ npm run dev
 ```
 
 The development launcher prepares the local media pack and installs the development desktop
-entry when needed. Development does not require Docker or `sudo`.
+entry when needed. Opening that entry while an earlier development session still runs restarts the
+session on the current checkout. Development does not require Docker or `sudo`.
 
 The scoped `@electron/get` override keeps the packager's proxy support on
 `global-agent` 4, without the vulnerable `roarr`/`sprintf-js` dependency chain.
@@ -53,9 +54,20 @@ npm run build
 ```
 
 `npm run test:vitest` runs Vitest with coverage and the maintainability checks in
-`scripts/quality.mjs`. `npm run test:e2e` builds the Electron application and runs the Playwright
+`scripts/quality.mjs`: files of at most 500 lines and lines of at most 160 characters in TypeScript, JavaScript,
+CSS, Python and C++ sources, and CRAP 30 from each function's statement coverage. Files over a limit when it came in
+are listed in `scripts/quality-baseline.json` with their exact counts; an entry may only shrink, and a file that
+meets the limit leaves the list. The gate compares the list with the one at the merge base with `main` (on `main`
+itself, with `HEAD^`) and fails on an added or raised entry, merges included; a rename that git detects keeps its
+entry. Without git history or a `main` branch that check is skipped. Every function keeps CRAP 30: no baseline covers it. Statements and
+function entries of the coverage report belong to the innermost function at their source offset, and a function that
+was never called counts as uncovered. `npm run test:native` builds the
+face-blur and upscale math tests without OpenVINO (`FACE_BLUR_MATH_ONLY`, `UPSCALE_MATH_ONLY`, in `dist/native-tests`),
+runs them with CTest, and runs the avatar and narration worker suites and the Flash source catalog check
+on the voice pack's interpreter when `dist/voice-pack` is installed, otherwise on `python3` with numpy, SciPy and
+soundfile. `npm run test:e2e` builds the Electron application and runs the Playwright
 suite through the headless Wayland launcher. `npm test` runs linting, TypeScript checks, Vitest,
-quality checks, media-pack build and verification, and the Wayland Electron tests.
+quality checks, native and worker tests, media-pack build and verification, and the Wayland Electron tests.
 
 Ordinary tests use tiny generated media and need no AI packs, downloaded models, private
 projects, or GPU. HEVC seek checks run by default. After building both native AI packs, run
@@ -198,7 +210,7 @@ them before processing. Existing bundled-weight packs continue to work offline.
 
 OneTrackCat has separate caches for encoded whole-video previews and face detections:
 
-- The completed whole-video preview cache is an in-process cache. Its key includes the source,
+- The completed whole-video preview cache is recorded on disk and survives a restart. Its key includes the source,
   composition, face settings, face-pack files, and relevant input file stamps. A matching complete
   preview can be stream-copied into an export without repeating the full encode. Partial selected
   previews are never published as whole-video cache entries.
@@ -206,11 +218,13 @@ OneTrackCat has separate caches for encoded whole-video previews and face detect
   `face-preview/detections.cache` and is bounded to 64 MiB. A job stages its output in a temporary
   directory, validates the bounded records, and atomically publishes the result only after the
   source/settings key still matches. Selected previews and later exports can reuse these raw
-  detections with the appropriate composed-timeline frame offset during the current app session.
+  detections with the appropriate composed-timeline frame offset, also after a restart. A failed export attempt
+  keeps the published cache unless it re-emitted all of it.
 
 Both caches are invalidated by source, composition, detection-setting, or face-pack changes.
 Changing only masking style, strength, or hold time keeps raw detections reusable, but requires
-rendering the new appearance. A cancelled or incomplete job must not publish either cache.
+rendering the new appearance. Extending, trimming or splitting an effect keeps the rows of the frames
+it still covers with the same sensitivity and detail; only the other frames are detected again. A cancelled or incomplete job must not publish either cache.
 Starting a successfully opened new project or resetting the saved project removes the app-owned
 preview and detection files. Canceled/failed opens and saved-session restore retain them. Cleanup
 is skipped while preview/export work owns the cache.
@@ -218,9 +232,11 @@ is skipped while preview/export work owns the cache.
 ## Upscale export
 
 Upscaling applies to the whole composed export, not a selection or saved
-editing state. The dialog selects Off, FlashVSR+ Turbo (default when enabled),
-or Base. Spatial restoration supports 3840×2160 or 2160×3840 output on an Intel
-discrete GPU; other aspect ratios are explicitly unavailable rather than silently
+editing state. The dialog selects Off, 60 fps only (below 4K when interpolation
+is needed), Zooms & slowdowns (Zooms only when already 60 fps) at original
+resolution, or 4K / 4K60 (or 60 fps when already 4K). Spatial restoration
+supports 3840×2160 or 2160×3840 output on an Intel discrete GPU, plus native-resolution
+close-up zoom ranges; other aspect ratios are explicitly unavailable rather than silently
 stretched, cropped, or passed to an unqualified backend. RIFE-only interpolation
 supports the existing canvas geometry and can fall back to CPU. The plan never
 shrinks an already larger canvas or lowers its frame rate.
@@ -298,8 +314,9 @@ verified models do not require originals to be downloaded again. Pack updates re
 structural files in the private cache without rewriting learned banks; an
 interrupted refresh can be retried. Unknown or corrupt learned caches are preserved
 for manual recovery rather than deleted or silently downloaded again. RIFE-only exports
-do not inspect, download or prepare Flash assets. Readiness is mode-specific; an
-installed Turbo model does not make Base ready. Model source URLs and hashes are
+do not inspect, download or prepare Flash assets. The UI uses one FlashVSR+
+quality mode (internally `turbo`); pack/worker mode validation remains intact
+for compatibility. Model source URLs and hashes are
 embedded at build time, not accepted from a writable runtime manifest.
 
 The composed RGB24 stream receives face masks at the original canvas geometry
@@ -309,9 +326,9 @@ windows avoid a whole decoded-video cache. Source frames are enhanced before RIF
 adds output-clock frames. LQ, denoiser, decoder and RIFE retire inference workspaces
 between ownership phases. For 60 fps output, sources above 59 fps skip RIFE and
 use nearest-timestamp frame repetition instead; source timing/duration stay unchanged.
-Fixed disk-backed history is reserved before GPU work
-(about 14.94 GiB for Turbo or 33.62 GiB for Base, plus the export reserve); it does
-not grow with clip duration and is removed on completion or cancellation.
+Anonymous disk-backed history is reserved before GPU work (about 14.94 GiB for
+the shipped mode, bounded down on short 2-call clips, plus the export reserve);
+it does not grow with clip duration and is reclaimed automatically on exit or crash.
 Compressed temporary media lives in the private job directory beside the
 destination; final video/audio publication and cleanup follow the existing export
 pipeline. Output files remain user-owned even when GPU access uses authorization.

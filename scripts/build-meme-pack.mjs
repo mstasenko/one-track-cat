@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
 import AdmZip from 'adm-zip'
 import {
@@ -125,12 +125,13 @@ function validateCatalog() {
 
 const categoryCounts = validateCatalog()
 mkdirSync(cacheRoot, { recursive: true })
-rmSync(outputRoot, { recursive: true, force: true })
-for (const category of Object.keys(categoryCounts)) mkdirSync(join(outputRoot, category), { recursive: true })
-
+// Download everything before the old pack goes: a failed download must leave the working pack in place.
 const assets = [...imageAssets, ...animatedAssets, ...audioAssets]
 const cached = new Map()
 for (const asset of assets) cached.set(asset.id, await download(asset))
+
+rmSync(outputRoot, { recursive: true, force: true })
+for (const category of Object.keys(categoryCounts)) mkdirSync(join(outputRoot, category), { recursive: true })
 
 const manifest = {
   name: 'OneTrackCat Open Media Pack',
@@ -148,6 +149,8 @@ writeFileSync(join(outputRoot, 'manifest.json'), `${JSON.stringify(manifest, nul
 const zip = new AdmZip()
 zip.addLocalFolder(outputRoot, 'meme')
 zip.writeZip(archivePath)
+// AdmZip creates the file with mode 0666 less the umask, and place-meme-pack.mjs copies that mode.
+chmodSync(archivePath, 0o644)
 if (!process.argv.includes('--quiet')) {
   process.stdout.write(`Created ${archivePath} with ${manifest.assets.length} licensed assets\n`)
 }

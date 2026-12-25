@@ -15,7 +15,7 @@ video without an account or an upload.
 - Cut out unwanted moments with a few marks.
 - Replay a highlight, change its speed, zoom it, or freeze a frame.
   Replay repeats the footage at half speed and carries over face blur. Other effects aren't copied, but text and effects spanning the replay stay active.
-- Add text, pictures, GIFs, reaction videos, sounds, simple transitions, and an animated 3D cat **Avatar** driven by your video's audio and gameplay motion (with customizable hats, glasses, neckwear, lighting, right-handed gaming desk, custom cat photo fitting, Randomize avatar, swear-word paw-over-mouth reaction, and local OpenVINO AI speech precision with main-voice speaker tracking).
+- Add text, pictures, GIFs, reaction videos, sounds, simple transitions, and an animated 3D cat **Avatar** driven by your video's audio and gameplay motion (with customizable hats, glasses, neckwear, a pet that flies or sits beside the cat, lighting, right-handed gaming desk, custom cat photo fitting, Randomize avatar, swear-word paw-over-mouth reaction, and local OpenVINO AI speech precision with main-voice speaker tracking).
 - Make a regular landscape video or a 9:16 Short.
 - For Shorts, use the arrows above the timeline to set the frame position at the playhead. The frame moves smoothly between these points; click a diamond to return to one.
 - Blur, pixelate, or mask faces with the optional local face pack.
@@ -71,7 +71,8 @@ sounds interfere with recognition.
 **Sensitive** for quiet speech, or **Strict** if too much background noise is picked up.
 Enable **Translate to English** before Recognize to recreate the narration in English.
 It is off by default.
-Recognize cleans up the wording in timed blocks, leaving filler empty where appropriate. Optionally open **Edit transcript**
+Enable **Improve transcript** before Recognize to clean up the wording in timed blocks, leaving filler empty where appropriate.
+It is off by default. Optionally open **Edit transcript**
 to adjust it; **Apply** saves your edits without generating speech.
 Adding marks automatically divides the transcript view into sections without recognizing again.
 Each whole block belongs to the section where it starts; its speech can continue past a mark.
@@ -181,6 +182,10 @@ see the original video again. OneTrackCat keeps the current position and stays p
 render finishes, so no separate preview window opens or starts playing by itself.
 The latest rendered preview is restored when you reopen an unchanged project, as long as
 its cached video is still available. If it is unavailable, use **Apply face blur** again.
+Projects from v0.4.2 or earlier that use a renamed transition, avatar wearable or lighting style
+keep these edits under the new names; use **Apply face blur** or **Apply Avatar** once more to
+restore their previews. In such projects a pet chosen in the **Hat** list (a drone or the gold orb) now shows in its
+own **Pet** list, with no hat, so the cat can wear a hat beside it.
 To edit an existing face-blur range, click its **Face blur** band in the timeline; this selects
 its settings without moving the playhead.
 Face-blur ranges appear on the timeline. Export reuses the preview's face analysis when the
@@ -202,11 +207,14 @@ to CPU processing. Your project and media stay on your computer.
 ### Upscale
 
 In **Export**, choose an option under **Upscale** before clicking **Start**. It is off by default
-and requires the optional Upscale pack. Choose **Turbo** for faster processing or **Base** for
-more detail. Upscaling applies to the finished video, including its text and effects.
+and requires the optional Upscale pack. Below 4K, choose **60 fps only** to interpolate frame
+rate at native resolution, **Zooms & slowdowns** (**Zooms only** when already 60 fps) to enhance
+only close-up zooms and slow-motion at native resolution, or **4K** / **4K60** to upscale the
+whole video. Upscaling applies to the finished video, including its text and effects.
 When updating OneTrackCat, extract the matching Upscale pack too; downloaded weights are reused.
 4K upscaling supports landscape 3840×2160 videos and vertical 2160×3840 Shorts, and
-requires a supported Intel discrete GPU. Select **60 fps** to use frame interpolation
+requires a supported Intel discrete GPU. Select **60 fps only** (or **60 fps**
+at 4K) to use frame interpolation
 throughout the video. This option is disabled only when every used clip is above
 59 fps, accounting for playback speed. Unused imports do not affect it.
 A video already at 4K and 60 fps needs neither unless it has close-ups. For a 4K video
@@ -242,7 +250,8 @@ and analysis. Reopening the saved project keeps them so you can continue where y
 | Space | Play or pause |
 | Left / Right | Move five seconds |
 | Shift+Left / Shift+Right | Previous / next frame |
-| Mouse wheel over the timeline | Zoom the timeline |
+| Ctrl+mouse wheel over the timeline | Zoom the timeline |
+| Mouse wheel over a zoomed timeline | Scroll the timeline |
 | Delete | Remove the selected item or marked section |
 | Ctrl+Z | Undo |
 | Ctrl+Shift+Z | Redo |

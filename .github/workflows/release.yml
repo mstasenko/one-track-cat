@@ -21,6 +21,9 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          # The quality gate compares the baseline with the merge base on main.
+          fetch-depth: 0
 
       - name: Set up Node.js
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -31,7 +34,7 @@ jobs:
       - name: Install GNOME Wayland runtime and dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes gnome-shell pulseaudio libgbm1 libgtk-3-0 libnss3 libasound2t64 ccache
+          sudo apt-get install --yes gnome-shell pulseaudio libgbm1 libgtk-3-0 libnss3 libasound2t64 ccache libssl-dev python3-numpy python3-scipy python3-soundfile
           npm install --global npm@11.18.0
 
       - name: Verify release and all functionality

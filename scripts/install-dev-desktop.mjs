@@ -20,7 +20,7 @@ Version=1.0
 Name=OneTrackCat Dev
 Comment=Run the OneTrackCat development build
 Icon=OneTrackCat
-Exec=/usr/bin/systemd-run --user --collect --quiet --unit=one-track-cat-dev --same-dir /usr/local/bin/npm run dev
+Exec=/bin/sh "${join(projectRoot, 'scripts', 'dev-desktop-launch.sh')}"
 Path=${projectRoot}
 Terminal=false
 Categories=AudioVideo;Video;

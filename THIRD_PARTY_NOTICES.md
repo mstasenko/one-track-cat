@@ -5,6 +5,8 @@
 See [voice-pack model and adapter notices](assets/voice/NOTICE.md) for the
 upstream model licenses and pinned conversion sources. Voice cloning requires
 permission from the speaker. Model licenses do not grant rights to recordings.
+The bundled voice-preview clips in `assets/voice-presets/` were synthesized with
+Apache-2.0 VoxCPM2 and contain no original human recordings.
 
 ## Internet Meme Knowledge Graph (IMKG)
 
