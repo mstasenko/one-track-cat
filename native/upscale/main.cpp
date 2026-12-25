@@ -1,4 +1,5 @@
 #include "upscale_core.hpp"
+#include "flash_decoder_frame.hpp"
 #include "flash_prepare_cli.hpp"
 #include "flash_stage.hpp"
 #include "flash_video.hpp"
@@ -67,6 +68,9 @@ struct Options final {
   std::string device;
   std::vector<SpatialRange> spatialRanges;
   std::vector<SpatialRange> interpolationRanges;
+  std::vector<std::uint64_t> cutFrames;
+  std::optional<std::uint64_t> sourceFrames;
+  std::optional<std::uint64_t> outputFrames;
 };
 
 [[noreturn]] void usageError(const std::string& message) {
@@ -76,7 +80,7 @@ struct Options final {
       "[--cancel-file PATH] "
       "--rife rife.xml --width N --height N --fps N "
       "--output-width N --output-height N --output-fps N --duration SECONDS "
-      "--device AUTO|CPU|GPU.N [--spatial-range FIRST:STOP ...]");
+      "--device AUTO|CPU|GPU.N [--source-frames N] [--output-frames N] [--spatial-range FIRST:STOP ...]");
 }
 
 void requestStop(int) noexcept { stopRequested = 1; }
@@ -105,6 +109,21 @@ int parseInt(const std::string& value, const char* option) {
     const int result = std::stoi(value, &consumed);
     if (consumed != value.size()) usageError(std::string("invalid ") + option);
     return result;
+  } catch (const std::exception&) {
+    usageError(std::string("invalid ") + option);
+  }
+}
+
+std::uint64_t parseFrameCount(const std::string& value, const char* option) {
+  if (value.empty() || !std::all_of(value.begin(), value.end(),
+                                    [](unsigned char ch) { return std::isdigit(ch) != 0; }))
+    usageError(std::string("invalid ") + option);
+  std::size_t consumed = 0U;
+  try {
+    const auto result = std::stoull(value, &consumed);
+    if (consumed != value.size() || result < 1U || result > kMaxOutputFrames)
+      usageError(std::string(option) + " must be in [1,10000000]");
+    return static_cast<std::uint64_t>(result);
   } catch (const std::exception&) {
     usageError(std::string("invalid ") + option);
   }
@@ -141,6 +160,36 @@ bool isLandscapeFlashTarget(int width, int height) {
 bool isPortraitFlashTarget(int width, int height) {
   return width == static_cast<int>(kFlashHeight) &&
          height == static_cast<int>(kFlashWidth);
+}
+
+std::optional<FlashGeometry> resolveFlashGeometry(const Options& options) {
+  if (isLandscapeFlashTarget(options.outputWidth, options.outputHeight) ||
+      isPortraitFlashTarget(options.outputWidth, options.outputHeight))
+    return makeFlashGeometry(kFlashHeight, kFlashWidth);
+  if (options.spatialRanges.empty() ||
+      options.outputWidth != options.width || options.outputHeight != options.height)
+    return std::nullopt;
+  const auto shortEdge = static_cast<std::size_t>(std::min(options.outputWidth, options.outputHeight));
+  const auto longEdge = static_cast<std::size_t>(std::max(options.outputWidth, options.outputHeight));
+  try {
+    return makeFlashGeometry(shortEdge, longEdge);
+  } catch (const std::invalid_argument&) {
+    return std::nullopt;
+  }
+}
+
+// H1: RIFE REFLECT pad computes p=(32 - d%32)%32 independently on each axis (even sides >= 18).
+bool isRifeAxisSupported(int dim) { return dim >= 2 && ((32 - (dim % 32)) % 32) < dim; }
+bool isRifeGeometrySupported(int width, int height) { return isRifeAxisSupported(width) && isRifeAxisSupported(height); }
+
+// RIFE runs for an output clock faster than the source or inside slow-motion
+// (interpolation) ranges. Where it already runs, it also replaces a lone exact
+// repeat (`A A B`) away from cuts; FlashVSR+ still upscales every real frame.
+bool needsRife(const Options& options, std::uint64_t sourceFrames) {
+  return sourceFrames > 1 &&
+         (needsRifeInterpolation(alignedInterpolationFps(options.fps, options.outputFps, options.duration),
+                                 options.outputFps) ||
+          !options.interpolationRanges.empty());
 }
 
 upscale::RgbFrame rotateRgb90(const upscale::RgbFrame& source, Rotation90 rotation) {
@@ -206,7 +255,7 @@ Options parseOptions(int argc, char** argv) {
                     "--scratch PRIVATE_DIR [--cancel-file PATH] --rife rife.xml "
                     "--width N --height N --fps N --output-width N "
                     "--output-height N --output-fps N --duration SECONDS "
-                    "--device AUTO|CPU|GPU.N\n";
+                    "--device AUTO|CPU|GPU.N [--cut-frames I,J,...] [--source-frames N] [--output-frames N]\n";
       std::exit(0);
     }
     if (argument == "--models") {
@@ -250,6 +299,14 @@ Options parseOptions(int argc, char** argv) {
     } else if (argument == "--duration") {
       options.duration = parseDouble(requireValue(argc, argv, index, "--duration"),
                                      "--duration");
+    } else if (argument == "--cut-frames") {
+      options.cutFrames = parseCutFrames(requireValue(argc, argv, index, "--cut-frames"));
+    } else if (argument == "--source-frames") {
+      options.sourceFrames = parseFrameCount(requireValue(argc, argv, index, "--source-frames"),
+                                             "--source-frames");
+    } else if (argument == "--output-frames") {
+      options.outputFrames = parseFrameCount(requireValue(argc, argv, index, "--output-frames"),
+                                             "--output-frames");
     } else if (argument == "--device") {
       options.device = requireValue(argc, argv, index, "--device");
     } else {
@@ -271,12 +328,18 @@ Options parseOptions(int argc, char** argv) {
       options.duration > kMaxDurationSeconds)
     usageError("--duration must be in (0,86400]");
 
-  const auto outputFrames = outputFrameCount(options.duration, options.outputFps);
-  const auto sourceFrames = outputFrameCount(options.duration, options.fps);
+  const auto outputFrames = options.outputFrames.has_value()
+      ? *options.outputFrames
+      : outputFrameCount(options.duration, options.outputFps);
+  const auto sourceFrames = options.sourceFrames.has_value()
+      ? *options.sourceFrames
+      : outputFrameCount(options.duration, options.fps);
   if (!options.spatialRanges.empty() && options.spatialRanges.back().second > sourceFrames)
     usageError("spatial range exceeds the source timeline");
   if (!options.interpolationRanges.empty() && options.interpolationRanges.back().second > sourceFrames)
     usageError("interpolation range exceeds the source timeline");
+  if (!options.cutFrames.empty() && options.cutFrames.back() > sourceFrames)
+    usageError("cut frame exceeds the source timeline");
   if (outputFrames > kMaxOutputFrames)
     usageError("requested output frame count exceeds the bounded limit");
 
@@ -284,10 +347,12 @@ Options parseOptions(int argc, char** argv) {
                          options.outputHeight > options.height;
   const bool needResize = options.outputWidth != options.width ||
                           options.outputHeight != options.height;
-  const bool needRife = needsRifeInterpolation(options.fps, options.outputFps) || !options.interpolationRanges.empty();
-  if (needFlash && !isLandscapeFlashTarget(options.outputWidth, options.outputHeight) &&
-      !isPortraitFlashTarget(options.outputWidth, options.outputHeight))
-    usageError("spatial Flash enhancement requires the reviewed 3840x2160 or 2160x3840 target");
+  const bool needRife = needsRife(options, sourceFrames);
+  const bool exactFlashTarget = isLandscapeFlashTarget(options.outputWidth, options.outputHeight) ||
+                                isPortraitFlashTarget(options.outputWidth, options.outputHeight);
+  const auto flashGeometry = needFlash ? resolveFlashGeometry(options) : std::nullopt;
+  if (needFlash && !flashGeometry)
+    usageError("spatial Flash enhancement requires 3840x2160/2160x3840 output or even native --spatial-range geometry (sides 2-3840, padded 128-aligned area <= 8355840)");
   if (needFlash && options.device == "CPU")
     usageError("spatial Flash enhancement requires a discrete Intel GPU");
   if (needFlash && !std::filesystem::is_directory(options.models))
@@ -296,6 +361,14 @@ Options parseOptions(int argc, char** argv) {
     usageError("--scratch must be an existing absolute private directory for Flash enhancement");
   if (needRife && !std::filesystem::is_regular_file(options.rifeModel))
     usageError("--rife model is required for a higher output fps and must be a regular file");
+  if (needRife) {
+    const int rifeWidth = (needFlash && exactFlashTarget)
+        ? static_cast<int>(kFlashWidth) : options.outputWidth;
+    const int rifeHeight = (needFlash && exactFlashTarget)
+        ? static_cast<int>(kFlashHeight) : options.outputHeight;
+    if (!isRifeGeometrySupported(rifeWidth, rifeHeight))
+      usageError("RIFE interpolation requires each axis to satisfy REFLECT padding (even sides >= 18 pixels)");
+  }
   if (!needFlash && !needResize && !needRife && !options.models.empty() &&
       !std::filesystem::is_directory(options.models))
     usageError("--models must be a directory when supplied");
@@ -802,12 +875,36 @@ struct InputReader final {
   std::size_t requiredFrames;
   std::size_t readCount = 0U;
   std::vector<std::uint8_t> previousSample;
-  std::vector<std::uint8_t> previousOriginal{};
   std::size_t interpolationRange = 0;
+  std::size_t cutFrameIndex = 0U;
   std::shared_ptr<FrameBufferPool> pixelPool{};
+  // Frames are read one ahead, so that a repeat is judged by both neighbours. Until next()
+  // returns it, a raw frame's duplicateBefore only says that it equals its predecessor.
+  std::optional<SourceFrame> ahead{};
+  bool aheadInRange = false;  // inside an interpolation range, after its first frame
+  bool repeatBefore = false;
 
-  std::optional<SourceFrame> next(bool upscaleSpatial,
-                                  const upscale::RgbFrame* previousFrame = nullptr) {
+  // An exact repeat carries no new picture. On runs that load RIFE anyway, the window skips a
+  // repeat marked duplicateBefore and RIFE makes it from its neighbours: inside an interpolation
+  // range every repeat, as the render clock repeats slower and slow-motion clips' frames in runs
+  // of any length; elsewhere only a lone repeat between two different frames (A A B: a stutter,
+  // or 30 fps footage in a 60 fps file). Longer runs are pauses, and repeats beside a cut stay.
+  std::optional<SourceFrame> next(bool rawOriginal = false) {
+    if (readCount == 0U) ahead = read(nullptr);
+    if (!ahead) return std::nullopt;
+    auto current = std::move(*ahead);
+    const bool repeat = current.duplicateBefore;
+    const bool inRange = aheadInRange;
+    ahead = read(&current.frame);
+    current.duplicateBefore = repeat && !current.cutBefore &&
+        (inRange || (!repeatBefore && ahead && !ahead->duplicateBefore && !ahead->cutBefore));
+    repeatBefore = repeat;
+    // L2: Flash routes pass rawOriginal=true and apply their own formatter.
+    if (!rawOriginal) current.frame = resizeRgb(std::move(current.frame), options.outputWidth, options.outputHeight);
+    return current;
+  }
+
+  std::optional<SourceFrame> read(const upscale::RgbFrame* previous) {
     checkCancellation(options.cancelFile);
     if (readCount >= requiredFrames) return std::nullopt;
     upscale::RgbFrame original{
@@ -826,37 +923,23 @@ struct InputReader final {
     for (std::size_t index = 0U; index < previousSample.size(); ++index)
       difference += std::abs(static_cast<int>(sample[index]) -
                              static_cast<int>(previousSample[index])) / 255.0;
-    const bool cut = !previousSample.empty() &&
-                     difference / sample.size() >= kSceneCutThreshold;
+    const bool sceneCut = !previousSample.empty() &&
+                          difference / sample.size() >= kSceneCutThreshold;
     previousSample = sample;
     const auto index = static_cast<std::uint64_t>(readCount++);
+    bool rangeBoundary = false;
     while (interpolationRange < options.interpolationRanges.size() &&
-           index >= options.interpolationRanges[interpolationRange].second) ++interpolationRange;
-    const bool fillDuplicates = interpolationRange < options.interpolationRanges.size() &&
-                               index >= options.interpolationRanges[interpolationRange].first;
-    // Without Flash or resizing, the window's retained predecessor owns the
-    // exact raw RGB bytes and remains alive until this reader call returns.
-    const bool borrowPrevious = previousFrame != nullptr && !upscaleSpatial && options.width == options.outputWidth &&
-                                options.height == options.outputHeight;
-    const bool identicalPrevious = borrowPrevious && identicalFrames(*previousFrame, original);
-    const bool duplicate =
-        fillDuplicates && index > options.interpolationRanges[interpolationRange].first &&
-        !cut && (borrowPrevious ? identicalPrevious : previousOriginal == original.pixels);
-    if (borrowPrevious || !fillDuplicates) previousOriginal.clear();
-    else previousOriginal = original.pixels;
-    upscale::RgbFrame prepared;
-    if (upscaleSpatial) {
-      // Flash graphs remain landscape. Rotate only the spatial input; scene
-      // sampling above stays in the source coordinate system.
-      auto landscape = isPortraitFlashTarget(options.outputWidth, options.outputHeight)
-                           ? rotateRgb90(original, Rotation90::clockwise)
-                           : std::move(original);
-      prepared = resizeRgb(std::move(landscape), static_cast<int>(kFlashWidth),
-                           static_cast<int>(kFlashHeight));
-    } else {
-      prepared = resizeRgb(std::move(original), options.outputWidth, options.outputHeight);
+           index >= options.interpolationRanges[interpolationRange].second) {
+      rangeBoundary = true;
+      ++interpolationRange;
     }
-    return SourceFrame{index, std::move(prepared), cut, duplicate};
+    const bool inRange = interpolationRange < options.interpolationRanges.size() &&
+                         index >= options.interpolationRanges[interpolationRange].first;
+    if (inRange && index == options.interpolationRanges[interpolationRange].first && index > 0U) rangeBoundary = true;
+    const bool explicitCut = consumeCutFrame(options.cutFrames, cutFrameIndex, index);
+    aheadInRange = inRange && index > options.interpolationRanges[interpolationRange].first;
+    const bool repeat = previous != nullptr && needsRife(options, requiredFrames) && identicalFrames(*previous, original);
+    return SourceFrame{index, std::move(original), sceneCut || rangeBoundary || explicitCut, repeat};
   }
 
   void drain() {
@@ -921,21 +1004,36 @@ int main(int argc, char** argv) {
       std::cerr << "otc-upscale: runtime-verified\n";
       return 0;
     }
+    if (argc == 3 && std::string_view(argv[1]) == "--verify-capability") {
+      if (std::string_view(argv[2]) == "native-resolution") {
+        std::cerr << "otc-upscale: capability-verified native-resolution\n";
+        return 0;
+      }
+      std::cerr << "otc-upscale: error=unknown capability " << argv[2] << '\n';
+      return 1;
+    }
     if (const auto result = runFlashPrepareCli(argc, argv, stopRequested,
                                                std::cerr, std::cerr))
       return *result;
     const auto options = parseOptions(argc, argv);
     checkCancellation(options.cancelFile);
-    const auto outputFrames = outputFrameCount(options.duration, options.outputFps);
-    const auto requiredSourceFrames = outputFrameCount(options.duration, options.fps);
+    const auto outputFrames = options.outputFrames.has_value()
+        ? *options.outputFrames
+        : outputFrameCount(options.duration, options.outputFps);
+    const auto requiredSourceFrames = options.sourceFrames.has_value()
+        ? *options.sourceFrames
+        : outputFrameCount(options.duration, options.fps);
     auto clockOptions = options;
     clockOptions.fps = alignedInterpolationFps(options.fps, options.outputFps, options.duration);
     const bool needFlash = !options.spatialRanges.empty() || options.outputWidth > options.width ||
                            options.outputHeight > options.height;
+    const bool exactFlashTarget = isLandscapeFlashTarget(options.outputWidth, options.outputHeight) ||
+                                  isPortraitFlashTarget(options.outputWidth, options.outputHeight);
+    const bool clipResolutionFlash = needFlash && !options.spatialRanges.empty() && !exactFlashTarget;
+    const bool portraitClipFlash = clipResolutionFlash && options.outputHeight > options.outputWidth;
     const bool needResize = options.outputWidth != options.width ||
                             options.outputHeight != options.height;
-    const bool needRife = requiredSourceFrames > 1 &&
-        (needsRifeInterpolation(clockOptions.fps, options.outputFps) || !options.interpolationRanges.empty());
+    const bool needRife = needsRife(options, requiredSourceFrames);
     const auto sourceBytes = checkedFrameBytes(options.width, options.height, "source dimensions");
     const bool poolInput = !needFlash && !needResize && sourceBytes <= 32U * 1024U * 1024U;
     const auto pixelPool = poolInput ? std::make_shared<FrameBufferPool>(sourceBytes)
@@ -972,20 +1070,58 @@ int main(int argc, char** argv) {
     std::unique_ptr<InputReader> input;
     std::unique_ptr<SpatialRangeReader> spatial;
     if (needFlash) {
+      const auto flashGeometry = *resolveFlashGeometry(options);
+      const auto decoderPlan = makeFlashDecoderPlan(flashGeometry);
       const auto candidates = deviceCandidates(*core, options.device, true);
       if (candidates.empty()) throw std::runtime_error("no discrete GPU candidate for Flash");
       const auto flashDevice = candidates.front();
       core->set_property(flashDevice, ov::num_streams(1));
       const auto flashContext = core->get_default_context(flashDevice);
       const auto gpuBytes = core->get_property(flashDevice, "GPU_DEVICE_TOTAL_MEM_SIZE").as<std::uint64_t>();
-      const bool useHostTileHistory = needRife && gpuBytes < (16ULL << 30U);
+      const auto rifeAdmission =
+          static_cast<std::uint64_t>(options.outputWidth) *
+          static_cast<std::uint64_t>(options.outputHeight) * 1200U + (256ULL << 20U);
+      const bool useHostTileHistory = needRife &&
+          (gpuBytes < rifeAdmission + decoderPlan.deviceRootBytes + (2ULL << 30U));
       const bool keepDecoderAliveWithinCall = !rife;
-      const std::size_t maxParentBatch = (needFlash && needRife && gpuBytes >= (12ULL << 30U)) ? 2U : 1U;
+      const std::size_t maxParentBatch = (needFlash && needRife && gpuBytes >= (12ULL << 30U)) ? 4U : 1U;
+      const bool rotatePortraitInput = clipResolutionFlash
+          ? portraitClipFlash
+          : isPortraitFlashTarget(options.outputWidth, options.outputHeight);
+      const std::size_t expectedNativeBytes =
+          flashGeometry.visibleWidth * flashGeometry.visibleHeight * 3U;
+      auto formatFlashInput = [clipResolutionFlash, rotatePortraitInput, flashGeometry,
+                               expectedNativeBytes](RgbFrame&& frame) -> RgbFrame {
+        auto landscape = rotatePortraitInput
+            ? rotateRgb90(frame, Rotation90::clockwise)
+            : std::move(frame);
+        if (clipResolutionFlash) {
+          if (landscape.width != static_cast<int>(flashGeometry.visibleWidth) ||
+              landscape.height != static_cast<int>(flashGeometry.visibleHeight) ||
+              landscape.pixels.size() != expectedNativeBytes)
+            throw std::runtime_error("native Flash input frame extent differs");
+          return landscape;
+        }
+        return resizeRgb(std::move(landscape),
+            static_cast<int>(kFlashWidth), static_cast<int>(kFlashHeight));
+      };
+      auto formatBypass = [clipResolutionFlash, rotatePortraitInput,
+                           outWidth = options.outputWidth, outHeight = options.outputHeight](RgbFrame&& frame) -> RgbFrame {
+        if (clipResolutionFlash) {
+          if (frame.width != outWidth || frame.height != outHeight)
+            throw std::runtime_error("native Flash bypass frame extent differs");
+          return frame;
+        }
+        if (rotatePortraitInput) {
+          auto landscape = rotateRgb90(frame, Rotation90::clockwise);
+          return resizeRgb(std::move(landscape),
+              static_cast<int>(kFlashWidth), static_cast<int>(kFlashHeight));
+        }
+        return resizeRgb(std::move(frame), outWidth, outHeight);
+      };
       input = std::make_unique<InputReader>(InputReader{
           options, static_cast<std::size_t>(requiredSourceFrames), 0U, {}});
-      auto reader = [inputPtr = input.get()]() -> std::optional<SourceFrame> {
-        return inputPtr->next(true);
-      };
+      auto reader = [inputPtr = input.get()] { return inputPtr->next(true); };
       auto beforeGpu = [&, flashDevice]() {
         checkCancellation(options.cancelFile);
         if (rife) rife->suspend();
@@ -995,16 +1131,36 @@ int main(int argc, char** argv) {
       if (ranges.empty()) ranges.emplace_back(0U, requiredSourceFrames);
       auto progress = std::make_shared<ProgressReporter>(std::cerr, options.cancelFile);
       spatial = std::make_unique<SpatialRangeReader>(std::move(ranges), std::move(reader),
-          [&, flashContext, beforeGpu, useHostTileHistory, keepDecoderAliveWithinCall, maxParentBatch, progress](SpatialRange range, SpatialRangeReader::Reader source) {
+          [&, flashContext, flashGeometry, beforeGpu, useHostTileHistory, keepDecoderAliveWithinCall,
+           maxParentBatch, clipResolutionFlash, portraitClipFlash, formatFlashInput, progress](
+              SpatialRange range, SpatialRangeReader::Reader source) -> SpatialRangeReader::Reader {
             auto report = [range, requiredSourceFrames, progress](double fraction) {
               (*progress)((range.first + fraction * (range.second - range.first)) / requiredSourceFrames);
             };
+            // Every source frame of the range reaches FlashVSR+, in order, in its input geometry.
+            SpatialRangeReader::Reader flashSource = [inner = std::move(source), formatFlashInput]() mutable -> std::optional<SourceFrame> {
+              auto frame = inner();
+              if (!frame) return std::nullopt;
+              frame->frame = formatFlashInput(std::move(frame->frame));
+              return frame;
+            };
             auto controller = std::make_shared<FlashVideoController>(
                 *core, flashContext, options.models, options.scratch, options.mode,
-                range.second - range.first, std::move(source), beforeGpu, std::move(report),
+                flashGeometry, range.second - range.first, std::move(flashSource), beforeGpu, std::move(report),
                 useHostTileHistory, keepDecoderAliveWithinCall, maxParentBatch);
-            return [controller]() { return controller->next(); };
-          });
+            return [controller, clipResolutionFlash, portraitClipFlash,
+                    outWidth = options.outputWidth, outHeight = options.outputHeight]() -> std::optional<SourceFrame> {
+              auto frame = controller->next();
+              if (!frame || !clipResolutionFlash) return frame;
+              auto oriented = portraitClipFlash
+                  ? rotateRgb90(frame->frame, Rotation90::counterClockwise)
+                  : std::move(frame->frame);
+              if (oriented.width != outWidth || oriented.height != outHeight)
+                throw std::runtime_error("native Flash output frame extent differs");
+              frame->frame = std::move(oriented);
+              return frame;
+            };
+          }, formatBypass);
     } else {
       input = std::make_unique<InputReader>(InputReader{
           options, static_cast<std::size_t>(requiredSourceFrames), 0U, {}});
@@ -1013,10 +1169,7 @@ int main(int argc, char** argv) {
     input->pixelPool = pixelPool;
     InterpolationWindow window{
         clockOptions.fps,
-        [&, needFlash](const SourceFrame* previous) -> std::optional<SourceFrame> {
-          if (needFlash) return spatial->next();
-          return input->next(false, previous == nullptr ? nullptr : &previous->frame);
-        },
+        [&, needFlash](const SourceFrame*) { return needFlash ? spatial->next() : input->next(); },
         {}, {}, false, options.outputFps,
         pixelPool ? InterpolationWindow::Retainer{
                         [pixelPool](SourceFrame&& source) {
@@ -1077,7 +1230,7 @@ int main(int argc, char** argv) {
         const auto& owner = outputFrame == &window.left->frame ? window.left : window.right;
         output = {owner, outputFrame};
       }
-      if (needFlash && isPortraitFlashTarget(options.outputWidth, options.outputHeight))
+      if (needFlash && !clipResolutionFlash && isPortraitFlashTarget(options.outputWidth, options.outputHeight))
         output = std::make_shared<RgbFrame>(rotateRgb90(*output, Rotation90::counterClockwise));
 
       if (output->width != options.outputWidth || output->height != options.outputHeight ||
@@ -1103,7 +1256,7 @@ int main(int argc, char** argv) {
     } else {
       while (input->readCount < requiredSourceFrames &&
              !cancellationRequested(options.cancelFile)) {
-        if (!input->next(false)) break;
+        if (!input->next()) break;
       }
     }
     if (cancellationRequested(options.cancelFile)) return 0;

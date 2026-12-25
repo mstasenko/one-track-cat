@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { upscalePlan, upscaleRenderRequest, isFlashSpatialSupported } from './upscale'
+import {
+  flashWorkingGeometry, isRifeAxisSupported, isRifeGeometrySupported,
+  timelineCutFrames, upscalePlan, upscaleRenderRequest, isFlashSpatialSupported
+} from './upscale'
 import type { ExportRequest } from './types'
 
 describe('FlashVSR+ enhancement planning', () => {
@@ -149,5 +152,136 @@ describe('FlashVSR+ enhancement planning', () => {
     expect(plan.spatial).toBe(false)
     expect(plan.interpolate).toBe(true)
     expect(isFlashSpatialSupported(plan)).toBe(true)
+  })
+
+  it('does not falsely mark a 59.94 fps clip for interpolation when another clip has slow motion', () => {
+    const ntsc = { ...source4k, id: 'ntsc', metadata: { ...source4k.metadata, fps: 59.94 } }
+    const slow = { ...source4k, id: 'slow', metadata: { ...source4k.metadata, fps: 30 } }
+    const plan = upscalePlan({ width: 2560, height: 1440, fps: 60, fit: 'contain' }, 'turbo', [], {
+      sources: [ntsc, slow],
+      segments: [
+        { id: 'c1', sourceId: 'ntsc', sourceStart: 0, sourceEnd: 40 },
+        { id: 'c2', sourceId: 'slow', sourceStart: 0, sourceEnd: 10 }
+      ]
+    }, 'effects')
+    expect(plan.interpolate).toBe(true)
+    expect(plan.interpolationRanges).toEqual([[40, 50]])
+  })
+
+  it('supports explicit interpolate and effects scopes across resolutions, zooms, and slow-mo', () => {
+    const below4k = { width: 1920, height: 1080, fps: 30, fit: 'contain' as const }
+    const interp = upscalePlan(below4k, 'turbo', [zoom], undefined, 'interpolate')
+    expect(interp).toMatchObject({ spatial: false, interpolate: true, canvas: { width: 1920, height: 1080, fps: 60 } })
+    expect(interp.spatialRanges).toBeUndefined()
+    expect(isFlashSpatialSupported(interp)).toBe(true)
+
+    const slowMo = { sources: [source4k], segments: [{ ...clip, playbackRate: 0.5 as const }] }
+    const slowPlan = upscalePlan({ width: 1920, height: 1080, fps: 60, fit: 'contain' }, 'turbo', [zoom], slowMo, 'interpolate')
+    expect(slowPlan).toMatchObject({ spatial: false, interpolate: true, interpolationRanges: [[0, 80]], canvas: { width: 1920, height: 1080, fps: 60 } })
+
+    const odd = upscalePlan({ width: 1440, height: 1080, fps: 30, fit: 'contain' }, 'turbo', [], undefined, 'interpolate')
+    expect(odd).toMatchObject({ spatial: false, interpolate: true, canvas: { width: 1440, height: 1080, fps: 60 } })
+    expect(isFlashSpatialSupported(odd)).toBe(true)
+
+    const noNeed = upscalePlan({ width: 1920, height: 1080, fps: 60, fit: 'contain' }, 'turbo', [zoom], undefined, 'interpolate')
+    expect(noNeed).toMatchObject({ spatial: false, interpolate: false, canvas: { width: 1920, height: 1080, fps: 60 } })
+
+    const effectsZoom = upscalePlan(below4k, 'base', [zoom, { ...zoom, mode: 'circle' as const, start: 8 }], slowMo, 'effects')
+    expect(effectsZoom).toMatchObject({
+      spatial: true, interpolate: true, mode: 'base', spatialRanges: [[2, 5]], interpolationRanges: [[0, 80]],
+      canvas: { width: 1920, height: 1080, fps: 60 }
+    })
+    expect(isFlashSpatialSupported(effectsZoom)).toBe(true)
+    const effects1440 = upscalePlan({ width: 2560, height: 1440, fps: 30, fit: 'contain' }, 'turbo', [zoom], undefined, 'effects')
+    expect(effects1440).toMatchObject({ spatial: true, interpolate: true, spatialRanges: [[2, 5]], canvas: { width: 2560, height: 1440, fps: 60 } })
+    expect(isFlashSpatialSupported(effects1440)).toBe(true)
+    const effectsNoZoom = upscalePlan(below4k, 'turbo', [{ ...zoom, mode: 'circle' as const }], slowMo, 'effects')
+    expect(effectsNoZoom).toMatchObject({
+      spatial: false, interpolate: true, interpolationRanges: [[0, 80]],
+      canvas: { width: 1920, height: 1080, fps: 60 }
+    })
+    expect(effectsNoZoom.spatialRanges).toBeUndefined()
+    const effectsOdd = upscalePlan({ width: 1440, height: 1080, fps: 30, fit: 'contain' }, 'turbo', [zoom], undefined, 'effects')
+    expect(effectsOdd).toMatchObject({ spatial: true, clipResolutionFlash: true, canvas: { width: 1440, height: 1080, fps: 60 } })
+    expect(isFlashSpatialSupported(effectsOdd)).toBe(true)
+
+    const ultrawide = upscalePlan({ width: 2560, height: 1080, fps: 30, fit: 'contain' }, 'turbo', [zoom], undefined, 'effects')
+    expect(ultrawide).toMatchObject({ spatial: true, clipResolutionFlash: true, canvas: { width: 2560, height: 1080, fps: 60 } })
+    expect(isFlashSpatialSupported(ultrawide)).toBe(true)
+    expect(isFlashSpatialSupported(upscalePlan({ width: 2560, height: 1080, fps: 30, fit: 'contain' }, 'turbo', [zoom], undefined, 'all'))).toBe(false)
+
+    const uw3440 = upscalePlan({ width: 3440, height: 1440, fps: 60, fit: 'contain' }, 'turbo', [zoom], undefined, 'effects')
+    expect(uw3440).toMatchObject({ spatial: true, clipResolutionFlash: true, canvas: { width: 3440, height: 1440, fps: 60 } })
+    expect(isFlashSpatialSupported(uw3440)).toBe(true)
+
+    // 4K-source Short default keeps 2160x3840 exact UHD (no clipResolutionFlash).
+    const shortDefault = upscalePlan(short, 'turbo', [zoom], timeline)
+    expect(shortDefault.clipResolutionFlash).toBeUndefined()
+    expect(shortDefault.canvas).toMatchObject({ width: 2160, height: 3840 })
+
+    // flashWorkingGeometry boundaries mirroring native makeFlashGeometry.
+    expect(flashWorkingGeometry(1920, 1080)).toEqual({ visibleWidth: 1920, visibleHeight: 1080, workingWidth: 1920, workingHeight: 1152, spatialWindows: 135 })
+    expect(flashWorkingGeometry(1080, 1920)).toEqual({ visibleWidth: 1920, visibleHeight: 1080, workingWidth: 1920, workingHeight: 1152, spatialWindows: 135 })
+    expect(flashWorkingGeometry(2560, 1440)?.spatialWindows).toBe(240)
+    expect(flashWorkingGeometry(2560, 1080)?.spatialWindows).toBe(180)
+    expect(flashWorkingGeometry(3440, 1440)?.spatialWindows).toBe(324)
+    expect(flashWorkingGeometry(3840, 2160)?.spatialWindows).toBe(510)
+    expect(flashWorkingGeometry(2304, 2304)?.spatialWindows).toBe(324)
+    expect(flashWorkingGeometry(126, 126)?.workingWidth).toBe(128)
+    expect(flashWorkingGeometry(128, 128)?.spatialWindows).toBe(1)
+    expect(flashWorkingGeometry(130, 130)?.workingWidth).toBe(256)
+    expect(flashWorkingGeometry(2, 2)?.spatialWindows).toBe(1)
+    expect(flashWorkingGeometry(3840, 2176)?.spatialWindows).toBe(510)
+    expect(flashWorkingGeometry(3840, 2178)).toBeUndefined()
+    expect(flashWorkingGeometry(3842, 2160)).toBeUndefined()
+    expect(flashWorkingGeometry(0, 1080)).toBeUndefined()
+    expect(flashWorkingGeometry(1921, 1080)).toBeUndefined()
+    expect(flashWorkingGeometry(2816, 2816)?.spatialWindows).toBe(484)
+    expect(flashWorkingGeometry(2944, 2944)).toBeUndefined()
+
+    // B5: clipped-away tolerance zoom on a 2s 30fps 4K Short yields no spatial work.
+    const short2s = {
+      sources: [{ ...source4k, metadata: { ...source4k.metadata, duration: 2 } }],
+      segments: [{ id: 'c', sourceId: '4k', sourceStart: 0, sourceEnd: 2 }]
+    }
+    const short30 = { width: 1080, height: 1920, fps: 30, fit: 'cover' as const }
+    const vanished = upscalePlan(short30, 'turbo', [{ ...zoom, start: 1.999, duration: 0.00105 }], short2s)
+    expect(vanished.spatial).toBe(false)
+    expect(vanished.spatialRanges).toBeUndefined()
+    const exactEnd = upscalePlan(short30, 'turbo', [{ ...zoom, start: 2, duration: 0.5 }], short2s)
+    expect(exactEnd.spatial).toBe(false)
+    const lastFrame = upscalePlan(short30, 'turbo', [{ ...zoom, start: 1.95, duration: 0.05 }], short2s)
+    expect(lastFrame.spatial).toBe(true)
+    expect(lastFrame.spatialRanges).toEqual([[59 / 30, 60 / 30]])
+
+    // H1: RIFE REFLECT pad requires (32 - d % 32) % 32 < d independently per axis.
+    expect(isRifeAxisSupported(2)).toBe(false)
+    expect(isRifeAxisSupported(16)).toBe(false)
+    expect(isRifeAxisSupported(18)).toBe(true)
+    expect(isRifeAxisSupported(32)).toBe(true)
+    expect(isRifeGeometrySupported(16, 128)).toBe(false)
+    expect(isRifeGeometrySupported(128, 2)).toBe(false)
+    expect(isRifeGeometrySupported(18, 18)).toBe(true)
+  })
+
+  it('runs RIFE only to add frames, never in place of real 60 fps frames', () => {
+    // FlashVSR+ upscales every source frame; RIFE only adds frames for a slower clip or slow motion.
+    const zoom60 = upscalePlan({ width: 16, height: 128, fps: 60, fit: 'contain' }, 'turbo',
+      [{ ...zoom, start: 0, duration: 3 / 60 }], undefined, 'effects')
+    expect(zoom60.spatial).toBe(true)
+    expect(zoom60.interpolate).toBe(false)
+    const whole60 = upscalePlan({ width: 1920, height: 1080, fps: 60, fit: 'contain' }, 'turbo', [], timeline)
+    expect(whole60.spatial).toBe(true)
+    expect(whole60.interpolate).toBe(false)
+
+    const slowMo = { sources: [source4k], segments: [{ ...clip, playbackRate: 0.5 as const }] }
+    const slowPlan = upscalePlan({ width: 1920, height: 1080, fps: 60, fit: 'contain' }, 'turbo', [], slowMo)
+    expect(slowPlan.interpolationRanges).toEqual([[0, 80]])
+    expect(slowPlan.interpolate).toBe(true)
+    expect(upscalePlan({ width: 1920, height: 1080, fps: 30, fit: 'contain' }).interpolate).toBe(true)
+    expect(timelineCutFrames({ segments: [
+      { id: 'a', sourceId: 's', sourceStart: 0, sourceEnd: 2 },
+      { id: 'b', sourceId: 's', sourceStart: 5, sourceEnd: 7 }
+    ] }, 4, 60)).toEqual([120])
   })
 })

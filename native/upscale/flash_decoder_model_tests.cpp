@@ -151,6 +151,25 @@ void check(const LoadedModel& loaded, FlashDecoderRole role) {
   rejected("unknown role", [&] {
     otc::upscale::validateFlashDecoderModel(model, static_cast<FlashDecoderRole>(99), 2176, 3840);
   });
+  for (const auto [w, h] : {std::pair<std::size_t, std::size_t>{1920U, 1080U},
+                            {2560U, 1440U}, {2560U, 1080U}, {3440U, 1440U},
+                            {2304U, 2304U}, {128U, 128U}, {3840U, 2160U}}) {
+    const auto geometry = otc::upscale::makeFlashGeometry(h, w);
+    const auto plan = otc::upscale::makeFlashDecoderPlan(geometry);
+    auto specialized = model.clone();
+    otc::upscale::prepareFlashDecoderModel(*specialized, role, plan);
+    otc::upscale::validateFlashDecoderModel(*specialized, role, geometry.workingHeight, geometry.workingWidth);
+    if (w != 3840U || h != 2160U) {
+      rejected("unspecialized decoder accepted native shape", [&] {
+        otc::upscale::validateFlashDecoderModel(model, role, geometry.workingHeight, geometry.workingWidth);
+      });
+    }
+  }
+  auto badPlan = otc::upscale::makeFlashDecoderPlan(otc::upscale::makeFlashGeometry(1080U, 1920U));
+  ++badPlan.tileCompactRows;
+  rejected("non-canonical decoder plan", [&] {
+    otc::upscale::prepareFlashDecoderModel(*model.clone(), role, badPlan);
+  });
   checkMalformed(model, role);
 }
 

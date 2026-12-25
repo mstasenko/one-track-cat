@@ -48,21 +48,16 @@ struct InterpolationWindow final {
     // Keep the retained predecessor alive while the reader skips duplicates;
     // exact-geometry input may borrow its RGB bytes without copying them.
     const SourceFrame* previous = right ? &*right : (left ? &*left : nullptr);
+    auto retain = [&](SourceFrame&& frame) {
+      return retainer ? retainer(std::move(frame))
+                      : std::make_shared<SourceFrame>(std::move(frame));
+    };
     auto next = reader(previous);
-    if (!retainer) {
-      while (next && left && next->duplicateBefore && !next->cutBefore)
-        next = reader(previous);
-      if (!next) { eof = true; return false; }
-      if (!left) left = std::make_shared<SourceFrame>(std::move(*next));
-      else right = std::make_shared<SourceFrame>(std::move(*next));
-      return true;
-    }
-
-    auto retained = next ? retainer(std::move(*next)) : std::shared_ptr<SourceFrame>{};
+    auto retained = next ? retain(std::move(*next)) : std::shared_ptr<SourceFrame>{};
     while (retained && left && retained->duplicateBefore && !retained->cutBefore) {
       retained.reset();
       next = reader(previous);
-      retained = next ? retainer(std::move(*next)) : std::shared_ptr<SourceFrame>{};
+      retained = next ? retain(std::move(*next)) : std::shared_ptr<SourceFrame>{};
     }
     if (!retained) { eof = true; return false; }
     if (!left) left = std::move(retained);

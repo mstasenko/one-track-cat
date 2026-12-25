@@ -145,11 +145,29 @@ int main(int argc, char** argv) {
         {FlashLqRole::startup, kFlashLqStartupXml, kFlashLqStartupStructuralBin},
         {FlashLqRole::prefix, kFlashLqPrefixXml, kFlashLqPrefixStructuralBin},
         {FlashLqRole::suffix, kFlashLqSuffixXml, kFlashLqSuffixStructuralBin}}};
-    for (const auto& [role, xmlPin, binPin] : roles) {
-      const auto owner = readModelIr(root, xmlPin, binPin);
+    for (const auto& entry : roles) {
+      const auto role = entry.role;
+      const auto owner = readModelIr(root, entry.xml, entry.bin);
       const ov::Tensor bin(ov::element::u8, {owner.binBytes()}, owner.binData());
       const auto model = core.read_model(owner.xml(), bin);
       check(*model, role);
+      for (const auto [w, h] : {std::pair<std::size_t, std::size_t>{1920U, 1080U},
+                                {2560U, 1440U}, {2560U, 1080U}, {3440U, 1440U},
+                                {2304U, 2304U}, {128U, 128U}, {3840U, 2160U}}) {
+        const auto geometry = makeFlashGeometry(h, w);
+        const auto specialized = core.read_model(owner.xml(), bin);
+        prepareFlashLqModel(*specialized, role, geometry);
+        validateFlashLqModel(*specialized, role, geometry.workingHeight, geometry.workingWidth);
+        if (w != 3840U || h != 2160U) {
+          expectRejected([&] { validateFlashLqModel(*model, role, geometry.workingHeight, geometry.workingWidth); });
+        }
+      }
+      auto wrongName = model->clone();
+      wrongName->set_friendly_name("wrong_lq_role");
+      expectRejected([&] { prepareFlashLqModel(*wrongName, role, makeFlashGeometry(1080U, 1920U)); });
+      auto badGeo = makeFlashGeometry(1080U, 1920U);
+      ++badGeo.tokenWidth;
+      expectRejected([&] { prepareFlashLqModel(*model->clone(), role, badGeo); });
     }
     std::cout << "flash_lq_model_validation=pass "
                  "device_queries=0 compile_calls=0 infer_calls=0\n";

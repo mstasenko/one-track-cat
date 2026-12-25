@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cfenv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,10 @@
 #include <limits>
 #include <stdexcept>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace {
 
@@ -329,6 +334,96 @@ void testDirectOrderedIdsParityAndFallback() {
   });
 }
 
+void testParallelHeadSplitParity() {
+  constexpr std::size_t heads = 12U;
+  for (const auto [rows, cols] : {std::pair<std::size_t, std::size_t>{9U, 15U},
+                                    {9U, 20U}, {12U, 20U}, {12U, 27U}}) {
+    const std::size_t spatial = rows * cols;
+    const std::size_t queries = 2U * spatial;
+    const std::size_t keys = 5U * spatial;
+    std::vector<float> q(heads * queries * 128U);
+    std::vector<float> k(heads * keys * 128U);
+    for (std::size_t i = 0U; i < q.size(); ++i)
+      q[i] = static_cast<float>(static_cast<int>((i * 17U) % 29U) - 14) / 16.0F;
+    for (std::size_t i = 0U; i < k.size(); ++i)
+      k[i] = static_cast<float>(static_cast<int>((i * 31U) % 37U) - 18) / 16.0F;
+    FlashMaskConfig cfg;
+    cfg.temporalWindows = 2U;
+    cfg.spatialRows = rows;
+    cfg.spatialCols = cols;
+    cfg.localRange = 11U;
+    cfg.cacheTemporalGroups = 3U;
+    const auto parallel = otc::upscale::buildFlashMaskLayout(
+        q.data(), heads, queries, k.data(), heads, keys, cfg);
+    const auto serial = otc::upscale::buildFlashMaskLayoutSerial(
+        q.data(), heads, queries, k.data(), heads, keys, cfg);
+    assert(parallel.blockMask == serial.blockMask);
+    assert(parallel.cacheIndices == serial.cacheIndices);
+    assert(parallel.retainedKeyBlocks == serial.retainedKeyBlocks);
+  }
+}
+
+void testWarmedPoolFpControlParity() {
+#if defined(__x86_64__) || defined(_M_X64)
+  struct FpGuard final {
+    int oldRound = std::fegetround();
+    unsigned int oldMxcsr = _mm_getcsr();
+    ~FpGuard() noexcept {
+      std::fesetround(oldRound);
+      _mm_setcsr(oldMxcsr);
+    }
+  } guard;
+
+  // B1 reproduction: warm the pool in nearest mode, then mutate ONLY SSE RC
+  // on the caller (which glibc fegetround() does not observe).
+  constexpr std::size_t heads = 12U, rows = 6U, cols = 6U, qBlocks = 72U, kBlocks = 72U;
+  std::vector<float> q(heads * qBlocks * 128U, 0.0F);
+  std::vector<float> k(heads * kBlocks * 128U, 0.0F);
+  for (std::size_t h = 0U; h < heads; ++h) {
+    for (std::size_t row = 0U; row < qBlocks; ++row) {
+      float* qv = q.data() + (h * qBlocks + row) * 128U;
+      qv[0] = 1.0F; qv[1] = 1.0F; qv[2] = 1.0F;
+    }
+    float* kv = k.data() + (h * kBlocks + 1U) * 128U;
+    kv[0] = 134217728.0F; kv[1] = 1.0F; kv[2] = -134217728.0F;
+  }
+  FlashMaskConfig cfg;
+  cfg.temporalWindows = 2U;
+  cfg.spatialRows = rows;
+  cfg.spatialCols = cols;
+  cfg.localRange = 11U;
+  // Warm pool threads in round-to-nearest.
+  (void)otc::upscale::buildFlashMaskLayout(q.data(), heads, qBlocks, k.data(), heads, kBlocks, cfg);
+
+  // Flip ONLY MXCSR RC to round upward.
+  _MM_SET_ROUNDING_MODE(_MM_ROUND_UP);
+  const auto serialUp = otc::upscale::buildFlashMaskLayoutSerial(q.data(), heads, qBlocks, k.data(), heads, kBlocks, cfg);
+  const auto parallelUp = otc::upscale::buildFlashMaskLayout(q.data(), heads, qBlocks, k.data(), heads, kBlocks, cfg);
+  assert(parallelUp.blockMask == serialUp.blockMask);
+  assert(packFlashOrderedIds(parallelUp.blockMask, heads, qBlocks, kBlocks, kBlocks) ==
+         packFlashOrderedIds(serialUp.blockMask, heads, qBlocks, kBlocks, kBlocks));
+  for (std::size_t h = 0U; h < heads; ++h) {
+    for (std::size_t row = 0U; row < qBlocks; ++row) {
+      assert(parallelUp.blockMask[(h * qBlocks + row) * kBlocks + 1U] == 1U);
+      assert(parallelUp.blockMask[(h * qBlocks + row) * kBlocks + 0U] == 0U);
+    }
+  }
+
+  // Flip FTZ/DAZ on caller only -> must still match serial exactly.
+  _mm_setcsr(guard.oldMxcsr | 0x8040U);
+  const auto serialFtz = otc::upscale::buildFlashMaskLayoutSerial(q.data(), heads, qBlocks, k.data(), heads, kBlocks, cfg);
+  const auto parallelFtz = otc::upscale::buildFlashMaskLayout(q.data(), heads, qBlocks, k.data(), heads, kBlocks, cfg);
+  assert(parallelFtz.blockMask == serialFtz.blockMask);
+
+  // Flip scalar rounding to downward on caller -> must still match serial.
+  _mm_setcsr(guard.oldMxcsr);
+  std::fesetround(FE_DOWNWARD);
+  const auto serialDown = otc::upscale::buildFlashMaskLayoutSerial(q.data(), heads, qBlocks, k.data(), heads, kBlocks, cfg);
+  const auto parallelDown = otc::upscale::buildFlashMaskLayout(q.data(), heads, qBlocks, k.data(), heads, kBlocks, cfg);
+  assert(parallelDown.blockMask == serialDown.blockMask);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -339,5 +434,7 @@ int main() {
   testInvalidInputs();
   testOrderedIds();
   testDirectOrderedIdsParityAndFallback();
+  testParallelHeadSplitParity();
+  testWarmedPoolFpControlParity();
   return 0;
 }

@@ -184,6 +184,29 @@ void check(const LoadedModel& loaded, FlashEdgesRole role) {
   expectRejected([&] {
     otc::upscale::validateFlashEdgesModel(model, static_cast<FlashEdgesRole>(99), 2176, 3840);
   }, "unknown edge role");
+  for (const auto [w, h] : {std::pair<std::size_t, std::size_t>{1920U, 1080U},
+                            {2560U, 1440U}, {2560U, 1080U}, {3440U, 1440U},
+                            {2304U, 2304U}, {128U, 128U}, {3840U, 2160U}}) {
+    const auto geometry = otc::upscale::makeFlashGeometry(h, w);
+    auto specialized = model.clone();
+    otc::upscale::prepareFlashEdgesModel(*specialized, role, geometry);
+    otc::upscale::validateFlashEdgesModel(*specialized, role, geometry.workingHeight, geometry.workingWidth);
+    if (w != 3840U || h != 2160U) {
+      expectRejected([&] {
+        otc::upscale::validateFlashEdgesModel(model, role, geometry.workingHeight, geometry.workingWidth);
+      }, "unspecialized edges accepted native shape");
+    }
+  }
+  auto badName = model.clone();
+  badName->set_friendly_name("wrong_edge_role");
+  expectRejected([&] {
+    otc::upscale::prepareFlashEdgesModel(*badName, role, otc::upscale::makeFlashGeometry(1080U, 1920U));
+  }, "edge role friendly name mismatch");
+  auto badGeo = otc::upscale::makeFlashGeometry(1080U, 1920U);
+  ++badGeo.latentHeight;
+  expectRejected([&] {
+    otc::upscale::prepareFlashEdgesModel(*model.clone(), role, badGeo);
+  }, "non-canonical edge geometry");
   checkMalformed(model, role);
 }
 

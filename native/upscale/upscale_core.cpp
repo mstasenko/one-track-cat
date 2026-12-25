@@ -1,4 +1,5 @@
 #include "upscale_core.hpp"
+#include "parallel_for.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -98,41 +99,52 @@ std::vector<std::uint8_t> resizeRgbExact(int sourceWidth, int sourceHeight,
   for (int x = 0; x < outputWidth; ++x) columns[static_cast<std::size_t>(x)] = coord(x, sourceWidth, outputWidth);
 
   const std::size_t rowValues = dw * 3U;
-  std::vector<double> cache[2] = {std::vector<double>(rowValues), std::vector<double>(rowValues)};
-  int tags[2] = {-1, -1};
-  const auto row = [&](int y) -> const double* {
-    const int slot = y & 1;
-    double* target = cache[slot].data();
-    if (tags[slot] != y) {
-      tags[slot] = y;
-      const std::uint8_t* base = sourcePixels.data() + static_cast<std::size_t>(y) * sw * 3U;
-      for (int x = 0; x < outputWidth; ++x) {
-        const auto col = columns[static_cast<std::size_t>(x)];
-        const std::size_t a = static_cast<std::size_t>(col.first) * 3U;
-        const std::size_t b = static_cast<std::size_t>(col.second) * 3U;
-        const std::size_t out = static_cast<std::size_t>(x) * 3U;
-        const double inv = 1.0 - col.fraction;
-        for (std::size_t c = 0U; c < 3U; ++c) {
-          target[out + c] = base[a + c] * inv + base[b + c] * col.fraction;
+  std::vector<std::uint8_t> result(dw * dh * 3U);
+  const auto renderBand = [&](int yStart, int yEnd) {
+    std::vector<double> cache[2] = {std::vector<double>(rowValues), std::vector<double>(rowValues)};
+    int tags[2] = {-1, -1};
+    const auto row = [&](int y) -> const double* {
+      const int slot = y & 1;
+      double* target = cache[slot].data();
+      if (tags[slot] != y) {
+        tags[slot] = y;
+        const std::uint8_t* base = sourcePixels.data() + static_cast<std::size_t>(y) * sw * 3U;
+        for (int x = 0; x < outputWidth; ++x) {
+          const auto col = columns[static_cast<std::size_t>(x)];
+          const std::size_t a = static_cast<std::size_t>(col.first) * 3U;
+          const std::size_t b = static_cast<std::size_t>(col.second) * 3U;
+          const std::size_t out = static_cast<std::size_t>(x) * 3U;
+          const double inv = 1.0 - col.fraction;
+          for (std::size_t c = 0U; c < 3U; ++c) {
+            target[out + c] = base[a + c] * inv + base[b + c] * col.fraction;
+          }
         }
       }
+      return target;
+    };
+    for (int y = yStart; y < yEnd; ++y) {
+      const auto yCoord = coord(y, sourceHeight, outputHeight);
+      const double* top = row(yCoord.first);
+      const double* bottom = row(yCoord.second);
+      const double inv = 1.0 - yCoord.fraction;
+      std::uint8_t* dst = result.data() + static_cast<std::size_t>(y) * rowValues;
+      for (std::size_t i = 0U; i < rowValues; ++i) {
+        const double value = top[i] * inv + bottom[i] * yCoord.fraction;
+        const int truncated = static_cast<int>(value);
+        dst[i] = static_cast<std::uint8_t>(
+            std::clamp(truncated + (value - truncated >= 0.5 ? 1 : 0), 0, 255));
+      }
     }
-    return target;
   };
-
-  std::vector<std::uint8_t> result(dw * dh * 3U);
-  for (int y = 0; y < outputHeight; ++y) {
-    const auto yCoord = coord(y, sourceHeight, outputHeight);
-    const double* top = row(yCoord.first);
-    const double* bottom = row(yCoord.second);
-    const double inv = 1.0 - yCoord.fraction;
-    std::uint8_t* dst = result.data() + static_cast<std::size_t>(y) * rowValues;
-    for (std::size_t i = 0U; i < rowValues; ++i) {
-      const double value = top[i] * inv + bottom[i] * yCoord.fraction;
-      const int truncated = static_cast<int>(value);
-      dst[i] = static_cast<std::uint8_t>(
-          std::clamp(truncated + (value - truncated >= 0.5 ? 1 : 0), 0, 255));
-    }
+  if (outputHeight >= 64 && dw * dh >= 262'144U) {
+    constexpr std::size_t kBands = 4U;
+    sharedCpuPool().parallelFor(kBands, [&](std::size_t band) {
+      const int yStart = static_cast<int>((dh * band) / kBands);
+      const int yEnd = static_cast<int>((dh * (band + 1U)) / kBands);
+      renderBand(yStart, yEnd);
+    });
+  } else {
+    renderBand(0, outputHeight);
   }
   return result;
 }

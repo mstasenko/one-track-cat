@@ -35,9 +35,17 @@ class FlashPostSession final {
   FlashPostSession(const FlashPostSession&) = delete;
   FlashPostSession& operator=(const FlashPostSession&) = delete;
 
+  // Bounded in-RAM verified owner retention for multi-call streams. Disabled
+  // by default; callers change policy only when no required bind is pending.
+  void setLayerRetention(bool retain) noexcept;
+  void clearLayerCache() noexcept;
+  std::size_t cachedExtraLayerCount() const noexcept;
+  std::size_t cacheHits() const noexcept;
+  std::size_t diskReads() const noexcept;
+  std::size_t uploads() const noexcept;
   // Starts at most one bounded background read+SHA-256 verification of layer.
-  // Never touches OpenVINO/GPU; bindLayer() joins and binds synchronously.
-  void prefetchLayer(std::size_t layer);
+  // Never touches OpenVINO/GPU; returns false only if submission hit std::bad_alloc.
+  bool prefetchLayer(std::size_t layer);
   // Authenticates an already prepared BIN (or consumes its matching prefetch)
   // and synchronously uploads its 13 weights. A failed bind invalidates the
   // bank; stale weights cannot run.

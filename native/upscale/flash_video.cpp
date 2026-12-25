@@ -25,26 +25,24 @@
 namespace otc::upscale {
 namespace {
 
-constexpr std::size_t kVisibleHeight = 2160U;
-constexpr std::size_t kVisibleWidth = 3840U;
-constexpr std::size_t kWorkingHeight = kFlashDecoderFrameWorkingHeight;
-constexpr std::size_t kWorkingWidth = kFlashDecoderFrameWorkingWidth;
 constexpr std::size_t kRgbChannels = 3U;
-constexpr std::size_t kRgbFrameBytes = kVisibleHeight * kVisibleWidth * kRgbChannels;
-constexpr std::size_t kLqPlaneWords = kWorkingHeight * kWorkingWidth;
-constexpr std::size_t kLqStartupWords = kRgbChannels * kLqPlaneWords;
-constexpr std::size_t kLqGroupWords = kRgbChannels * 4U * kLqPlaneWords;
-constexpr std::size_t kProjectedWords = 32640U * 1536U;
-constexpr std::size_t kConditionWords = 4U * kProjectedWords;
-constexpr std::size_t kLatentWords = 16U * 4U * 272U * 480U;
-constexpr std::size_t kDecoderPackedWords = 784U * 272U * 480U;
-constexpr std::size_t kMaxParentBatchLimit = 2U;
+constexpr std::size_t kMaxParentBatchLimit = 4U;
 constexpr std::size_t kMaxReadyFramesLimit = kMaxParentBatchLimit * 4U;
 constexpr std::uint64_t kNoiseSeed = UINT64_C(0);
 
-static_assert(kRgbFrameBytes == 24883200U, "fixed RGB frame extent changed");
-static_assert(kLqStartupWords < std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t));
-static_assert(kConditionWords < std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t));
+FlashGeometry canonicalGeometry(const FlashGeometry& geometry) {
+  const auto canonical = makeFlashGeometry(geometry.visibleHeight, geometry.visibleWidth);
+  if (geometry.workingHeight != canonical.workingHeight ||
+      geometry.workingWidth != canonical.workingWidth ||
+      geometry.tokenHeight != canonical.tokenHeight ||
+      geometry.tokenWidth != canonical.tokenWidth ||
+      geometry.latentHeight != canonical.latentHeight ||
+      geometry.latentWidth != canonical.latentWidth ||
+      geometry.spatialTokens != canonical.spatialTokens ||
+      geometry.spatialWindows != canonical.spatialWindows)
+    throw std::invalid_argument("FlashVSR+ video: geometry is not canonical");
+  return canonical;
+}
 
 void require(bool condition, const char* message) {
   if (!condition) throw std::invalid_argument(std::string("FlashVSR+ video: ") + message);
@@ -111,7 +109,7 @@ class FlashVideoController::Impl final {
  public:
   Impl(ov::Core& core, ov::RemoteContext context,
        std::filesystem::path assets, std::filesystem::path scratch,
-       FlashMode mode, std::size_t sourceFrames, Reader reader,
+       FlashMode mode, FlashGeometry geometry, std::size_t sourceFrames, Reader reader,
        BeforeGpu beforeGpu, Progress progress, bool useHostTileHistory,
        bool keepDecoderAliveWithinCall, std::size_t maxParentBatch)
       : core_(core), context_(std::move(context)), assets_(std::move(assets)),
@@ -119,7 +117,15 @@ class FlashVideoController::Impl final {
         keepDecoderAliveWithinCall_(keepDecoderAliveWithinCall),
         maxParentBatch_(std::clamp<std::size_t>(maxParentBatch, 1U, kMaxParentBatchLimit)),
         maxReadyFrames_(std::min(kMaxReadyFramesLimit, maxParentBatch_ * 4U)),
-        geometry_(makeFlashGeometry(kVisibleHeight, kVisibleWidth)),
+        geometry_(canonicalGeometry(geometry)),
+        decoderPlan_(makeFlashDecoderPlan(geometry_)),
+        rgbFrameBytes_(geometry_.visibleHeight * geometry_.visibleWidth * kRgbChannels),
+        lqStartupWords_(kRgbChannels * geometry_.workingHeight * geometry_.workingWidth),
+        lqGroupWords_(kRgbChannels * 4U * geometry_.workingHeight * geometry_.workingWidth),
+        projectedWords_(geometry_.spatialTokens * 1536U),
+        conditionWords_(4U * projectedWords_),
+        latentWords_(16U * 4U * geometry_.latentHeight * geometry_.latentWidth),
+        decoderPackedWords_(784U * geometry_.latentHeight * geometry_.latentWidth),
         plan_(sourceFrames, 4), source_(plan_, std::move(reader)),
         beforeGpu_(std::move(beforeGpu)), progress_(std::move(progress)) {
     validateMode(mode_);
@@ -141,6 +147,7 @@ class FlashVideoController::Impl final {
                     "source reached EOS before all decoder frames were published");
             return std::nullopt;
           }
+          if (denoiser_) denoiser_->checkMemoryPressure();
           const auto batch = source_.next();
           validateBatch(batch);
           // Device/model work starts only after geometry, reader output, and
@@ -196,11 +203,11 @@ class FlashVideoController::Impl final {
     require(batch.modelStop > batch.modelStart, "source window is empty");
     require(batch.modelStop - batch.modelStart <= 20U, "source window exceeds its 20-frame bound");
     for (const auto& source : batch.frames) {
-      require(source.frame.width == static_cast<int>(kVisibleWidth) &&
-                  source.frame.height == static_cast<int>(kVisibleHeight),
-              "reader frame geometry differs from the fixed UHD contract");
-      require(source.frame.pixels.size() == kRgbFrameBytes,
-              "reader frame is not contiguous RGB24 at the fixed geometry");
+      require(source.frame.width == static_cast<int>(geometry_.visibleWidth) &&
+                  source.frame.height == static_cast<int>(geometry_.visibleHeight),
+              "reader frame geometry differs from the Flash contract");
+      require(source.frame.pixels.size() == rgbFrameBytes_,
+              "reader frame is not contiguous RGB24 at the Flash geometry");
     }
   }
 
@@ -213,15 +220,15 @@ class FlashVideoController::Impl final {
     // admitted. Its compiled requests/workspaces are not needed during LQ or
     // denoising and are explicitly retired before the next owner is built.
     decoder_ = std::make_unique<FlashDecoderSession>(
-        core_, context_, assets_, kVisibleHeight, kVisibleWidth, plan_.sourceFrames(),
+        core_, context_, assets_, decoderPlan_, plan_.sourceFrames(),
         useHostTileHistory_);
     decoder_->suspend();
 
-    lq_ = std::make_unique<FlashLqSession>(core_, context_, assets_, mode_);
+    lq_ = std::make_unique<FlashLqSession>(core_, context_, assets_, mode_, geometry_);
     {
-      std::vector<std::uint16_t> startupPacked(kLqStartupWords);
+      std::vector<std::uint16_t> startupPacked(lqStartupWords_);
       auto startup = flashDeviceTensor(context_, ov::element::bf16,
-                                       {1U, kRgbChannels, 1U, kWorkingHeight, kWorkingWidth});
+                                       {1U, kRgbChannels, 1U, geometry_.workingHeight, geometry_.workingWidth});
       packStartup(0U, startup, startupPacked);
       lq_->start(startup);
       lq_->suspend();
@@ -230,12 +237,12 @@ class FlashVideoController::Impl final {
     // its per-call stages. It is deliberately last: LQ startup roots above
     // are already gone and only the causal LQ/decoder owners remain.
     denoiser_ = std::make_unique<FlashDenoiserSession>(
-        core_, context_, assets_, scratch_, mode_, plan_.sourceFrames());
+        core_, context_, assets_, scratch_, mode_, geometry_, plan_.sourceFrames());
   }
 
   const std::uint8_t* sourcePixels(std::size_t modelFrame) const {
     const auto& source = source_.frame(modelFrame);
-    require(source.frame.pixels.size() == kRgbFrameBytes, "source pixels changed during packing");
+    require(source.frame.pixels.size() == rgbFrameBytes_, "source pixels changed during packing");
     return source.frame.pixels.data();
   }
 
@@ -243,7 +250,7 @@ class FlashVideoController::Impl final {
                    std::vector<std::uint16_t>& packed) {
     std::array<const std::uint8_t*, 4> rgb{};
     rgb[0] = sourcePixels(modelFrame);
-    packFlashLqRgb(rgb, 1U, kRgbFrameBytes, geometry_, packed.data(), kLqStartupWords);
+    packFlashLqRgb(rgb, 1U, rgbFrameBytes_, geometry_, packed.data(), lqStartupWords_);
     copyHostToRemote(startup, packed.data());
   }
 
@@ -252,11 +259,12 @@ class FlashVideoController::Impl final {
     std::array<const std::uint8_t*, 4> rgb{};
     for (std::size_t slot = 0U; slot < 4U; ++slot)
       rgb[slot] = sourcePixels(firstModelFrame + slot);
-    packFlashLqRgb(rgb, 4U, kRgbFrameBytes, geometry_, packed.data(), kLqGroupWords);
+    packFlashLqRgb(rgb, 4U, rgbFrameBytes_, geometry_, packed.data(), lqGroupWords_);
     copyHostToRemote(group, packed.data());
   }
 
   void prepareCall(const FlashSourceBatch& batch) {
+    if (denoiser_) denoiser_->checkMemoryPressure();
     const auto call = plan_.call(batch.callIndex);
     const auto expectedModelStart = call.index == 0U
         ? call.projection.start : call.projection.start - 4U;
@@ -265,20 +273,20 @@ class FlashVideoController::Impl final {
             "source window differs from the planned call");
     require(batch.last == call.last, "source window terminal flag differs from the plan");
 
-    std::vector<std::uint16_t> condition(kConditionWords, 0U);
+    std::vector<std::uint16_t> condition(conditionWords_, 0U);
     const auto firstProjection = batch.callIndex == 0U ? 1U : call.projection.start;
     {
       auto lqGroup = flashDeviceTensor(context_, ov::element::bf16,
-                                       {1U, kRgbChannels, 4U, kWorkingHeight, kWorkingWidth});
+                                       {1U, kRgbChannels, 4U, geometry_.workingHeight, geometry_.workingWidth});
       auto lqProjected = flashDeviceTensor(context_, ov::element::bf16,
-                                           {1U, 32640U, 1536U});
-      std::vector<std::uint16_t> lqPacked(kLqGroupWords);
+                                           {1U, geometry_.spatialTokens, 1536U});
+      std::vector<std::uint16_t> lqPacked(lqGroupWords_);
       for (std::size_t group = 0U; group < 4U; ++group) {
         report(batch.callIndex, 0.25 * static_cast<double>(group) / 4.0);
         packLqGroup(firstProjection + group * 4U, lqGroup, lqPacked);
         lq_->project(lqGroup, lqProjected);
-        ov::Tensor conditionView(ov::element::bf16, {1U, 32640U, 1536U},
-                                 condition.data() + group * kProjectedWords);
+        ov::Tensor conditionView(ov::element::bf16, {1U, geometry_.spatialTokens, 1536U},
+                                 condition.data() + group * projectedWords_);
         lqProjected.copy_to(conditionView);
         report(batch.callIndex, 0.25 * static_cast<double>(group + 1U) / 4.0);
       }
@@ -296,7 +304,7 @@ class FlashVideoController::Impl final {
                                 report(batch.callIndex, 0.25 + 0.5 * localFraction);
                               });
     denoiser_->suspend();
-    require(latent_.size() == kLatentWords, "denoiser latent extent differs from decoder contract");
+    require(latent_.size() == latentWords_, "denoiser latent extent differs from decoder contract");
 
     const auto decoderStop = std::min(call.latentStop, plan_.requestedLatents());
     require(decoderStop > call.latentStart, "planned call has no requested decoder parent");
@@ -305,7 +313,7 @@ class FlashVideoController::Impl final {
   }
 
   std::vector<std::uint16_t> fillNoise() {
-    std::vector<std::uint16_t> noise(kLatentWords);
+    std::vector<std::uint16_t> noise(latentWords_);
     for (std::size_t index = 0U; index < noise.size(); index += 2U) {
       const double radius = std::sqrt(-2.0 * std::log(uniformOpen(noiseSeed_)));
       const double angle = 6.283185307179586476925286766559 * uniformOpen(noiseSeed_);
@@ -319,16 +327,17 @@ class FlashVideoController::Impl final {
     require(active_.has_value(), "decoder parent has no active source call");
     // The first parent of a call/batch already signaled GPU handoff.
     if (!alreadySignaledGpu && parent != active_->latentStart) callBeforeGpu();
+    if (denoiser_) denoiser_->checkMemoryPressure();
     std::array<const std::uint8_t*, 4> rgb{};
     for (std::size_t slot = 0U; slot < 4U; ++slot) {
       const auto raw = 4U * parent + slot;
       const auto modelFrame = raw < 3U ? 0U : raw - 3U;
       rgb[slot] = sourcePixels(modelFrame);
     }
-    std::vector<std::uint16_t> decoderPackedHost(kDecoderPackedWords);
+    std::vector<std::uint16_t> decoderPackedHost(decoderPackedWords_);
     auto decoderPacked = flashDeviceTensor(context_, ov::element::bf16,
-                                           {1U, 784U, 272U, 480U});
-    packFlashDecoderParentRgb(rgb, kRgbFrameBytes, geometry_, latent_.data(),
+                                           {1U, 784U, geometry_.latentHeight, geometry_.latentWidth});
+    packFlashDecoderParentRgb(rgb, rgbFrameBytes_, geometry_, latent_.data(),
                               latent_.size(), parent - active_->latentStart,
                               decoderPackedHost.data(), decoderPackedHost.size());
     copyHostToRemote(decoderPacked, decoderPackedHost.data());
@@ -348,13 +357,13 @@ class FlashVideoController::Impl final {
                         report(active_->index, 0.75 + 0.25 * fraction);
                       });
     // Keep the decoder request alive across consecutive parents when Flash-only
-    // or inside a bounded 2-parent mixed Flash+RIFE batch; always retire at handoff/EOS.
+    // or inside a bounded mixed Flash+RIFE batch; always retire at handoff/EOS.
     if (!keepAlive || parent + 1U >= decoderStop)
       decoder_->suspend();
   }
 
   void publishRgb8(std::size_t index, std::vector<std::uint8_t>&& rgbFrame, std::size_t elements) {
-    require(elements == kRgbFrameBytes && rgbFrame.size() == kRgbFrameBytes,
+    require(elements == rgbFrameBytes_ && rgbFrame.size() == rgbFrameBytes_,
             "decoder frame extent differs from the visible RGB contract");
     require(active_.has_value() && index == publishedCount_,
             "decoder published frames out of order");
@@ -367,8 +376,8 @@ class FlashVideoController::Impl final {
     output.index = source.index;
     output.cutBefore = source.cutBefore;
     output.duplicateBefore = source.duplicateBefore;
-    output.frame.width = static_cast<int>(kVisibleWidth);
-    output.frame.height = static_cast<int>(kVisibleHeight);
+    output.frame.width = static_cast<int>(geometry_.visibleWidth);
+    output.frame.height = static_cast<int>(geometry_.visibleHeight);
     output.frame.pixels = std::move(rgbFrame);
     ready_.push_back(std::move(output));
     ++publishedCount_;
@@ -396,6 +405,14 @@ class FlashVideoController::Impl final {
   const std::size_t maxParentBatch_;
   const std::size_t maxReadyFrames_;
   FlashGeometry geometry_;
+  FlashDecoderPlan decoderPlan_;
+  const std::size_t rgbFrameBytes_;
+  const std::size_t lqStartupWords_;
+  const std::size_t lqGroupWords_;
+  const std::size_t projectedWords_;
+  const std::size_t conditionWords_;
+  const std::size_t latentWords_;
+  const std::size_t decoderPackedWords_;
   flash::StreamPlan plan_;
   FlashSourceWindow source_;
   BeforeGpu beforeGpu_;
@@ -417,11 +434,11 @@ class FlashVideoController::Impl final {
 
 FlashVideoController::FlashVideoController(
     ov::Core& core, ov::RemoteContext context, std::filesystem::path assets,
-    std::filesystem::path scratch, FlashMode mode, std::size_t sourceFrames,
-    Reader reader, BeforeGpu beforeGpu, Progress progress, bool useHostTileHistory,
-    bool keepDecoderAliveWithinCall, std::size_t maxParentBatch)
+    std::filesystem::path scratch, FlashMode mode, FlashGeometry geometry,
+    std::size_t sourceFrames, Reader reader, BeforeGpu beforeGpu, Progress progress,
+    bool useHostTileHistory, bool keepDecoderAliveWithinCall, std::size_t maxParentBatch)
     : impl_(std::make_unique<Impl>(core, std::move(context), std::move(assets),
-                                   std::move(scratch), mode, sourceFrames,
+                                   std::move(scratch), mode, geometry, sourceFrames,
                                    std::move(reader), std::move(beforeGpu),
                                    std::move(progress), useHostTileHistory,
                                    keepDecoderAliveWithinCall, maxParentBatch)) {}

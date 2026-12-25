@@ -53,6 +53,7 @@ regular(join(options.root, 'manifest.json'), 1024 ** 2)
 const manifest = JSON.parse(readFileSync(join(options.root, 'manifest.json'), 'utf8'))
 if (manifest.format !== 2 || manifest.model !== 'flashvsr-plus-rife-v4.25-v5' ||
     manifest.openvino !== releasePins.runtime.version ||
+    manifest.nativeResolution !== true ||
     JSON.stringify(manifest.modes) !== JSON.stringify(['turbo', 'base']) ||
     manifest.runtime?.name !== 'OpenVINO Runtime' ||
     JSON.stringify(manifest.runtime?.libraries) !== JSON.stringify(runtimeLibraryNames) ||
@@ -101,6 +102,11 @@ if (/not found/.test(dependencies)) fail('runtime dependency closure incomplete'
 execFileSync(join(options.root, 'otc-upscale.bin'), ['--verify-runtime', join(options.root, gpuPluginPath)], {
   stdio: ['ignore', 'ignore', 'inherit'], env
 })
+if (manifest.nativeResolution === true) {
+  execFileSync(join(options.root, 'otc-upscale.bin'), ['--verify-capability', 'native-resolution'], {
+    stdio: ['ignore', 'ignore', 'inherit'], env
+  })
+}
 for (const mode of ['turbo', 'base']) {
   execFileSync(join(options.root, 'otc-upscale'), ['--verify-models', '--mode', mode,
     '--models', join(options.root, 'flash'), '--complements', join(options.root, 'flash-complements'),

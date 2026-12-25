@@ -236,6 +236,79 @@ void checkPortraitOptions() {
   noGpu[18] = "CPU";
   assert(rejects(noGpu));
 
+  // Clip-resolution 16:9 / 9:16 selective zooms are accepted only with --spatial-range.
+  auto clipEffects = noSpatial;
+  clipEffects[4] = "2560";
+  clipEffects[6] = "1440";
+  clipEffects[10] = "2560";
+  clipEffects[12] = "1440";
+  clipEffects[18] = "AUTO";
+  clipEffects.insert(clipEffects.end(), {"--models", models.string(), "--scratch", root.string(),
+                                         "--spatial-range", "0:1"});
+  auto clipRaw = rawArguments(clipEffects);
+  const auto clipOptions = otc::upscale::parseOptions(static_cast<int>(clipRaw.size()), clipRaw.data());
+  assert(clipOptions.outputWidth == 2560 && clipOptions.outputHeight == 1440);
+  assert((clipOptions.spatialRanges == std::vector<otc::upscale::SpatialRange>{{0, 1}}));
+
+  auto clipPortrait = clipEffects;
+  clipPortrait[4] = "1080";
+  clipPortrait[6] = "1920";
+  clipPortrait[10] = "1080";
+  clipPortrait[12] = "1920";
+  auto clipPortraitRaw = rawArguments(clipPortrait);
+  const auto clipPortraitOptions =
+      otc::upscale::parseOptions(static_cast<int>(clipPortraitRaw.size()), clipPortraitRaw.data());
+  assert(clipPortraitOptions.outputWidth == 1080 && clipPortraitOptions.outputHeight == 1920);
+
+  auto clipNoRange = clipEffects;
+  clipNoRange[10] = "2560";
+  clipNoRange[12] = "1440";
+  clipNoRange.resize(clipNoRange.size() - 2);
+  clipNoRange[4] = "1920";
+  clipNoRange[6] = "1080";
+  assert(rejects(clipNoRange));
+
+  auto clipNon16by9 = clipEffects;
+  for (const auto [w, h] : {std::pair{"1440", "1080"}, {"2560", "1080"}, {"3440", "1440"},
+                            {"2304", "2304"}, {"126", "126"}, {"128", "128"}, {"130", "130"},
+                            {"2", "2"}}) {
+    clipNon16by9[4] = w;
+    clipNon16by9[6] = h;
+    clipNon16by9[10] = w;
+    clipNon16by9[12] = h;
+    auto nativeRaw = rawArguments(clipNon16by9);
+    const auto nativeOpts = otc::upscale::parseOptions(static_cast<int>(nativeRaw.size()), nativeRaw.data());
+    assert(otc::upscale::resolveFlashGeometry(nativeOpts).has_value());
+  }
+  for (const auto [w, h] : {std::pair{"3840", "2178"}, {"1921", "1080"}, {"3840", "3840"}}) {
+    clipNon16by9[4] = w;
+    clipNon16by9[6] = h;
+    clipNon16by9[10] = w;
+    clipNon16by9[12] = h;
+    assert(rejects(clipNon16by9));
+  }
+  // H1: every even axis in 2..16 violates RIFE REFLECT padding; 18+ passes.
+  const auto dummyRife = root / "dummy-rife.xml";
+  { std::ofstream file(dummyRife); file << "<net/>"; }
+  for (const auto [w, h, okMixed] : {std::tuple{"2", "2", false}, {"16", "128", false},
+                                     {"128", "2", false}, {"18", "18", true},
+                                     {"18", "128", true}}) {
+    auto mixed = clipEffects;
+    mixed[4] = w; mixed[6] = h; mixed[10] = w; mixed[12] = h; mixed[14] = "6";
+    mixed.insert(mixed.end(), {"--rife", dummyRife.string()});
+    assert(rejects(mixed) == !okMixed);
+  }
+  // A 60 fps zoom with a 60 fps output adds no frames, so a supplied --rife does not
+  // impose RIFE's geometry limit: FlashVSR+ upscales every real frame of the zoom.
+  {
+    auto zoom60 = clipEffects;
+    zoom60[4] = "16"; zoom60[6] = "128"; zoom60[10] = "16"; zoom60[12] = "128";
+    zoom60[8] = "60"; zoom60[14] = "60";
+    zoom60.back() = "0:3";
+    zoom60.insert(zoom60.end(), {"--rife", dummyRife.string()});
+    assert(!rejects(zoom60));
+  }
+
   std::filesystem::remove_all(root);
 }
 
@@ -267,82 +340,89 @@ void checkPortraitNonSpatialInputBypass() {
   assert(frame->frame.pixels == expected.pixels);
 }
 
-void checkInputReaderBorrowedDuplicateCache() {
-  const std::vector<std::uint8_t> first{1U, 2U, 3U, 4U, 5U, 6U};
-  const std::vector<std::uint8_t> second = first;
-  const std::vector<std::uint8_t> third{7U, 8U, 9U, 10U, 11U, 12U};
-  const auto streamBytes = [&] {
-    std::string bytes(reinterpret_cast<const char*>(first.data()), first.size());
-    bytes.append(reinterpret_cast<const char*>(second.data()), second.size());
-    bytes.append(reinterpret_cast<const char*>(third.data()), third.size());
-    return bytes;
-  }();
+struct Rendered final {
+  std::vector<std::uint64_t> flashed;  // source indices that reached FlashVSR+, in order
+  std::vector<int> output;  // the source value of each output frame, -1 where RIFE makes it
+  bool rife = false;
+};
 
-  auto run = [&](int outputWidth, int outputHeight, bool expectBorrowed,
-                 bool upscaleSpatial = false) {
-    otc::upscale::Options options{};
-    options.width = 2;
-    options.height = 1;
-    options.outputWidth = outputWidth;
-    options.outputHeight = outputHeight;
-    options.interpolationRanges.emplace_back(0U, 3U);
-
-    std::istringstream inputStream(streamBytes);
-    auto* oldInput = std::cin.rdbuf(inputStream.rdbuf());
-    std::cin.clear();
-    otc::upscale::stopRequested = 0;
-    otc::upscale::InputReader reader{options, 3U, 0U, {}};
-    auto firstFrame = reader.next(upscaleSpatial);
-    assert(firstFrame.has_value());
-    // The first frame has no borrowed predecessor, so it preserves the
-    // compatibility cache until the window supplies one.
-    assert(!reader.previousOriginal.empty());
-
-    auto secondFrame = reader.next(
-        upscaleSpatial, upscaleSpatial ? nullptr : &firstFrame->frame);
-    assert(secondFrame.has_value() && secondFrame->duplicateBefore);
-    if (expectBorrowed) assert(reader.previousOriginal.empty());
-    else assert(!reader.previousOriginal.empty());
-
-    auto thirdFrame = reader.next(
-        upscaleSpatial, upscaleSpatial ? nullptr : &secondFrame->frame);
-    assert(thirdFrame.has_value() && !thirdFrame->duplicateBefore);
-    if (expectBorrowed) assert(reader.previousOriginal.empty());
-    else assert(!reader.previousOriginal.empty());
-
-    std::cin.rdbuf(oldInput);
-    std::cin.clear();
-  };
-
-  // Exact-size RIFE input borrows the retained predecessor and does not keep
-  // a second full-resolution previousOriginal buffer.
-  run(2, 1, true);
-  // Resize/Flash-compatible input cannot compare raw bytes through the
-  // retained prepared frame, so it keeps the explicit fallback cache.
-  run(4, 2, false);
-  run(4, 2, false, true);
-
-  // Existing direct callers that do not supply a retained predecessor must
-  // keep the old exact-byte fallback rather than losing duplicate detection.
-  {
-    otc::upscale::Options options{};
-    options.width = 2;
-    options.height = 1;
-    options.outputWidth = 2;
-    options.outputHeight = 1;
-    options.interpolationRanges.emplace_back(0U, 2U);
-    std::istringstream inputStream(streamBytes);
-    auto* oldInput = std::cin.rdbuf(inputStream.rdbuf());
-    std::cin.clear();
-    otc::upscale::stopRequested = 0;
-    otc::upscale::InputReader reader{options, 2U, 0U, {}};
-    assert(reader.next(false).has_value());
-    auto duplicate = reader.next(false);
-    assert(duplicate.has_value() && duplicate->duplicateBefore);
-    assert(!reader.previousOriginal.empty());
-    std::cin.rdbuf(oldInput);
-    std::cin.clear();
+// 60 fps in and out, 2x1 gray frames of values[i], through the worker's own
+// InputReader, InterpolationWindow and output-slot choice. With flash, the whole clip is one
+// Flash range; FlashVideoController needs a GPU, so a stand-in in its place records what it
+// would receive. The test has no RIFE runtime: a slot that asks for RIFE is marked -1.
+Rendered renderValues(const std::vector<int>& values, std::vector<otc::upscale::SpatialRange> interpolation,
+                      bool flash, std::vector<std::uint64_t> cutFrames = {}) {
+  using namespace otc::upscale;
+  std::string bytes;
+  for (const int value : values) bytes.append(6U, static_cast<char>(value));  // gray: luma = value
+  Options options;
+  options.width = options.outputWidth = 2;
+  options.height = options.outputHeight = 1;
+  options.fps = options.outputFps = 60.0;
+  options.duration = static_cast<double>(values.size()) / 60.0;
+  options.rifeModel = "rife.xml";
+  if (flash) options.spatialRanges = {{0U, values.size()}};
+  options.interpolationRanges = std::move(interpolation);
+  options.cutFrames = std::move(cutFrames);
+  std::istringstream in(bytes);
+  auto* oldIn = std::cin.rdbuf(in.rdbuf());
+  std::cin.clear();
+  stopRequested = 0;
+  InputReader input{options, values.size(), 0U, {}};
+  Rendered result;
+  SpatialRangeReader spatial(options.spatialRanges, [&] { return input.next(true); },
+      [&](SpatialRange, SpatialRangeReader::Reader source) -> SpatialRangeReader::Reader {
+        return [&result, source = std::move(source)]() mutable {
+          auto frame = source();
+          if (frame) result.flashed.push_back(frame->index);
+          return frame;
+        };
+      });
+  InterpolationWindow window{options.fps, [&](const SourceFrame*) { return flash ? spatial.next() : input.next(false); },
+                             {}, {}, false, options.outputFps};
+  assert(window.initialize());
+  result.rife = needsRife(options, values.size());
+  for (std::size_t slot = 0U; slot < values.size(); ++slot) {
+    const double time = static_cast<double>(slot) / options.outputFps;
+    window.ensureRight(time);
+    const RgbFrame* frame = &window.left->frame;
+    if (window.right) {
+      const double left = window.timestamp(window.left->index);
+      const double right = window.timestamp(window.right->index);
+      double alpha = std::clamp((time - left) / (right - left), 0.0, 1.0);
+      const bool hold = window.right->cutBefore || window.holdsGap();
+      if (hold && time < right - kTimeEpsilon) alpha = 0.0;
+      std::shared_ptr<RgbFrame> generated;
+      try {
+        frame = processBaseFrame(window.left->frame, window.right->frame, alpha, result.rife && !hold, nullptr, generated);
+      } catch (const std::runtime_error&) {
+        frame = nullptr;
+      }
+    }
+    result.output.push_back(frame ? frame->pixels[0] : -1);
   }
+  std::cin.rdbuf(oldIn);
+  std::cin.clear();
+  return result;
+}
+
+// Exact repeats (user, 2026-12-24): on a run that loads RIFE, a lone repeated frame (A A B)
+// becomes RIFE's frame between A and B; longer runs are real pauses, and cuts stay exact.
+// Each clip ends in a one-frame slower clip (an interpolation range), so RIFE is loaded as in
+// a 60 fps timeline that also holds a slower clip; its range start is an edit cut.
+void checkExactRepeatsRule() {
+  const auto smoothed = [](std::vector<int> values) {
+    const auto r = renderValues(values, {{values.size() - 1U, values.size()}}, false);
+    assert(r.rife); return r.output;
+  };
+  // Low-contrast A A | B: explicit --cut-frames keeps the second A; uncut A A B replaces it with RIFE (-1).
+  assert((renderValues({10, 10, 12, 50}, {{3U, 4U}}, false).output == std::vector<int>{10, -1, 12, 50}));
+  assert((renderValues({10, 10, 12, 50}, {{3U, 4U}}, false, {2U}).output == std::vector<int>{10, 10, 12, 50}));
+  assert((smoothed({10, 20, 20, 40, 50, 90}) == std::vector<int>{10, 20, -1, 40, 50, 90}));
+  assert((smoothed({10, 20, 20, 20, 40, 90}) == std::vector<int>{10, 20, 20, 20, 40, 90}));
+  assert((smoothed({10, 20, 20, 220, 230, 240}) == std::vector<int>{10, 20, 20, 220, 230, 240}));
+  assert((smoothed({0, 0, 20, 20, 40, 40, 60, 60, 80, 90}) == std::vector<int>{0, -1, 20, -1, 40, -1, 60, -1, 80, 90}));
+  assert((smoothed({0, 10, 20, 30, 40, 90}) == std::vector<int>{0, 10, 20, 30, 40, 90}));
 }
 
 void checkMovingSameSizeFramesAndEndpointSelection() {
@@ -389,6 +469,108 @@ void checkRifeReshapeAndResume() {
   assert(session.inferPooled(first, second, .5F)->pixels == first.pixels);
   session.suspend();
   assert(session.inferPooled(first, second, .5F)->pixels == first.pixels);
+}
+
+// Real source frames are never discarded (user, 2026-12-24): FlashVSR+ upscales every
+// source frame in order, and RIFE only adds frames, for a faster output clock or inside
+// slow-motion (interpolation) ranges.
+void checkFlashGetsEverySourceFrame() {
+  // Frames 3, 5 and 7 repeat their predecessor, like 30 fps footage on a 60 fps clock.
+  const std::vector<int> values{0, 10, 20, 20, 40, 40, 60, 60, 80};
+  std::vector<std::uint64_t> every(values.size());
+  for (std::size_t index = 0U; index < every.size(); ++index) every[index] = index;
+
+  // Without an interpolation range RIFE is not loaded: every output frame is FlashVSR+'s
+  // upscale of its own source frame, repeats included.
+  const auto plain = renderValues(values, {}, true);
+  assert(!plain.rife && plain.flashed == every && plain.output == values);
+  // A slow-motion range [2, 8): FlashVSR+ still gets every frame. RIFE replaces only the
+  // repeats inside the range and holds at the range's edit boundary before frame 8.
+  const auto slow = renderValues(values, {{2U, 8U}}, true);
+  assert(slow.rife && slow.flashed == every);
+  assert((slow.output == std::vector<int>{0, 10, 20, -1, 40, -1, 60, 60, 80}));
+}
+
+void checkSpatialGapsEditBoundariesAndFrameCounts() {
+  using namespace otc::upscale;
+  // N1: selective Flash gaps format raw source frames to the target contract before output.
+  const auto checkGapGeometry = [](int srcW, int srcH, int outW, int outH, bool rotatePortrait) {
+    std::size_t read = 0U;
+    auto source = [&]() -> std::optional<SourceFrame> {
+      if (read == 3U) return std::nullopt;
+      std::vector<std::uint8_t> pixels(static_cast<std::size_t>(srcW) * srcH * 3U, 10U);
+      pixels[0] = 250U; // asymmetric top-left pixel
+      return SourceFrame{read++, RgbFrame{srcW, srcH, std::move(pixels)}, false};
+    };
+    auto formatBypass = [&](RgbFrame&& frame) -> RgbFrame {
+      auto landscape = rotatePortrait ? rotateRgb90(frame, Rotation90::clockwise) : std::move(frame);
+      return resizeRgb(std::move(landscape), rotatePortrait ? 3840 : outW, rotatePortrait ? 2160 : outH);
+    };
+    SpatialRangeReader reader({{1, 2}}, source,
+        [&](SpatialRange, SpatialRangeReader::Reader inner) {
+          return [inner = std::move(inner), &formatBypass]() mutable -> std::optional<SourceFrame> {
+            auto f = inner();
+            if (f) f->frame = formatBypass(std::move(f->frame));
+            return f;
+          };
+        }, formatBypass);
+    for (std::size_t i = 0U; i < 3U; ++i) {
+      auto frame = reader.next();
+      assert(frame.has_value());
+      auto out = rotatePortrait ? rotateRgb90(frame->frame, Rotation90::counterClockwise) : std::move(frame->frame);
+      assert(out.width == outW && out.height == outH);
+    }
+  };
+  checkGapGeometry(1080, 1920, 2160, 3840, true);
+  checkGapGeometry(2160, 3840, 2160, 3840, true);
+  checkGapGeometry(2560, 1440, 3840, 2160, false);
+
+  // N4: InputReader marks edit boundary crossing out of interpolationRanges (and abutting ranges).
+  {
+    auto runBoundary = [](const std::vector<std::uint8_t>& values,
+                          const std::vector<SpatialRange>& ranges) {
+      std::string rawBytes;
+      for (auto v : values) { rawBytes.push_back(static_cast<char>(v)); rawBytes.push_back(0); rawBytes.push_back(0); }
+      std::istringstream in(rawBytes);
+      auto* oldIn = std::cin.rdbuf(in.rdbuf());
+      std::cin.clear();
+      Options opts;
+      opts.width = 1; opts.height = 1; opts.outputWidth = 1; opts.outputHeight = 1;
+      opts.fps = 30.0; opts.outputFps = 60.0; opts.duration = static_cast<double>(values.size()) / 30.0;
+      opts.interpolationRanges = ranges;
+      InputReader reader{opts, values.size(), 0U, {}};
+      std::vector<bool> cuts;
+      while (auto f = reader.next(false)) cuts.push_back(f->cutBefore);
+      std::cin.rdbuf(oldIn);
+      std::cin.clear();
+      return cuts;
+    };
+    const auto afterEnd = runBoundary({10, 10, 50}, {{0, 2}});
+    assert(afterEnd.size() == 3U && !afterEnd[0] && !afterEnd[1] && afterEnd[2]);
+    const auto abutting = runBoundary({10, 10, 50, 50}, {{0, 2}, {2, 4}});
+    assert(abutting.size() == 4U && !abutting[0] && !abutting[1] && abutting[2] && !abutting[3]);
+  }
+
+  // B3 + N8: explicit --source-frames / --output-frames lazily bypass duration*fps overflow.
+  auto counted = validArguments();
+  counted.insert(counted.end(), {"--source-frames", "1200", "--output-frames", "1200"});
+  auto raw = rawArguments(counted);
+  const auto opts = parseOptions(static_cast<int>(raw.size()), raw.data());
+  assert(opts.sourceFrames == 1200U && opts.outputFrames == 1200U);
+  auto largeClock = validArguments();
+  largeClock[8] = "1000";
+  largeClock[14] = "1000";
+  largeClock[16] = "10001";
+  largeClock.insert(largeClock.end(), {"--source-frames", "5", "--output-frames", "5"});
+  auto rawLarge = rawArguments(largeClock);
+  const auto lazyOpts = parseOptions(static_cast<int>(rawLarge.size()), rawLarge.data());
+  assert(lazyOpts.sourceFrames == 5U && lazyOpts.outputFrames == 5U);
+  auto badCount = validArguments();
+  badCount.insert(badCount.end(), {"--source-frames", "0"});
+  assert(rejects(badCount));
+  auto badCountNeg = validArguments();
+  badCountNeg.insert(badCountNeg.end(), {"--output-frames", "-5"});
+  assert(rejects(badCountNeg));
 }
 
 }  // namespace
@@ -445,9 +627,10 @@ int main() {
   checkRgbRotation();
   checkRgbRounding();
   checkAlignedInterpolationClock();
+  checkFlashGetsEverySourceFrame();
   checkPortraitOptions();
   checkPortraitNonSpatialInputBypass();
-  checkInputReaderBorrowedDuplicateCache();
+  checkExactRepeatsRule();
   checkMovingSameSizeFramesAndEndpointSelection();
 
   // Keep workerMain's first sync_with_stdio call from replacing the captured
@@ -521,7 +704,25 @@ int main() {
   std::filesystem::remove(marker);
   otc::upscale::stopRequested = 0;
 
+  // B4: verify --verify-capability native-resolution exits 0 and unknown rejects.
+  {
+    auto runCap = [](const char* cap) {
+      std::vector<std::string> args{"otc-upscale", "--verify-capability", cap};
+      auto raw = rawArguments(args);
+      std::ostringstream err;
+      auto* oldErr = std::cerr.rdbuf(err.rdbuf());
+      const int code = workerMain(static_cast<int>(raw.size()), raw.data());
+      std::cerr.rdbuf(oldErr);
+      return std::pair{code, err.str()};
+    };
+    const auto [okCode, okErr] = runCap("native-resolution");
+    assert(okCode == 0 && okErr.find("capability-verified native-resolution") != std::string::npos);
+    const auto [badCode, badErr] = runCap("unknown-cap");
+    assert(badCode != 0 && badErr.find("unknown capability") != std::string::npos);
+  }
+
   checkRifeReshapeAndResume();
+  checkSpatialGapsEditBoundariesAndFrameCounts();
 
   std::cout << "PASS CPU-only Flash CLI parsing, strict spatial/device guards, "
                "passthrough, truncation, and partial-frame behavior\n";

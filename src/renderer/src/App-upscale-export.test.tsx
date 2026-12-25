@@ -37,7 +37,7 @@ function bridge(): void {
   Object.defineProperty(window, 'otc', {
     configurable: true,
     value: {
-      onJobProgress: vi.fn(() => () => undefined), onOpenPath: vi.fn(() => () => undefined),
+      onJobProgress: vi.fn(() => () => undefined), onOpenPath: vi.fn(() => () => undefined), openReady: vi.fn().mockResolvedValue(null),
       onResetProject: vi.fn(() => () => undefined), onSaveRequest: vi.fn(() => () => undefined),
       previewFaces: vi.fn().mockResolvedValue('preview-url'), restoreFacePreview: vi.fn().mockResolvedValue([]),
       getDroppedPath: vi.fn().mockResolvedValue('/dropped.mp4'), chooseExportPath: vi.fn().mockResolvedValue('/exported.mp4'),
@@ -107,12 +107,12 @@ describe('Upscale export integration', () => {
     const selector = app.querySelector('[data-upscale-select]')
     if (!(selector instanceof HTMLSelectElement)) throw new Error('AI mode selector missing')
     await act(async () => {
-      selector.value = 'base'
+      selector.value = 'turbo'
       selector.dispatchEvent(new Event('change', { bubbles: true }))
       await Promise.resolve()
     })
     await act(async () => { root?.render(<App />); await Promise.resolve() })
-    expect(selector.value).toBe('base')
+    expect(selector.value).toBe('turbo')
   })
   it.each([
     [3840, 2160, false],

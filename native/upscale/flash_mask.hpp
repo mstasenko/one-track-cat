@@ -52,6 +52,15 @@ FlashMaskLayout buildFlashMaskLayout(const float* q,
                                      std::size_t kBlocks,
                                      const FlashMaskConfig& config);
 
+// Reference single-threaded path kept for byte-exact parity tests.
+FlashMaskLayout buildFlashMaskLayoutSerial(const float* q,
+                                           std::size_t qHeads,
+                                           std::size_t qBlocks,
+                                           const float* k,
+                                           std::size_t kHeads,
+                                           std::size_t kBlocks,
+                                           const FlashMaskConfig& config);
+
 // Validate inputs identically to buildFlashMaskLayout and return a compact
 // direct-emission plan when the exact local-window shortcut holds without
 // allocating the dense [heads, queryBlocks, keyBlocks] mask. Returns nullopt

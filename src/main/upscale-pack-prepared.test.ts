@@ -193,7 +193,7 @@ describe('FlashVSR+ prepared readiness', () => {
 
   it('keeps RIFE-only mode checks independent of source and preparation', async () => {
     const worker = vi.fn<UpscalePackWorker>()
-    expect(await upscalePackStatus({ directory: pack, spatial: false, mode: 'base', worker })).toEqual({ available: true, message: '' })
+    expect(await upscalePackStatus({ directory: pack, spatial: false, mode: 'base', worker })).toEqual({ available: true, message: '', nativeResolution: false })
     expect((await requireUpscalePack({ directory: pack, spatial: false, mode: 'base', worker })).mode).toBe('base')
     await downloadUpscaleModel({ directory: pack, spatial: false, mode: 'base', worker })
     expect(disk.statfs).not.toHaveBeenCalled()
@@ -210,7 +210,7 @@ describe('FlashVSR+ prepared readiness', () => {
   it('memoizes verified mode identity and invalidates it on a prepared-file mutation', async () => {
     await fill(prepared())
     const worker = vi.fn<UpscalePackWorker>().mockResolvedValue()
-    expect(await upscalePackStatus(options(worker))).toEqual({ available: true, message: '' })
+    expect(await upscalePackStatus(options(worker))).toEqual({ available: true, message: '', nativeResolution: false })
     expect((await requireUpscalePack(options(worker))).models).toBe(prepared())
     expect(worker).toHaveBeenCalledTimes(1)
     const [firstPreparedName] = flashPreparedFileNames('turbo')

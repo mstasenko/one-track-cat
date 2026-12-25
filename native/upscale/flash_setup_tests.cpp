@@ -39,6 +39,7 @@ void expectMissingAsset(Action action) {
 void testInvalidModesAndRolesRejectBeforeAssetIO() {
   ov::Core core;
   ov::RemoteContext context;
+  const auto uhd = otc::upscale::makeFlashGeometry(2160U, 3840U);
   const auto invalidMode = static_cast<otc::upscale::FlashMode>(255);
   const auto invalidRole = static_cast<otc::upscale::FlashEdgesRole>(255);
 
@@ -47,21 +48,29 @@ void testInvalidModesAndRolesRejectBeforeAssetIO() {
   });
   expectInvalidArgument([&] {
     otc::upscale::FlashEdgesSession session(core, context, kMissingAssets, invalidMode,
-                                       otc::upscale::FlashEdgesRole::prefix);
+                                       otc::upscale::FlashEdgesRole::prefix, uhd);
   });
   expectInvalidArgument([&] {
     otc::upscale::FlashEdgesSession session(core, context, kMissingAssets, invalidMode,
-                                       otc::upscale::FlashEdgesRole::suffix);
+                                       otc::upscale::FlashEdgesRole::suffix, uhd);
   });
   expectInvalidArgument([&] {
     otc::upscale::FlashEdgesSession session(core, context, kMissingAssets,
-                                       otc::upscale::FlashMode::turbo, invalidRole);
+                                       otc::upscale::FlashMode::turbo, invalidRole, uhd);
+  });
+  auto badGeo = uhd;
+  ++badGeo.workingHeight;
+  expectInvalidArgument([&] {
+    otc::upscale::FlashEdgesSession session(core, context, kMissingAssets,
+                                       otc::upscale::FlashMode::turbo,
+                                       otc::upscale::FlashEdgesRole::prefix, badGeo);
   });
 }
 
 void testValidSelectionReachesAuthenticatedAssetRead() {
   ov::Core core;
   ov::RemoteContext context;
+  const auto uhd = otc::upscale::makeFlashGeometry(2160U, 3840U);
 
   // These selections pass mode/role validation and fail while authenticating
   // the missing asset directory. Therefore no read_model/compile/infer path
@@ -73,12 +82,12 @@ void testValidSelectionReachesAuthenticatedAssetRead() {
   expectMissingAsset([&] {
     otc::upscale::FlashEdgesSession session(core, context, kMissingAssets,
                                        otc::upscale::FlashMode::turbo,
-                                       otc::upscale::FlashEdgesRole::prefix);
+                                       otc::upscale::FlashEdgesRole::prefix, uhd);
   });
   expectMissingAsset([&] {
     otc::upscale::FlashEdgesSession session(core, context, kMissingAssets,
                                        otc::upscale::FlashMode::base,
-                                       otc::upscale::FlashEdgesRole::suffix);
+                                       otc::upscale::FlashEdgesRole::suffix, uhd);
   });
 }
 
@@ -95,7 +104,7 @@ void testAttentionAdmissionPrecedesDeviceWork() {
     assert(rejected); // No assets or context have been dereferenced.
   }
   expectMissingAsset([&] {
-    otc::upscale::FlashAttentionSession session(core, context, kMissingAssets);
+    otc::upscale::FlashAttentionSession session(core, context, kMissingAssets, 510U);
   });
 }
 
@@ -114,13 +123,14 @@ void testTokenGeometryPrecedesContextWork() {
 void testDenoiserPlanPrecedesDeviceWork() {
   ov::Core core;
   ov::RemoteContext context;
+  const auto uhd = otc::upscale::makeFlashGeometry(2160U, 3840U);
   expectInvalidArgument([&] {
     otc::upscale::FlashDenoiserSession session(core, context, kMissingAssets,
-        kMissingAssets, static_cast<otc::upscale::FlashMode>(255), 1U);
+        kMissingAssets, static_cast<otc::upscale::FlashMode>(255), uhd, 1U);
   });
   expectInvalidArgument([&] {
     otc::upscale::FlashDenoiserSession session(core, context, kMissingAssets,
-        kMissingAssets, otc::upscale::FlashMode::turbo, 0U);
+        kMissingAssets, otc::upscale::FlashMode::turbo, uhd, 0U);
   });
 }
 #endif

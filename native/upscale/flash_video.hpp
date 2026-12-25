@@ -1,5 +1,6 @@
 #pragma once
 
+#include "flash_geometry.hpp"
 #include "flash_mode.hpp"
 #include "flash_source.hpp"
 
@@ -14,9 +15,8 @@
 namespace otc::upscale {
 
 // The bounded source-rate Flash controller.  It owns only the current source
-// window, one four-latent denoiser result and at most four converted RGB
-// outputs; the caller remains responsible for any output-clock/RIFE consumer.
-// This is an internal fixed-UHD compression-4 seam, not a general video API.
+// window, one four-latent denoiser result and a bounded ready queue (up to 16
+// RGB frames for a 4-parent mixed batch).
 class FlashVideoController final {
  public:
   using Reader = FlashSourceWindow::Reader;
@@ -30,6 +30,7 @@ class FlashVideoController final {
   FlashVideoController(ov::Core& core, ov::RemoteContext context,
                        std::filesystem::path assets,
                        std::filesystem::path scratch, FlashMode mode,
+                       FlashGeometry geometry,
                        std::size_t sourceFrames, Reader reader,
                        BeforeGpu beforeGpu = {}, Progress progress = {},
                        bool useHostTileHistory = false,

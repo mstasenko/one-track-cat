@@ -33,11 +33,12 @@ struct DecoderStage final {
                const std::filesystem::path& assets,
                const ModelAssetPin& xml, const ModelAssetPin& bin,
                const Bindings& bindings, FlashDecoderRole role,
+               const FlashDecoderPlan& tiles,
                FlashOutputCheck check, bool combineOutputCheck = false)
       : owner(readModelIr(assets, xml, bin, flashWeightSpans(bindings))) {
     const ov::Tensor bytes(ov::element::u8, {owner.binBytes()}, owner.binData());
     auto model = core.read_model(owner.xml(), bytes);
-    validateFlashDecoderModel(*model, role, 2176, 3840);
+    prepareFlashDecoderModel(*model, role, tiles);
     gpu = std::make_unique<FlashGpuStage>(core, context, model,
         flashStageWeights(bindings), FlashPrecision::pluginDefault, std::string{},
         std::vector<std::string>{}, combineOutputCheck ? FlashOutputCheck::none : check);
@@ -52,32 +53,25 @@ struct DecoderStage final {
 
 const std::array<std::string, 6> kFrontStates{
     "mem_512_0", "mem_512_1", "mem_512_2", "mem_256_0", "mem_256_1", "mem_256_2"};
-const ov::Shape kGrowthShape{1, 128, 92, 1920};
-const ov::Shape kRawFrameShape{1, 3, 184, 3840};
 
-// The large front histories/residuals and middle use host USM; their GPU
-// kernels bind that storage directly, without a duplicate device I/O buffer.
-// By default the 51-root tiled history ring, tile scratch, and child banks
-// stay device USM. The opt-in policy moves only the alternating causal ring
-// (past_ and free_) to host USM; compiled workspace and the caller's packed
-// input are counted separately from fresh device statistics, before any of
-// these large roots are created.
-constexpr std::uint64_t kFrontHistoryBytes =
-    3ULL * (512 * 272 * 480 + 256 * 544 * 960) * 2;
-constexpr std::uint64_t kTileHistoryBytes = 128ULL * 92 * 1920 * 2;
-// The alternating causal inputs contain one three-state history per lane,
-// while free_ contains the three destinations for the next child. These are
-// the only tiled roots moved to host USM by the opt-in policy; growth
-// residuals, tile compute, and learned banks remain device-resident.
-constexpr std::uint64_t kSwappedTileRootCount =
-    3ULL * kFlashDecoderFrameLanes + 3ULL;
-constexpr std::uint64_t kHostRootBytes = 3 * kFrontHistoryBytes + 256ULL * 544 * 960 * 2;
-constexpr std::uint64_t kDeviceRootBytes = 256ULL * 46 * 960 * 2 +
-    (kSwappedTileRootCount + 4ULL) * kTileHistoryBytes + 3ULL * 184 * 3840 * 2 +
-    2ULL * (256 * 256 + 128 * 128) * 2;
-static_assert(kHostRootBytes == 3'877'109'760ULL);
-static_assert(kDeviceRootBytes == 2'514'268'160ULL);
-static_assert(kSwappedTileRootCount == 51ULL);
+FlashDecoderPlan canonicalPlan(FlashDecoderPlan tiles) {
+  const auto expected = makeFlashDecoderPlan(tiles.geometry);
+  if (tiles.compactRows != expected.compactRows ||
+      tiles.compactWidth != expected.compactWidth ||
+      tiles.lanes != expected.lanes ||
+      tiles.tileCompactRows != expected.tileCompactRows ||
+      tiles.tileGrowthRows != expected.tileGrowthRows ||
+      tiles.tileRawRows != expected.tileRawRows ||
+      tiles.rawTileElements != expected.rawTileElements ||
+      tiles.frontHistoryBytes != expected.frontHistoryBytes ||
+      tiles.tileHistoryBytes != expected.tileHistoryBytes ||
+      tiles.swappedTileRootCount != expected.swappedTileRootCount ||
+      tiles.hostRootBytes != expected.hostRootBytes ||
+      tiles.deviceRootBytes != expected.deviceRootBytes ||
+      tiles.tiles != expected.tiles)
+    throw std::invalid_argument("FlashVSR+ decoder plan is not canonical");
+  return expected;
+}
 
 } // namespace
 
@@ -85,14 +79,15 @@ class FlashDecoderSession::Impl final {
  public:
   Impl(ov::Core& core, ov::RemoteContext context,
        const std::filesystem::path& assets,
-       std::size_t height, std::size_t width, std::size_t frames,
+       FlashDecoderPlan tiles, std::size_t frames,
        bool useHostTileHistory)
-      : context_(std::move(context)), plan_(frames), height_(height), width_(width),
-        useHostTileHistory_(useHostTileHistory) {
-    if (!height || height > kFlashDecoderFrameWorkingHeight ||
-        !width || width > kFlashDecoderFrameWorkingWidth)
-      throw std::invalid_argument("FlashVSR+ decoder visible crop exceeds the fixed working raster");
-
+      : context_(std::move(context)), plan_(frames),
+        tiles_(canonicalPlan(std::move(tiles))),
+        height_(tiles_.geometry.visibleHeight),
+        width_(tiles_.geometry.visibleWidth),
+        useHostTileHistory_(useHostTileHistory),
+        growthShape_{1, 128, tiles_.tileGrowthRows, tiles_.geometry.workingWidth / 2U},
+        rawFrameShape_{1, 3, tiles_.tileRawRows, tiles_.geometry.workingWidth} {
     // Device counters below describe the default engine, not an arbitrary
     // imported/shared context. Admission must observe our own allocations.
     const auto marker = context_.get_params().at("OCL_CONTEXT").as<void*>();
@@ -105,22 +100,24 @@ class FlashDecoderSession::Impl final {
         kFlashDecoderFrontXml, kFlashDecoderFrontBin, kFlashDecoderFrontWeights,
         // Avoid retaining large GPU finite-reduction workspaces. Validation
         // inspects raw BF16; the GPU kernels still compute every front block.
-        FlashDecoderRole::front, FlashOutputCheck::bf16Readback);
+        FlashDecoderRole::front, tiles_, FlashOutputCheck::bf16Readback);
     checkRoom(core, "after front compilation");
     grow_ = std::make_unique<DecoderStage>(core, context_, assets,
         kFlashDecoderGrowXml, kFlashDecoderGrowBin, kFlashDecoderGrowWeights,
-        FlashDecoderRole::grow, FlashOutputCheck::none, true);
+        FlashDecoderRole::grow, tiles_, FlashOutputCheck::none, true);
     checkRoom(core, "after growth compilation");
     // The only frame readback is validated in its original BF16 domain by
     // normalizeAndScatterFlashDecoderTile, so no redundant GPU checker.
     frame_ = std::make_unique<DecoderStage>(core, context_, assets,
         kFlashDecoderFrameXml, kFlashDecoderFrameBin, kFlashDecoderFrameWeights,
-        FlashDecoderRole::frame, FlashOutputCheck::none);
+        FlashDecoderRole::frame, tiles_, FlashOutputCheck::none);
     checkRoom(core, "after frame compilation");
 
+    const ov::Shape frontHigh{1, 512, tiles_.geometry.workingHeight / 8U,
+                              tiles_.geometry.workingWidth / 8U};
+    const ov::Shape frontLow{1, 256, tiles_.compactRows, tiles_.compactWidth};
     for (std::size_t group = 0; group < 2; ++group) {
-      const ov::Shape shape = group == 0 ? ov::Shape{1, 512, 272, 480} :
-                                          ov::Shape{1, 256, 544, 960};
+      const ov::Shape shape = group == 0 ? frontHigh : frontLow;
       auto zero = zeroHost(shape);
       for (std::size_t i = 3 * group; i < 3 * group + 3; ++i) {
         frontStates_[0][i] = allocateFront(shape);
@@ -129,16 +126,17 @@ class FlashDecoderSession::Impl final {
         frontResiduals_[i] = allocateFront(shape);
       }
     }
-    middle_ = allocateFront({1, 256, 544, 960});
-    compact_ = allocate({1, 256, 46, 960});
-    growthMiddle_ = allocate(kGrowthShape);
-    rawFrame_ = allocate(kRawFrameShape);
-    hostRaw_ = ov::Tensor(ov::element::bf16, kRawFrameShape);
+    middle_ = allocateFront(frontLow);
+    compact_ = allocate({1, 256, tiles_.tileCompactRows, tiles_.compactWidth});
+    growthMiddle_ = allocate(growthShape_);
+    rawFrame_ = allocate(rawFrameShape_);
+    hostRaw_ = ov::Tensor(ov::element::bf16, rawFrameShape_);
     for (std::size_t i = 0; i < 3; ++i) {
       free_[i] = allocateTileHistory();
-      growthResiduals_[i] = allocate(kGrowthShape);
+      growthResiduals_[i] = allocate(growthShape_);
     }
-    const auto zero = zeroHost(kGrowthShape);
+    const auto zero = zeroHost(growthShape_);
+    past_.resize(tiles_.lanes);
     for (auto& lane : past_)
       for (auto& state : lane) {
         state = allocateTileHistory();
@@ -157,9 +155,9 @@ class FlashDecoderSession::Impl final {
     runParents(
         packed,
         [&](std::size_t slot, std::size_t lane) {
-          normalizeAndScatterFlashDecoderTile(
+          normalizeAndScatterFlashDecoderTileVerified(
               static_cast<const std::uint16_t*>(hostRaw_.data()), hostRaw_.get_size(),
-              lane, height_, width_, frames_[slot].data(), frames_[slot].size());
+              tiles_, lane, frames_[slot].data(), frames_[slot].size());
         },
         [&](std::size_t index, std::size_t slot) {
           consume(index, frames_[slot].data(), frames_[slot].size());
@@ -174,9 +172,9 @@ class FlashDecoderSession::Impl final {
     runParents(
         packed,
         [&](std::size_t slot, std::size_t lane) {
-          normalizeAndScatterFlashDecoderTileRgb8(
+          normalizeAndScatterFlashDecoderTileRgb8Verified(
               static_cast<const std::uint16_t*>(hostRaw_.data()), hostRaw_.get_size(),
-              lane, height_, width_, framesRgb8_[slot].data(), framesRgb8_[slot].size());
+              tiles_, lane, framesRgb8_[slot].data(), framesRgb8_[slot].size());
         },
         [&](std::size_t index, std::size_t slot) {
           const auto elements = framesRgb8_[slot].size();
@@ -203,11 +201,11 @@ class FlashDecoderSession::Impl final {
       if (progress) progress(0, past_.size());
       runFront(packed);
       for (std::size_t lane = 0; lane < past_.size(); ++lane) {
-        const auto& tile = flashDecoderFrameTile(lane);
+        const auto& tile = tiles_.tile(lane);
         // The source ROI is strided across channels. copy_to compacts its
         // rows into a complete same-context device USM root.
         const ov::Tensor roi(middle_, {0, 0, tile.compact_row_start, 0},
-            {1, 256, tile.compact_row_start + tile.compact_row_count, 960});
+            {1, 256, tile.compact_row_start + tile.compact_row_count, tiles_.compactWidth});
         roi.copy_to(compact_);
         for (std::size_t child = 0; child < 2; ++child) {
           runGrowth(lane, child);
@@ -255,9 +253,10 @@ class FlashDecoderSession::Impl final {
         throw std::runtime_error("FlashVSR+ decoder memory statistics are unavailable");
       used += found->second;
     }
+    const auto swappedBytes = tiles_.swappedTileRootCount * tiles_.tileHistoryBytes;
     const auto deviceRoots = useHostTileHistory_
-        ? kDeviceRootBytes - kSwappedTileRootCount * kTileHistoryBytes
-        : kDeviceRootBytes;
+        ? tiles_.deviceRootBytes - swappedBytes
+        : tiles_.deviceRootBytes;
     if (total <= reserve || used > total - reserve || deviceRoots > total - reserve - used)
       throw std::runtime_error(std::string("Not enough GPU memory for the FlashVSR+ decoder ") +
           phase + ": current=" + std::to_string(used) +
@@ -270,8 +269,8 @@ class FlashDecoderSession::Impl final {
 
   ov::Tensor allocateTileHistory() {
     if (useHostTileHistory_)
-      return allocateFront(kGrowthShape);
-    return allocate(kGrowthShape);
+      return allocateFront(growthShape_);
+    return allocate(growthShape_);
   }
 
   ov::Tensor allocateFront(const ov::Shape& shape) {
@@ -321,14 +320,16 @@ class FlashDecoderSession::Impl final {
 
   ov::RemoteContext context_;
   flash::StreamPlan plan_;
+  FlashDecoderPlan tiles_;
   std::size_t height_, width_, parent_ = 0, frontCurrent_ = 0;
   const bool useHostTileHistory_;
+  ov::Shape growthShape_, rawFrameShape_;
   bool failed_ = false;
   std::array<std::array<ov::Tensor, 6>, 2> frontStates_;
   std::array<ov::Tensor, 6> frontResiduals_;
   ov::Tensor middle_, compact_, growthMiddle_, rawFrame_, hostRaw_;
   Histories free_, growthResiduals_;
-  std::array<Histories, kFlashDecoderFrameLanes> past_;
+  std::vector<Histories> past_;
   std::array<ov::Tensor, 2> growthBanks_, frameBanks_;
   std::array<std::vector<float>, 4> frames_;
   std::array<std::vector<std::uint8_t>, 4> framesRgb8_;
@@ -337,9 +338,9 @@ class FlashDecoderSession::Impl final {
 };
 
 FlashDecoderSession::FlashDecoderSession(ov::Core& core, ov::RemoteContext context,
-    const std::filesystem::path& assets, std::size_t height, std::size_t width,
+    const std::filesystem::path& assets, FlashDecoderPlan tiles,
     std::size_t frames, bool useHostTileHistory)
-    : impl_(std::make_unique<Impl>(core, std::move(context), assets, height, width,
+    : impl_(std::make_unique<Impl>(core, std::move(context), assets, std::move(tiles),
                                    frames, useHostTileHistory)) {}
 FlashDecoderSession::~FlashDecoderSession() = default;
 FlashDecoderSession::FlashDecoderSession(FlashDecoderSession&&) noexcept = default;

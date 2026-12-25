@@ -1,5 +1,6 @@
 #include "flash_model.hpp"
 
+#include <openvino/core/rt_info.hpp>
 #include <openvino/op/abs.hpp>
 #include <openvino/op/constant.hpp>
 #include <openvino/op/convert.hpp>
@@ -12,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -71,7 +73,101 @@ std::shared_ptr<ov::Model> makeFiniteCheckModel(ov::ParameterVector parameters) 
                                       std::move(parameters), "flash_bf16_output_check");
 }
 
+struct VerifiedConstantSite final {
+  std::shared_ptr<ov::op::v0::Constant> constant;
+  ov::Input<ov::Node> edge;
+  const FlashConstantEdit* edit = nullptr;
+};
+
+std::vector<VerifiedConstantSite> findConstantSites(
+    ov::Model& model,
+    const std::vector<FlashConstantEdit>& edits,
+    bool matchTarget) {
+  std::map<std::string, const FlashConstantEdit*> byName;
+  for (const auto& edit : edits) {
+    requireStructural(edit.friendlyName && edit.consumerType &&
+                          !edit.expected.empty() && edit.target.size() == edit.expected.size(),
+                      "spatial edit specification is invalid");
+    requireStructural(byName.emplace(edit.friendlyName, &edit).second,
+                      "duplicate spatial edit site name");
+  }
+  std::vector<VerifiedConstantSite> sites;
+  sites.reserve(edits.size());
+  std::set<std::string> seen;
+  for (const auto& node : model.get_ordered_ops()) {
+    const auto name = node->get_friendly_name();
+    const auto found = byName.find(name);
+    if (found == byName.end()) continue;
+    const auto* edit = found->second;
+    const auto& vector = matchTarget ? edit->target : edit->expected;
+    const auto constant = std::dynamic_pointer_cast<ov::op::v0::Constant>(node);
+    requireStructural(constant && constant->get_element_type() == ov::element::i64 &&
+                          constant->get_shape() == ov::Shape{vector.size()} &&
+                          constant->cast_vector<std::int64_t>() == vector,
+                      "spatial Constant pattern differs");
+    const auto edges = constant->output(0).get_target_inputs();
+    requireStructural(edges.size() == 1U, "spatial Constant must have one consumer");
+    const auto edge = *edges.begin();
+    requireStructural(edge.get_index() == edit->consumerInputIndex &&
+                          std::string(edge.get_node()->get_type_name()) == edit->consumerType,
+                      "spatial Constant consumer differs");
+    requireStructural(seen.insert(name).second, "duplicate spatial Constant in model");
+    sites.push_back({constant, edge, edit});
+  }
+  requireStructural(sites.size() == edits.size(), "missing spatial Constant site");
+  return sites;
+}
+
 }  // namespace
+
+void applyFlashSpatialEdits(ov::Model& model,
+                            const FlashPorts& expectedSourceInputs,
+                            const FlashPorts& expectedSourceOutputs,
+                            const FlashPorts& targetInputs,
+                            const FlashPorts& targetOutputs,
+                            const std::vector<FlashConstantEdit>& edits) {
+  validateFlashStructuralModel(model, expectedSourceInputs, expectedSourceOutputs);
+  const auto sites = findConstantSites(model, edits, false);
+  bool anyChanged = expectedSourceInputs != targetInputs ||
+                    expectedSourceOutputs != targetOutputs;
+  for (const auto& edit : edits)
+    anyChanged = anyChanged || edit.target != edit.expected;
+  if (!anyChanged) return;
+
+  for (const auto& parameter : model.get_parameters()) {
+    const auto name = parameter->output(0).get_any_name();
+    requireStructural(targetInputs.find(name) != targetInputs.end(),
+                      "target input contract missing Parameter");
+  }
+
+  const auto originalOpCount = model.get_ordered_ops().size();
+  for (const auto& site : sites) {
+    if (site.edit->target == site.edit->expected) continue;
+    auto replacement = ov::op::v0::Constant::create(
+        ov::element::i64, ov::Shape{site.edit->target.size()}, site.edit->target);
+    replacement->set_friendly_name(site.constant->get_friendly_name());
+    ov::copy_runtime_info(site.constant, replacement);
+    auto edge = site.edge;
+    edge.replace_source_output(replacement->output(0));
+  }
+  for (const auto& parameter : model.get_parameters()) {
+    const auto& targetShape = targetInputs.at(parameter->output(0).get_any_name()).second;
+    if (targetShape != parameter->get_shape())
+      parameter->set_partial_shape(ov::PartialShape(targetShape));
+  }
+  model.validate_nodes_and_infer_types();
+  requireStructural(model.get_ordered_ops().size() == originalOpCount,
+                    "spatial specialization altered operation count");
+  for (const auto& node : model.get_ordered_ops()) {
+    for (const auto& output : node->outputs()) {
+      requireStructural(output.get_partial_shape().is_static() &&
+                            ov::shape_size(output.get_shape()) > 0U,
+                        "spatial specialization produced dynamic or empty output");
+    }
+  }
+  validateFlashStructuralModel(model, targetInputs, targetOutputs);
+  (void)findConstantSites(model, edits, true);
+}
 
 void validateFlashStructuralModel(const ov::Model& model,
                                   const FlashPorts& expectedInputs,

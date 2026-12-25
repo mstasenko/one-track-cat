@@ -129,10 +129,10 @@ int main() {
   // Verify two-row cached bilinear resize matches the scalar double reference
   // bit-for-bit across odd, even, edge, downscale, and 1440p->UHD sizes.
   std::mt19937 gen(1);
-  for (const auto& shape : std::array<std::array<int, 4>, 6>{{
+  for (const auto& shape : std::array<std::array<int, 4>, 7>{{
            {1, 1, 3, 5}, {9, 5, 3, 7}, {641, 383, 1280, 720},
            {1280, 720, 3840, 2160}, {1920, 1080, 3840, 2160},
-           {2560, 1440, 3840, 2160}}}) {
+           {2560, 1440, 3840, 2160}, {3840, 2160, 2560, 1440}}}) {
     std::vector<std::uint8_t> src(static_cast<std::size_t>(shape[0]) *
                                   static_cast<std::size_t>(shape[1]) * 3U);
     for (auto& value : src) value = static_cast<std::uint8_t>(gen() & 0xffU);

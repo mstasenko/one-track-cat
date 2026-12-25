@@ -1,5 +1,5 @@
 import { app } from 'electron'
-import { constants } from 'node:fs'
+import { constants, type BigIntStats } from 'node:fs'
 import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, statfs } from 'node:fs/promises'
 import { dirname, join, relative, resolve } from 'node:path'
 import type { UpscaleMode, UpscalePackStatus } from '../types'
@@ -16,6 +16,7 @@ import {
   type ModelManifest
 } from './model-download'
 import { cancelled, isAborted, normalizeFlashMode, runPackWorker, type UpscalePackWorker } from './upscale-pack-worker'
+import { verifyNativeResolutionCapability } from './upscale-pack-capability'
 import { optionalPackDirectory } from './optional-pack'
 import { ensurePrivateModelDirectory } from './model-directory'
 export interface UpscalePack {
@@ -24,6 +25,8 @@ export interface UpscalePack {
   rife: string
   /** Selected FlashVSR+ mode; optional for legacy test/injection objects. */
   mode?: UpscaleMode
+  /** True when the installed worker manifest declares native-resolution zoom support. */
+  nativeResolution?: boolean
 }
 export type { UpscalePackStatus } from '../types'
 export type { UpscalePackWorker } from './upscale-pack-worker'
@@ -31,6 +34,7 @@ export type { UpscalePackWorker } from './upscale-pack-worker'
 export interface UpscalePackOptions {
   spatial?: boolean
   mode?: UpscaleMode
+  nativeResolution?: boolean
   worker?: UpscalePackWorker
   directory?: string
   userDataDirectory?: string
@@ -46,10 +50,13 @@ const flashModelId = 'flashvsr-plus'
 const flashRuntimeModel = 'flashvsr-plus-rife-v4.25-v5'
 const flashRuntimeOpenvino = '2026.5.1-23908-ab249a03430'
 const flashModes = ['turbo', 'base'] as const
-const missingPackMessage = 'Upscaling requires the optional OneTrackCat FlashVSR+ pack. Extract otc-upscale-pack.zip beside the AppImage. In development, place its upscale-pack folder in dist/upscale-pack.'
+const missingPackMessage = 'Upscaling requires the optional OneTrackCat FlashVSR+ pack. Extract otc-upscale-pack.zip beside the AppImage. ' +
+  'In development, place its upscale-pack folder in dist/upscale-pack.'
 const invalidDownloadManifestMessage = 'The optional Upscale pack lacks a valid FlashVSR+ model source catalog.'
 const legacySeedPackMessage = 'The installed Upscale pack is a legacy SeedVR pack; install the FlashVSR+ Upscale pack.'
 const unsupportedPackMessage = 'Unsupported Upscale pack format; install the current OneTrackCat Upscale pack.'
+export const nativeResolutionPackUpdateMessage =
+  'Native-resolution close-up zooms require an updated Upscale pack. Extract the latest otc-upscale-pack.zip beside OneTrackCat.'
 const unavailableModelMessage = 'Download the Upscaling model to enable Upscaling.'
 export const flashPreparedModeBytes = 3_493_228_156
 export const flashPreparedSharedBytes = 94_871_238
@@ -75,6 +82,7 @@ interface RuntimePack {
   readonly executable: string
   readonly rife: string
   readonly mode: UpscaleMode
+  readonly nativeResolution: boolean
 }
 
 interface ActiveDownload {
@@ -100,7 +108,7 @@ export function upscaleModelDirectory(modelId: string, userDataDirectory = app.g
   return directory
 }
 
-async function readRuntimeManifest(directory: string): Promise<void> {
+async function readRuntimeManifest(directory: string): Promise<{ nativeResolution: boolean }> {
   let value: unknown
   try {
     value = JSON.parse(await readFile(join(directory, 'manifest.json'), 'utf8')) as unknown
@@ -120,21 +128,18 @@ async function readRuntimeManifest(directory: string): Promise<void> {
       manifest.modes.some((mode, index) => mode !== flashModes[index])) {
     throw new Error(unsupportedPackMessage)
   }
+  return { nativeResolution: manifest.nativeResolution === true }
 }
 
 async function inspectRuntime(directory: string, mode: UpscaleMode): Promise<RuntimePack> {
-  await readRuntimeManifest(directory)
-  const executable = join(directory, 'otc-upscale')
-  const rife = join(directory, 'rife.xml')
+  const { nativeResolution } = await readRuntimeManifest(directory)
+  const executable = join(directory, 'otc-upscale'), rife = join(directory, 'rife.xml')
   await Promise.all([
-    access(executable, constants.X_OK),
-    access(join(directory, 'otc-upscale.bin'), constants.X_OK),
-    access(rife, constants.R_OK),
-    access(join(directory, 'rife.bin'), constants.R_OK),
-    access(join(directory, 'rife_warp.xml'), constants.R_OK),
-    access(join(directory, 'rife_warp.cl'), constants.R_OK)
+    access(executable, constants.X_OK), access(join(directory, 'otc-upscale.bin'), constants.X_OK),
+    access(rife, constants.R_OK), access(join(directory, 'rife.bin'), constants.R_OK),
+    access(join(directory, 'rife_warp.xml'), constants.R_OK), access(join(directory, 'rife_warp.cl'), constants.R_OK)
   ])
-  return { executable, rife, mode }
+  return { executable, rife, mode, nativeResolution }
 }
 
 function loadModelManifest(options: UpscalePackOptions): ModelManifest {
@@ -177,9 +182,8 @@ const commonPreparedNames = [
 
 const fixedStructuralNames = [
   'flash_pre_4096_bf16.xml', 'flash_pre_4096_bf16.bin', 'flash_post_4096_bf16.xml', 'flash_post_4096_bf16.bin',
-  'flash_cross_kv_bf16.xml', 'flash_cross_kv_bf16.bin',
-  'flash_lq_projection_startup_bf16.xml', 'flash_lq_projection_startup_bf16.bin', 'flash_lq_projection_stage1_bf16.xml',
-  'flash_lq_projection_stage1_bf16.bin', 'flash_lq_projection_stage2_bf16.xml', 'flash_lq_projection_stage2_bf16.bin',
+  'flash_cross_kv_bf16.xml', 'flash_cross_kv_bf16.bin', 'flash_lq_projection_startup_bf16.xml', 'flash_lq_projection_startup_bf16.bin',
+  'flash_lq_projection_stage1_bf16.xml', 'flash_lq_projection_stage1_bf16.bin', 'flash_lq_projection_stage2_bf16.xml', 'flash_lq_projection_stage2_bf16.bin',
   'flash_edges_prefix_bf16.xml', 'flash_edges_prefix_bf16.bin', 'flash_edges_suffix_bf16.xml', 'flash_edges_suffix_bf16.bin',
   'flash_text_bf16.xml', 'flash_text_bf16.bin', 'flash_decoder_phased_front_bf16.xml', 'flash_decoder_phased_front_bf16.bin',
   'flash_decoder_phased_grow_memory_bf16.xml', 'flash_decoder_phased_grow_memory_bf16.bin',
@@ -204,15 +208,30 @@ async function privateModelDirectory(directory: string): Promise<void> {
 
 const occupiedPreparedMessage = 'An interrupted or invalid AI installation occupies models. Preserve it and remove it manually before retrying.'
 
+/** lstat, or undefined when nothing is at the path. */
+async function lstatIfPresent(path: string): Promise<BigIntStats | undefined> {
+  return lstat(path, { bigint: true }).catch((error: unknown) => {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined
+    throw error
+  })
+}
+
+// Only a regular file of this user in a private model directory can be one OneTrackCat wrote.
+function ownRegularFile(info: BigIntStats): boolean {
+  return info.isFile() && !(process.getuid && info.uid !== BigInt(process.getuid()))
+}
+
+/** Whether the prepared models directory exists; anything else at that path stops the install. */
+async function preparedDirectoryExists(prepared: string): Promise<boolean> {
+  const info = await lstatIfPresent(prepared)
+  if (info && !info.isDirectory()) throw new Error(occupiedPreparedMessage)
+  return info !== undefined
+}
+
 async function preparedLearnedFilesComplete(directory: string, mode: UpscaleMode): Promise<boolean> {
   for (const name of flashPreparedFileNames(mode)) {
-    try {
-      const info = await lstat(join(directory, name), { bigint: true })
-      if (!info.isFile() || (process.getuid && info.uid !== BigInt(process.getuid()))) return false
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false
-      throw error
-    }
+    const info = await lstatIfPresent(join(directory, name))
+    if (!info || !ownRegularFile(info)) return false
   }
   return true
 }
@@ -230,17 +249,9 @@ async function refreshStructuralFiles(prepared: string, structural: string, sign
       if (!sourceInfo.isFile()) {
         throw new Error(`The Upscale pack structural file is not a safe regular file: ${name}`)
       }
-      const destination = join(prepared, name)
-      let destinationMode = Number(sourceInfo.mode & 0o777n)
-      try {
-        const destinationInfo = await lstat(destination, { bigint: true })
-        if (!destinationInfo.isFile() || (process.getuid && destinationInfo.uid !== BigInt(process.getuid()))) {
-          throw new Error(`The prepared structural file is not a safe regular file: ${name}`)
-        }
-        destinationMode = Number(destinationInfo.mode & 0o777n)
-      } catch (error) {
-        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
-      }
+      const existing = await lstatIfPresent(join(prepared, name))
+      if (existing && !ownRegularFile(existing)) throw new Error(`The prepared structural file is not a safe regular file: ${name}`)
+      const destinationMode = Number((existing ?? sourceInfo).mode & 0o777n)
       const staged = join(stage, name)
       await copyFile(source, staged, constants.COPYFILE_EXCL)
       await chmod(staged, destinationMode)
@@ -248,14 +259,8 @@ async function refreshStructuralFiles(prepared: string, structural: string, sign
     for (const name of fixedStructuralNames) {
       if (isAborted(signal)) throw cancelled()
       const destination = join(prepared, name)
-      try {
-        const destinationInfo = await lstat(destination, { bigint: true })
-        if (!destinationInfo.isFile() || (process.getuid && destinationInfo.uid !== BigInt(process.getuid()))) {
-          throw new Error(`The prepared structural file is not a safe regular file: ${name}`)
-        }
-      } catch (error) {
-        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
-      }
+      const existing = await lstatIfPresent(destination)
+      if (existing && !ownRegularFile(existing)) throw new Error(`The prepared structural file is not a safe regular file: ${name}`)
       await rename(join(stage, name), destination)
     }
   } finally {
@@ -271,7 +276,9 @@ async function requireModelSpace(directory: string, missingSourceBytes: number, 
   if (isAborted(signal)) throw cancelled()
   if (disk.bavail * disk.bsize < required) {
     const gib = (required + 1024n ** 3n - 1n) / (1024n ** 3n)
-    throw new Error(`Not enough free disk space to prepare the Upscaling model. Ensure at least ${gib} GiB is free and try again. Existing model files were preserved.`)
+    throw new Error(
+      `Not enough free disk space to prepare the Upscaling model. Ensure at least ${gib} GiB is free and try again. Existing model files were preserved.`
+    )
   }
 }
 
@@ -328,19 +335,19 @@ export async function requireUpscalePack(options: UpscalePackOptions = {}): Prom
   const mode = normalizeFlashMode(options.mode)
   try {
     const runtime = await inspectRuntime(directory, mode)
-    if (options.spatial === false) return runtime
+    const nativeResolution = runtime.nativeResolution &&
+      await verifyNativeResolutionCapability(runtime.executable, options.worker)
+    if (options.nativeResolution && !nativeResolution) throw new Error(nativeResolutionPackUpdateMessage)
+    if (options.spatial === false) return { ...runtime, nativeResolution }
     const manifest = loadModelManifest(options)
     const root = join(upscaleModelDirectory(manifest.modelId, options.userDataDirectory), 'models', mode)
     if (activeDownload || !await preparedComplete(root, runtime, options, mode)) throw new Error('The Upscaling model is not prepared')
-    return { ...runtime, models: root, mode }
+    return { ...runtime, nativeResolution, models: root, mode }
   } catch (error) {
-    if (error instanceof Error && error.message === legacySeedPackMessage) throw error
+    if (error instanceof Error &&
+        (error.message === legacySeedPackMessage || error.message === nativeResolutionPackUpdateMessage)) throw error
     throw new Error(missingPackMessage, { cause: error })
   }
-}
-
-export function requireRuntimeUpscalePack(options: UpscalePackOptions = {}): Promise<UpscalePack> {
-  return requireUpscalePack({ ...options, spatial: false })
 }
 
 export async function upscalePackStatus(options: UpscalePackOptions = {}): Promise<UpscalePackStatus> {
@@ -351,14 +358,18 @@ export async function upscalePackStatus(options: UpscalePackOptions = {}): Promi
   }
   try {
     const runtime = await inspectRuntime(directory, mode)
-    if (options.spatial === false) return { available: true, message: '' }
+    const nativeResolution = runtime.nativeResolution &&
+      await verifyNativeResolutionCapability(runtime.executable, options.worker)
+    if (options.spatial === false) return { available: true, message: '', nativeResolution }
     const manifest = loadModelManifest(options)
     const data = options.userDataDirectory ?? app.getPath('userData')
     const prepared = join(upscaleModelDirectory(manifest.modelId, data), 'models', mode)
-    if (!activeDownload && await preparedComplete(prepared, runtime, options, mode)) return { available: true, message: '' }
+    if (!activeDownload && await preparedComplete(prepared, runtime, options, mode)) {
+      return { available: true, message: '', nativeResolution }
+    }
     const installed = await modelArtifactsComplete(manifest, data, mode)
     return {
-      available: false, downloadable: true, downloadBytes: installed.missingBytes,
+      available: false, downloadable: true, downloadBytes: installed.missingBytes, nativeResolution,
       message: installed.missingBytes > 0 ? unavailableModelMessage : 'Prepare the downloaded Upscaling model to enable Upscaling.'
     }
   } catch (error) {
@@ -386,16 +397,9 @@ export async function downloadUpscaleModel(options: UpscaleModelDownloadOptions 
   await privateModelDirectory(modelsRoot)
   const structural = join(directory, 'flash')
   const complements = join(directory, 'flash-complements')
-  await worker(runtime.executable, ['--verify-models', '--mode', mode, '--models', structural, '--complements', complements, '--structural-only'], signal, options.onProgress)
-  let preparedExists = false
-  try {
-    const info = await lstat(prepared, { bigint: true })
-    if (!info.isDirectory()) throw new Error(occupiedPreparedMessage)
-    preparedExists = true
-  } catch (error) {
-    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
-  }
-  if (preparedExists) {
+  const structuralCheck = ['--verify-models', '--mode', mode, '--models', structural, '--complements', complements, '--structural-only']
+  await worker(runtime.executable, structuralCheck, signal, options.onProgress)
+  if (await preparedDirectoryExists(prepared)) {
     await privateModelDirectory(prepared)
     if (!await preparedLearnedFilesComplete(prepared, mode)) throw new Error(occupiedPreparedMessage)
     await refreshStructuralFiles(prepared, structural, signal)
@@ -422,7 +426,8 @@ export async function downloadUpscaleModel(options: UpscaleModelDownloadOptions 
   let complete = false
   try {
     await refreshStructuralFiles(prepared, structural, signal)
-    await worker(runtime.executable, ['--prepare-models', '--mode', mode, '--sources', sources, '--complements', complements, '--models', prepared], signal, options.onProgress)
+    const prepare = ['--prepare-models', '--mode', mode, '--sources', sources, '--complements', complements, '--models', prepared]
+    await worker(runtime.executable, prepare, signal, options.onProgress)
     const ready = await preparedComplete(prepared, runtime, options, mode, signal, options.onProgress)
     if (isAborted(signal)) throw cancelled()
     if (!ready) {
@@ -486,5 +491,4 @@ export async function shutdownUpscaleModelDownload(): Promise<void> {
 export const startModelDownload = startUpscaleModelDownload
 export const cancelModelDownload = cancelUpscaleModelDownload
 export const subscribeModelDownload = subscribeUpscaleModelDownload
-
 export { modelManifestName }

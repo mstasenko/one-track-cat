@@ -8,6 +8,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -442,6 +443,53 @@ void checkFusedRgb8AllBf16AndLanes() {
   }, "short destination was accepted by fused RGB8 scatter");
 }
 
+void checkNativeDecoderPlans() {
+  const auto uhd = otc::upscale::makeFlashDecoderPlan(otc::upscale::makeFlashGeometry(2160U, 3840U));
+  require(uhd.lanes == 16U && uhd.tileCompactRows == 46U, "UHD decoder plan lanes/tile differ");
+  require(uhd.hostRootBytes == 3'877'109'760ULL, "UHD host root bytes differ");
+  require(uhd.deviceRootBytes == 2'514'268'160ULL, "UHD device root bytes differ");
+  for (std::size_t lane = 0U; lane < uhd.lanes; ++lane)
+    require(uhd.tile(lane) == otc::upscale::flashDecoderFrameTile(lane), "UHD descriptor mismatch");
+
+  for (const auto [w, h, lanes, tileT] : {std::tuple<std::size_t, std::size_t, std::size_t, std::size_t>{1920U, 1080U, 9U, 44U},
+                                          {2560U, 1440U, 12U, 44U},
+                                          {2560U, 1080U, 9U, 44U},
+                                          {3440U, 1440U, 12U, 44U},
+                                          {128U, 128U, 1U, 32U}}) {
+    const auto plan = otc::upscale::makeFlashDecoderPlan(otc::upscale::makeFlashGeometry(h, w));
+    require(plan.lanes == lanes && plan.tileCompactRows == tileT, "native decoder lane/tile mismatch");
+    std::size_t covered = 0U;
+    for (std::size_t lane = 0U; lane < plan.lanes; ++lane) {
+      const auto& t = plan.tile(lane);
+      require(t.global_frame_start == covered, "decoder tile coverage gap or overlap");
+      require(t.compact_row_start + t.compact_row_count <= plan.compactRows, "compact tile overflow");
+      if (t.compact_row_start > 0U)
+        require(t.local_frame_output_start >= 24U, "interior top halo below 24 raw rows");
+      if (t.compact_row_start + t.compact_row_count < plan.compactRows)
+        require(plan.tileRawRows - (t.local_frame_output_start + t.core_rows) >= 24U, "interior bottom halo below 24 raw rows");
+      covered += t.core_rows;
+    }
+    require(covered == plan.geometry.workingHeight, "decoder tiles do not cover working height");
+  }
+
+  // Verify planar vs fused RGB8 scatter parity on a small native plan (128x128 visible 120x100).
+  const auto smallPlan = otc::upscale::makeFlashDecoderPlan(otc::upscale::makeFlashGeometry(100U, 120U));
+  std::vector<std::uint16_t> raw(smallPlan.rawTileElements);
+  for (std::size_t i = 0U; i < raw.size(); ++i)
+    raw[i] = static_cast<std::uint16_t>(((i * 97U) % 0x4000U) | 0x3800U);
+  std::vector<float> planar(3U * 100U * 120U, -5.0f);
+  std::vector<std::uint8_t> rgb8(3U * 100U * 120U, 0xaa);
+  otc::upscale::normalizeAndScatterFlashDecoderTile(raw.data(), raw.size(), smallPlan, 0U, planar.data(), planar.size());
+  otc::upscale::normalizeAndScatterFlashDecoderTileRgb8(raw.data(), raw.size(), smallPlan, 0U, rgb8.data(), rgb8.size());
+  for (std::size_t p = 0U; p < 100U * 120U; ++p) {
+    for (std::size_t c = 0U; c < 3U; ++c) {
+      const float clipped = std::clamp(planar[c * 100U * 120U + p], -1.0f, 1.0f);
+      const auto expected = static_cast<std::uint8_t>(static_cast<double>((clipped + 1.0f) * 127.5f) + 0.5);
+      require(rgb8[p * 3U + c] == expected, "native plan fused RGB8 differs from planar");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -454,6 +502,7 @@ int main() {
     checkRgbPacking();
     checkRgbPackingRejectsBeforeWrite();
     checkFusedRgb8AllBf16AndLanes();
+    checkNativeDecoderPlans();
     std::cout << "flash_decoder_frame=pass descriptors=16 all_finite_bf16_words=65024 "
                  "core_only=pass bottom_crop=pass malformed=pass rgb_pack=pass fused_rgb8=pass "
                  "core_calls=0 device_calls=0\n";

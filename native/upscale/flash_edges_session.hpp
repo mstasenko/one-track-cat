@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flash_edges_model.hpp"
+#include "flash_geometry.hpp"
 #include "flash_stage.hpp"
 
 #include <filesystem>
@@ -30,14 +31,13 @@ struct FlashEdgesSuffixOutputs final {
   ov::Tensor out;
 };
 
-// One authenticated fixed-UHD prefix or suffix edge stage.  Prefix and suffix
-// have separate typed calls so a caller cannot accidentally bind the wrong
-// graph role or port set.
+// One authenticated prefix or suffix edge stage specialized for the canonical
+// working geometry (retaining literal plus_f4_3840x2176_ port names).
 class FlashEdgesSession final {
  public:
   FlashEdgesSession(ov::Core& core, ov::RemoteContext context,
                     std::filesystem::path assets, FlashMode mode,
-                    FlashEdgesRole role);
+                    FlashEdgesRole role, FlashGeometry geometry);
   ~FlashEdgesSession();
   FlashEdgesSession(FlashEdgesSession&&) noexcept;
   FlashEdgesSession& operator=(FlashEdgesSession&&) noexcept;

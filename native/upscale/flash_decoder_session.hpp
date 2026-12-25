@@ -1,5 +1,6 @@
 #pragma once
 
+#include "flash_decoder_frame.hpp"
 #include "flash_stage.hpp"
 
 #include <cstddef>
@@ -29,7 +30,7 @@ class FlashDecoderSession final {
 
   FlashDecoderSession(ov::Core& core, ov::RemoteContext context,
                       const std::filesystem::path& assets,
-                      std::size_t visibleHeight, std::size_t visibleWidth,
+                      FlashDecoderPlan tiles,
                       std::size_t outputFrames,
                       bool useHostTileHistory = false);
   ~FlashDecoderSession();
@@ -40,7 +41,7 @@ class FlashDecoderSession final {
 
   // Exactly ceil((outputFrames+3)/4) sequential packed BF16 parents are
   // consumed. No end-of-stream flush, hidden padding, or per-clip vector.
-  // Input is a complete [1,784,272,480] USM root in the admitted context;
+  // Input is a complete [1,784,H/8,W/8] USM root in the admitted context;
   // the controller's packer must validate finite BF16 bits before upload.
   // Progress runs between synchronous requests, never during a GPU wait.
   void run(const ov::Tensor& packed, const FrameConsumer& consume,

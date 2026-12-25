@@ -2,10 +2,19 @@
 
 #include "flash_stage.hpp"
 
+#include <exception>
 #include <filesystem>
 #include <memory>
 
 namespace otc::upscale {
+
+// Distinct failure raised only when acquiring/allocating the verified host
+// ModelOwnedIr owner fails with std::bad_alloc (never for device binds/uploads).
+struct FlashOwnerAllocError final : std::exception {
+  const char* what() const noexcept override {
+    return "FlashVSR+ layer owner allocation failed";
+  }
+};
 
 // Internal fixed 4096-row ABI; complete roots in the admitted shared context.
 struct FlashPreInputs {
@@ -27,6 +36,14 @@ class FlashPreSession final {
   FlashPreSession(const FlashPreSession&) = delete;
   FlashPreSession& operator=(const FlashPreSession&) = delete;
 
+  // Bounded in-RAM verified owner retention for multi-call streams. Disabled
+  // by default so callers retain streaming behavior unless memory admits it.
+  void setLayerRetention(bool retain) noexcept;
+  void clearLayerCache() noexcept;
+  std::size_t cachedExtraLayerCount() const noexcept;
+  std::size_t cacheHits() const noexcept;
+  std::size_t diskReads() const noexcept;
+  std::size_t uploads() const noexcept;
   // Authenticated nine-weight upload. A failed bind leaves the bank invalid.
   void bindLayer(std::size_t layer);
   // Checks the two host-side finite flags before returning GPU activations.

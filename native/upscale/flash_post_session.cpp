@@ -1,6 +1,8 @@
 #include "flash_post_session.hpp"
 
+#include "flash_host_memory.hpp"
 #include "flash_model.hpp"
+#include "flash_pre_session.hpp"
 #include "flash_ops.hpp"
 #include "flash-assets/flash_post_assets.hpp"
 #include "verified_kernel_files.hpp"
@@ -178,35 +180,80 @@ class FlashPostSession::Impl final {
 
   ~Impl() { cancelPrefetch(); }
 
-  void prefetchLayer(std::size_t layer) {
-    const auto& pins = layerPins(mode_);
-    require(layer < pins.size(), "layer index is outside [0,30)");
-    if (prefetchedLayer_ == layer && prefetched_.valid()) return;
+  void setLayerRetention(bool retain) noexcept { retainLayers_ = retain; }
+
+  void clearLayerCache() noexcept {
     cancelPrefetch();
-    const auto assets = assets_;
-    const auto pin = pins[layer];
-    prefetched_ = std::async(std::launch::async, [assets, pin]() {
-      return readModelIr(assets, kFlashPostXml, pin,
-                         flashWeightSpans(kFlashPostWeights));
-    });
-    prefetchedLayer_ = layer;
+    retainLayers_ = false;
+    for (auto& slot : extra_) slot.reset();
+    cachedExtraCount_ = 0U;
+  }
+
+  std::size_t cachedExtraLayerCount() const noexcept { return cachedExtraCount_; }
+  std::size_t cacheHits() const noexcept { return cacheHits_; }
+  std::size_t diskReads() const noexcept { return diskReads_; }
+  std::size_t uploads() const noexcept { return uploads_; }
+
+  bool prefetchLayer(std::size_t layer) {
+    const auto& pins = layerPins(mode_);
+    if (layer >= pins.size()) throw std::out_of_range("FlashVSR+ POST: layer index is outside [0,30)");
+    if (prefetchedLayer_ == layer && prefetched_.valid()) return true;
+    cancelPrefetch();
+    if (retainedOwner(layer) != nullptr) return true;
+    try {
+      const auto assets = assets_;
+      const auto pin = pins[layer];
+      prefetched_ = std::async(std::launch::async, [assets, pin]() {
+        return readModelIr(assets, kFlashPostXml, pin,
+                           flashWeightSpans(kFlashPostWeights));
+      });
+      prefetchedLayer_ = layer;
+      return true;
+    } catch (const std::bad_alloc&) {
+      prefetchedLayer_.reset();
+      return false;
+    }
   }
 
   void bindLayer(std::size_t layer) {
     stage_->invalidate();
     const auto& pins = layerPins(mode_);
     require(layer < pins.size(), "layer index is outside [0,30)");
-    // The initial owner remains alive for IR Constants; later layer owners
-    // exist only through their synchronous upload, not as a second host cache.
+    // Consume a matching in-flight prefetch first so an admitted hit can never
+    // bypass an already failed required read.
     if (prefetchedLayer_ == layer && prefetched_.valid()) {
       prefetchedLayer_.reset();
-      auto owner = prefetched_.get();
+      ModelOwnedIr owner = [&] {
+        try {
+          return prefetched_.get();
+        } catch (const std::bad_alloc&) {
+          throw FlashOwnerAllocError{};
+        }
+      }();
+      ++diskReads_;
       stage_->bind(owner);
+      ++uploads_;
+      retainIfEnabled(layer, std::move(owner));
       return;
     }
     cancelPrefetch();
-    auto owner = readModelIr(assets_, kFlashPostXml, pins[layer], flashWeightSpans(kFlashPostWeights));
+    if (const auto* hit = retainedOwner(layer)) {
+      ++cacheHits_;
+      stage_->bind(*hit);
+      ++uploads_;
+      return;
+    }
+    ModelOwnedIr owner = [&] {
+      try {
+        return readModelIr(assets_, kFlashPostXml, pins[layer], flashWeightSpans(kFlashPostWeights));
+      } catch (const std::bad_alloc&) {
+        throw FlashOwnerAllocError{};
+      }
+    }();
+    ++diskReads_;
     stage_->bind(owner);
+    ++uploads_;
+    retainIfEnabled(layer, std::move(owner));
   }
 
   void run(const FlashPostInputs& inputs, const ov::Tensor& output) {
@@ -223,6 +270,20 @@ class FlashPostSession::Impl final {
   }
 
  private:
+  const ModelOwnedIr* retainedOwner(std::size_t layer) const noexcept {
+    if (!retainLayers_) return nullptr;
+    if (layer == 0U) return &structural_;
+    const auto& slot = extra_.at(layer - 1U);
+    return slot ? &(*slot) : nullptr;
+  }
+
+  void retainIfEnabled(std::size_t layer, ModelOwnedIr&& owner) {
+    if (!retainLayers_ || layer == 0U) return;
+    auto& slot = extra_.at(layer - 1U);
+    if (!slot.has_value()) ++cachedExtraCount_;
+    slot.emplace(std::move(owner));
+  }
+
   void cancelPrefetch() noexcept {
     prefetchedLayer_.reset();
     if (!prefetched_.valid()) return;
@@ -236,6 +297,12 @@ class FlashPostSession::Impl final {
   FlashMode mode_;
   VerifiedKernelFiles kernels_;
   ModelOwnedIr structural_;
+  std::array<std::optional<ModelOwnedIr>, kFlashExtraLayerCount> extra_;
+  std::size_t cachedExtraCount_ = 0U;
+  std::size_t cacheHits_ = 0U;
+  std::size_t diskReads_ = 1U;
+  std::size_t uploads_ = 1U;
+  bool retainLayers_ = false;
   std::unique_ptr<FlashGpuStage> stage_;
   std::optional<std::size_t> prefetchedLayer_;
   std::future<ModelOwnedIr> prefetched_;
@@ -247,7 +314,13 @@ FlashPostSession::FlashPostSession(ov::Core& core, ov::RemoteContext context,
 FlashPostSession::~FlashPostSession() = default;
 FlashPostSession::FlashPostSession(FlashPostSession&&) noexcept = default;
 FlashPostSession& FlashPostSession::operator=(FlashPostSession&&) noexcept = default;
-void FlashPostSession::prefetchLayer(std::size_t layer) { impl_->prefetchLayer(layer); }
+void FlashPostSession::setLayerRetention(bool retain) noexcept { impl_->setLayerRetention(retain); }
+void FlashPostSession::clearLayerCache() noexcept { impl_->clearLayerCache(); }
+std::size_t FlashPostSession::cachedExtraLayerCount() const noexcept { return impl_->cachedExtraLayerCount(); }
+std::size_t FlashPostSession::cacheHits() const noexcept { return impl_->cacheHits(); }
+std::size_t FlashPostSession::diskReads() const noexcept { return impl_->diskReads(); }
+std::size_t FlashPostSession::uploads() const noexcept { return impl_->uploads(); }
+bool FlashPostSession::prefetchLayer(std::size_t layer) { return impl_->prefetchLayer(layer); }
 void FlashPostSession::bindLayer(std::size_t layer) { impl_->bindLayer(layer); }
 void FlashPostSession::run(const FlashPostInputs& inputs, const ov::Tensor& output) {
   impl_->run(inputs, output);

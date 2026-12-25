@@ -11,6 +11,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,9 @@ bool flashUsesPackedKv(ov::Core& core, const ov::RemoteContext& context);
 
 // The build number alone cannot distinguish the stock ABI-compatible plugin.
 void validateFlashCacheRuntime(const std::filesystem::path& library);
+
+// Accept the exact pinned 2026.5.1 build with or without the official release branch suffix.
+bool isQualifiedFlashOpenVinoBuild(std::string_view buildNumber);
 
 namespace detail {
 // CPU-testable executable identity: attributes, constants, kernels and policy.

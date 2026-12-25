@@ -35,9 +35,10 @@ vi.mock('./export-encoder', async (importOriginal) => {
   return { ...actual, exportEncoders: mocks.exportEncoders, softwareEncoder: mocks.softwareEncoder }
 })
 vi.mock('./face-detection-cache', () => ({ prepareFaceDetectionCache: mocks.prepareFaceDetectionCache }))
-vi.mock('./face-export', () => ({
+vi.mock('./face-export', async (importOriginal) => ({
   decoderCommand: mocks.decoderCommand,
   faceEffectRows: mocks.faceEffectRows,
+  rawRgbVideoEncoder: (await importOriginal<typeof import('./face-export')>()).rawRgbVideoEncoder,
   rawVideoEncoderCommand: mocks.rawVideoEncoderCommand
 }))
 vi.mock('electron', () => ({ BrowserWindow: { getAllWindows: () => [] } }))
@@ -112,7 +113,7 @@ async function runExport(overrides: Partial<ExportRequest> = {}, context?: Upsca
   const resolvedRequest = { ...request, ...overrides }
   await encodeWithUpscale(
     resolvedRequest, ['-i', '/input.mp4'], filter, '/tmp/upscale-work', '/tmp/output.mp4', 3, 'upscale-test-job',
-    context ?? { plan: upscalePlan(resolvedRequest.canvas, resolvedRequest.upscale?.mode, resolvedRequest.focusZooms, resolvedRequest), pack: upscalePack }
+    context ?? { plan: upscalePlan(resolvedRequest.canvas, resolvedRequest.upscale?.mode, resolvedRequest.focusZooms, resolvedRequest, resolvedRequest.upscale?.scope), pack: upscalePack }
   )
 }
 

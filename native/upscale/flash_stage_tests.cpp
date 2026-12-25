@@ -116,5 +116,11 @@ int main(int argc, char** argv) {
   auto extra = ports;
   extra.emplace("weight__missing", std::make_pair(ov::element::bf16, ov::Shape{1}));
   rejects([&] { validateFlashStageWeights(extra, {valid}); });
+  assert(isQualifiedFlashOpenVinoBuild(ov::get_openvino_version().buildNumber));
+  assert(isQualifiedFlashOpenVinoBuild("2026.5.1-23908-ab249a03430"));
+  assert(isQualifiedFlashOpenVinoBuild("2026.5.1-23908-ab249a03430-releases/2026/5.1"));
+  assert(!isQualifiedFlashOpenVinoBuild("2026.5.0-23457-7d81aad55a5"));
+  assert(!isQualifiedFlashOpenVinoBuild("2026.5.1-23908-ab249a03430-untrusted"));
+  assert(!isQualifiedFlashOpenVinoBuild(""));
   std::cout << "flash_stage_binding_validation=pass device_calls=0 compile_calls=0 infer_calls=0\n";
 }

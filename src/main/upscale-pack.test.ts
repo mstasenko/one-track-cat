@@ -159,7 +159,7 @@ describe('FlashVSR+ Upscale pack discovery', () => {
   it('keeps RIFE-only checks independent of model sources', async () => {
     const pack = await createPack(directory)
     const worker = vi.fn<UpscalePackWorker>()
-    expect(await upscalePackStatus({ directory: pack, spatial: false, mode: 'base', worker })).toEqual({ available: true, message: '' })
+    expect(await upscalePackStatus({ directory: pack, spatial: false, mode: 'base', worker })).toEqual({ available: true, message: '', nativeResolution: false })
     expect((await requireUpscalePack({ directory: pack, spatial: false, mode: 'base', worker })).mode).toBe('base')
     await downloadUpscaleModel({ directory: pack, spatial: false, mode: 'base', worker })
     expect(worker).not.toHaveBeenCalled()

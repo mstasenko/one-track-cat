@@ -301,6 +301,11 @@ void validateFlashCacheRuntime(const std::filesystem::path& library) {
 #endif
 }
 
+bool isQualifiedFlashOpenVinoBuild(std::string_view buildNumber) {
+  return buildNumber == "2026.5.1-23908-ab249a03430" ||
+         buildNumber == "2026.5.1-23908-ab249a03430-releases/2026/5.1";
+}
+
 bool flashUsesPackedKv(ov::Core& core, const ov::RemoteContext& context) {
   // The qualified Gen12 path lacks the Xe2 2D-block load used by attention.
   // Share this packing policy across attention/cross-attention, rather than
@@ -397,8 +402,8 @@ FlashGpuStage::FlashGpuStage(ov::Core& core, ov::RemoteContext context,
   require(device.rfind("GPU.", 0) == 0 && device.size() > 4 &&
               std::all_of(device.begin() + 4, device.end(), [](char c) { return c >= '0' && c <= '9'; }),
           "an explicitly resolved GPU context is required");
-  require(std::string(ov::get_openvino_version().buildNumber) ==
-              "2026.5.1-23908-ab249a03430", "unqualified OpenVINO build");
+  require(isQualifiedFlashOpenVinoBuild(ov::get_openvino_version().buildNumber),
+          "unqualified OpenVINO build");
 #if OTC_FLASH_EXECUTABLE_CACHE
   requireCacheRuntime();
 #endif

@@ -1,7 +1,11 @@
 #include "flash_pre_session.hpp"
 
 #include "flash-assets/flash_pre_assets.hpp"
+#include "flash_host_memory.hpp"
 #include "flash_pre_model.hpp"
+
+#include <array>
+#include <optional>
 
 namespace otc::upscale {
 namespace {
@@ -30,13 +34,44 @@ class FlashPreSession::Impl final {
     stage_->bind(structural_);
   }
 
+  void setLayerRetention(bool retain) noexcept { retainLayers_ = retain; }
+
+  void clearLayerCache() noexcept {
+    retainLayers_ = false;
+    for (auto& slot : extra_) slot.reset();
+    cachedExtraCount_ = 0U;
+  }
+
+  std::size_t cachedExtraLayerCount() const noexcept { return cachedExtraCount_; }
+  std::size_t cacheHits() const noexcept { return cacheHits_; }
+  std::size_t diskReads() const noexcept { return diskReads_; }
+  std::size_t uploads() const noexcept { return uploads_; }
+
   void bindLayer(std::size_t layer) {
     stage_->invalidate();
     const auto& pins = layerPins(mode_);
     if (layer >= pins.size()) throw std::out_of_range("FlashVSR+ layer index is outside [0,30)");
-    // The initial owner backs IR Constants; later owners retire after upload.
-    auto owner = readModelIr(assets_, kFlashPreXml, pins[layer], flashWeightSpans(kFlashPreWeights));
+    if (const auto* hit = retainedOwner(layer)) {
+      ++cacheHits_;
+      stage_->bind(*hit);
+      ++uploads_;
+      return;
+    }
+    ModelOwnedIr owner = [&] {
+      try {
+        return readModelIr(assets_, kFlashPreXml, pins[layer], flashWeightSpans(kFlashPreWeights));
+      } catch (const std::bad_alloc&) {
+        throw FlashOwnerAllocError{};
+      }
+    }();
+    ++diskReads_;
     stage_->bind(owner);
+    ++uploads_;
+    if (retainLayers_ && layer != 0U) {
+      auto& slot = extra_.at(layer - 1U);
+      if (!slot.has_value()) ++cachedExtraCount_;
+      slot.emplace(std::move(owner));
+    }
   }
 
   void run(const FlashPreInputs& in, const FlashPreOutputs& out) {
@@ -50,9 +85,22 @@ class FlashPreSession::Impl final {
   void suspend() noexcept { stage_->suspend(); }
 
  private:
+  const ModelOwnedIr* retainedOwner(std::size_t layer) const noexcept {
+    if (!retainLayers_) return nullptr;
+    if (layer == 0U) return &structural_;
+    const auto& slot = extra_.at(layer - 1U);
+    return slot ? &(*slot) : nullptr;
+  }
+
   std::filesystem::path assets_;
   FlashMode mode_;
   ModelOwnedIr structural_;
+  std::array<std::optional<ModelOwnedIr>, kFlashExtraLayerCount> extra_;
+  std::size_t cachedExtraCount_ = 0U;
+  std::size_t cacheHits_ = 0U;
+  std::size_t diskReads_ = 1U;
+  std::size_t uploads_ = 1U;
+  bool retainLayers_ = false;
   std::unique_ptr<FlashGpuStage> stage_;
 };
 
@@ -62,6 +110,12 @@ FlashPreSession::FlashPreSession(ov::Core& core, ov::RemoteContext context,
 FlashPreSession::~FlashPreSession() = default;
 FlashPreSession::FlashPreSession(FlashPreSession&&) noexcept = default;
 FlashPreSession& FlashPreSession::operator=(FlashPreSession&&) noexcept = default;
+void FlashPreSession::setLayerRetention(bool retain) noexcept { impl_->setLayerRetention(retain); }
+void FlashPreSession::clearLayerCache() noexcept { impl_->clearLayerCache(); }
+std::size_t FlashPreSession::cachedExtraLayerCount() const noexcept { return impl_->cachedExtraLayerCount(); }
+std::size_t FlashPreSession::cacheHits() const noexcept { return impl_->cacheHits(); }
+std::size_t FlashPreSession::diskReads() const noexcept { return impl_->diskReads(); }
+std::size_t FlashPreSession::uploads() const noexcept { return impl_->uploads(); }
 void FlashPreSession::bindLayer(std::size_t layer) { impl_->bindLayer(layer); }
 void FlashPreSession::run(const FlashPreInputs& inputs, const FlashPreOutputs& outputs) {
   impl_->run(inputs, outputs);

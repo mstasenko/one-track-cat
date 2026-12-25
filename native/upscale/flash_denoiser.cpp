@@ -6,6 +6,7 @@
 #include "flash_edges_session.hpp"
 #include "flash_geometry.hpp"
 #include "flash_history.hpp"
+#include "flash_host_memory.hpp"
 #include "flash_mask.hpp"
 #include "flash_post_session.hpp"
 #include "flash_pre_session.hpp"
@@ -16,9 +17,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <future>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <optional>
@@ -29,11 +33,23 @@ namespace otc::upscale {
 namespace {
 
 constexpr std::size_t kLayers = 30U, kHeads = 12U, kHeadDim = 128U;
-const ov::Shape kLatent{1U, 16U, 4U, 272U, 480U};
-const ov::Shape kTokens{1U, 130560U, 1536U};
 const ov::Shape kRows{1U, 4096U, 1536U};
 const ov::Shape kPooled{12U, 32U, 128U};
 const ov::Shape kRopeSlab{1U, 4096U, 1U, 64U};
+
+FlashGeometry canonicalGeometry(const FlashGeometry& geometry) {
+  const auto canonical = makeFlashGeometry(geometry.visibleHeight, geometry.visibleWidth);
+  if (geometry.workingHeight != canonical.workingHeight ||
+      geometry.workingWidth != canonical.workingWidth ||
+      geometry.tokenHeight != canonical.tokenHeight ||
+      geometry.tokenWidth != canonical.tokenWidth ||
+      geometry.latentHeight != canonical.latentHeight ||
+      geometry.latentWidth != canonical.latentWidth ||
+      geometry.spatialTokens != canonical.spatialTokens ||
+      geometry.spatialWindows != canonical.spatialWindows)
+    throw std::invalid_argument("FlashVSR+ denoiser: geometry is not canonical");
+  return canonical;
+}
 
 void require(bool value, const char* message) {
   if (!value) throw std::runtime_error(std::string("FlashVSR+ denoiser: ") + message);
@@ -92,10 +108,13 @@ void checkRoom(ov::Core& core, const ov::RemoteContext& context) {
 class FlashDenoiserSession::Impl final {
  public:
   Impl(ov::Core& core, ov::RemoteContext context, const std::filesystem::path& assets,
-       const std::filesystem::path& scratch, FlashMode mode, std::size_t sourceFrames)
+       const std::filesystem::path& scratch, FlashMode mode, FlashGeometry geometry,
+       std::size_t sourceFrames)
       : plan_(sourceFrames), mode_(mode), scratch_(scratch), assets_(assets), core_(core),
-        geometry_(makeFlashGeometry(2160U, 3840U)),
+        geometry_(canonicalGeometry(geometry)),
         tokenGeometry_(makeFlashTokenGeometry(4U, geometry_.tokenHeight, geometry_.tokenWidth)),
+        latentShape_{1U, 16U, 4U, geometry_.latentHeight, geometry_.latentWidth},
+        tokensShape_{1U, 4U * geometry_.spatialTokens, 1536U},
         context_(std::move(context)) {
     // Validate the policy before any model or device work.
     (void)flashHistoryPolicy(mode_, 0U);
@@ -117,8 +136,10 @@ class FlashDenoiserSession::Impl final {
     // POST registers the shared custom-operation ABI before attention compiles.
     post_ = std::make_unique<FlashPostSession>(core, context_, assets, mode_);
     pre_ = std::make_unique<FlashPreSession>(core, context_, assets, mode_);
-    prefix_ = std::make_unique<FlashEdgesSession>(core, context_, assets, mode_, FlashEdgesRole::prefix);
-    suffix_ = std::make_unique<FlashEdgesSession>(core, context_, assets, mode_, FlashEdgesRole::suffix);
+    prefix_ = std::make_unique<FlashEdgesSession>(core, context_, assets, mode_,
+                                                  FlashEdgesRole::prefix, geometry_);
+    suffix_ = std::make_unique<FlashEdgesSession>(core, context_, assets, mode_,
+                                                  FlashEdgesRole::suffix, geometry_);
     t_ = allocate({1U, 1U, 1536U});
     tMod_ = allocate({1U, 6U, 1536U});
     const auto fixed = readBf16Asset(assets, kFlashFixedAssets.at(mode_ == FlashMode::turbo ? 0U : 1U).bin);
@@ -130,12 +151,27 @@ class FlashDenoiserSession::Impl final {
   std::vector<std::uint16_t> run(FlashBf16ConstBuffer noise, FlashBf16ConstBuffer condition,
                                 const Progress& progress) {
     require(!failed_ && call_ < plan_.callCount(), "stream is failed or complete");
-    require(noise.data && noise.words == ov::shape_size(kLatent) &&
-                condition.data && condition.words == ov::shape_size(kTokens), "call input extent differs");
+    require(noise.data && noise.words == ov::shape_size(latentShape_) &&
+                condition.data && condition.words == ov::shape_size(tokensShape_),
+            "call input extent differs");
     validateFlashBf16Output(noise.data, noise.words);
     validateFlashBf16Output(condition.data, condition.words);
     try {
+      const bool statsEnabled = statsEnabled_;
+      const auto callStart = std::chrono::steady_clock::now();
+      double preMs = 0.0, postMs = 0.0, maskMs = 0.0, attnMs = 0.0;
+      if (cachePolicyInitialized_) recheckCachePolicy();
       prepareCallScratch();
+      if (!cachePolicyInitialized_) {
+        // B3: skip headroom probing completely on single-call clips.
+        cachePolicy_ = plan_.callCount() <= 1U
+            ? FlashLayerCachePolicy{FlashLayerCacheTier::none}
+            : FlashLayerCachePolicy::chooseInitial(plan_.callCount(), probeHostMemoryHeadroomBytes());
+        applyCachePolicy();
+        cachePolicyInitialized_ = true;
+      } else {
+        recheckCachePolicy();
+      }
       const auto call = plan_.call(call_);
       const auto tick = [&](std::size_t layer, double fraction) {
         if (progress)
@@ -162,9 +198,13 @@ class FlashDenoiserSession::Impl final {
       } prefetchGuard{historyPrefetch};
       for (std::size_t layer = 0U; layer < kLayers; ++layer) {
         tick(layer, 0.0);
-        pre_->bindLayer(layer);
+        if (layer != 0U) recheckCachePolicy();
+        const auto preStart = statsEnabled ? std::chrono::steady_clock::now() : callStart;
+        bindPreWithRetry(layer);
+        if (statsEnabled)
+          preMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - preStart).count();
         // Overlap POST layer read + SHA-256 verification with PRE and attention.
-        post_->prefetchLayer(layer);
+        if (!post_->prefetchLayer(layer)) dropOptionalLayerCaches();
         const auto policy = flashHistoryPolicy(mode_, layer);
         auto& history = histories_.at(layer);
         require(history || call.last, "missing active layer history");
@@ -215,15 +255,30 @@ class FlashDenoiserSession::Impl final {
         const auto attentionProgress = [&](auto done, auto total) {
           tick(layer, 0.25 + 0.5 * static_cast<double>(done) / static_cast<double>(total));
         };
-        if (const auto direct = tryPrepareFlashDirectIds(qHost_.data(), kHeads, windows,
-                                                         merged.data(), kHeads, keys, config)) {
+        const auto maskStart = statsEnabled ? std::chrono::steady_clock::now() : callStart;
+        const auto direct = tryPrepareFlashDirectIds(qHost_.data(), kHeads, windows,
+                                                     merged.data(), kHeads, keys, config);
+        if (direct) {
+          if (statsEnabled)
+            maskMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - maskStart).count();
+          const auto attnStart = statsEnabled ? std::chrono::steady_clock::now() : callStart;
           attention_->inferDirect(*direct, attentionProgress);
+          if (statsEnabled)
+            attnMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attnStart).count();
         } else {
           auto mask = buildFlashMaskLayout(qHost_.data(), kHeads, windows,
                                            merged.data(), kHeads, keys, config);
+          if (statsEnabled)
+            maskMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - maskStart).count();
+          const auto attnStart = statsEnabled ? std::chrono::steady_clock::now() : callStart;
           attention_->infer(mask.blockMask, attentionProgress);
+          if (statsEnabled)
+            attnMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attnStart).count();
         }
-        post_->bindLayer(layer);
+        const auto postStart = statsEnabled ? std::chrono::steady_clock::now() : callStart;
+        bindPostWithRetry(layer);
+        if (statsEnabled)
+          postMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - postStart).count();
         // Bounded 1-slot prefault/validation of the next layer's K/V history during POST.
         joinHistoryPrefetch();
         prefetchedLayer.reset();
@@ -251,6 +306,10 @@ class FlashDenoiserSession::Impl final {
         }
         tick(layer, 1.0);
       }
+      // H3: release optional layer caches immediately after the final call's
+      // denoising loop (before suffix/decode), or recheck pressure on earlier calls.
+      if (call.last) dropOptionalLayerCaches();
+      else recheckCachePolicy();
       tokens_->read({canonicalHost_.data(), canonicalHost_.size()});
       upload(canonical_, canonicalHost_.data());
       suffix_->run(FlashEdgesSuffixInputs{canonical_, tOut_}, FlashEdgesSuffixOutputs{predicted_});
@@ -260,9 +319,25 @@ class FlashDenoiserSession::Impl final {
       for (std::size_t i = 0U; i < result.size(); ++i)
         result[i] = rounded(decode(noise.data[i]) - decode(result[i]));
       ++call_;
+      if (statsEnabled) {
+        const double totalMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - callStart).count();
+        std::cerr << "otc-upscale: flash-stats call=" << call_ << '/' << plan_.callCount()
+                  << " S=" << geometry_.spatialWindows
+                  << " tier=" << static_cast<int>(cachePolicy_.tier)
+                  << " pre=" << pre_->cacheHits() << '/' << pre_->diskReads() << '/' << pre_->uploads()
+                  << " post=" << post_->cacheHits() << '/' << post_->diskReads() << '/' << post_->uploads()
+                  << " pre_ms=" << preMs << " post_ms=" << postMs
+                  << " mask_ms=" << maskMs << " attn_ms=" << attnMs
+                  << " total_ms=" << totalMs << '\n';
+      }
       if (progress) progress(static_cast<double>(call_) / static_cast<double>(plan_.callCount()));
       return result;
     } catch (...) { failed_ = true; throw; }
+  }
+
+  void checkMemoryPressure() noexcept {
+    if (cachePolicyInitialized_) recheckCachePolicy();
   }
 
   void suspend() noexcept {
@@ -280,19 +355,79 @@ class FlashDenoiserSession::Impl final {
     decltype(canonicalHost_)().swap(canonicalHost_);
     decltype(qHost_)().swap(qHost_);
     decltype(kHost_)().swap(kHost_);
+    if (cachePolicyInitialized_) recheckCachePolicy();
   }
 
  private:
   ov::Tensor allocate(const ov::Shape& shape) { return flashDeviceTensor(context_, ov::element::bf16, shape); }
+
+  void applyCachePolicy() noexcept {
+    pre_->setLayerRetention(cachePolicy_.retainPre());
+    if (!cachePolicy_.retainPre()) pre_->clearLayerCache();
+    post_->setLayerRetention(cachePolicy_.retainPost());
+    if (!cachePolicy_.retainPost()) post_->clearLayerCache();
+  }
+
+  void recheckCachePolicy() noexcept {
+    if (cachePolicy_.tier == FlashLayerCacheTier::none) return;
+    const auto preExtras = pre_->cachedExtraLayerCount();
+    const auto postExtras = post_->cachedExtraLayerCount();
+    const auto headroom = probeHostMemoryHeadroomBytes();
+    if (headroom == 0U) {
+      dropOptionalLayerCaches();
+      return;
+    }
+    if (cachePolicy_.exceedsBothBudget(headroom, preExtras, postExtras)) {
+      // M1: evict POST first, then re-probe before deciding whether PRE fits.
+      cachePolicy_.tier = FlashLayerCacheTier::preOnly;
+      post_->clearLayerCache();
+      const auto afterPost = probeHostMemoryHeadroomBytes();
+      if (cachePolicy_.exceedsPreBudget(afterPost, preExtras)) {
+        cachePolicy_.tier = FlashLayerCacheTier::none;
+        pre_->clearLayerCache();
+      }
+      return;
+    }
+    if (cachePolicy_.exceedsPreBudget(headroom, preExtras)) {
+      cachePolicy_.tier = FlashLayerCacheTier::none;
+      pre_->clearLayerCache();
+    }
+  }
+
+  void dropOptionalLayerCaches() noexcept {
+    cachePolicy_.tier = FlashLayerCacheTier::none;
+    post_->clearLayerCache();
+    pre_->clearLayerCache();
+  }
+
+  void bindPreWithRetry(std::size_t layer) {
+    try {
+      pre_->bindLayer(layer);
+    } catch (const FlashOwnerAllocError&) {
+      if (cachePolicy_.tier == FlashLayerCacheTier::none) throw;
+      dropOptionalLayerCaches();
+      pre_->bindLayer(layer);
+    }
+  }
+
+  void bindPostWithRetry(std::size_t layer) {
+    try {
+      post_->bindLayer(layer);
+    } catch (const FlashOwnerAllocError&) {
+      if (cachePolicy_.tier == FlashLayerCacheTier::none) throw;
+      dropOptionalLayerCaches();
+      post_->bindLayer(layer);
+    }
+  }
 
   void prepareCallScratch() {
     if (attention_) return;
     checkRoom(core_, context_);
     attention_ = std::make_unique<FlashAttentionSession>(core_, context_, assets_, geometry_.spatialWindows);
     tokens_ = std::make_unique<FlashTokenSession>(context_, tokenGeometry_);
-    noise_ = allocate(kLatent);
-    predicted_ = allocate(kLatent);
-    canonical_ = allocate(kTokens); // Prefix output / final suffix input.
+    noise_ = allocate(latentShape_);
+    predicted_ = allocate(latentShape_);
+    canonical_ = allocate(tokensShape_); // Prefix output / final suffix input.
     tOut_ = allocate({1U, 1U, 1536U});
     tModOut_ = allocate({1U, 6U, 1536U});
     embedding_ = allocate({1U, 256U});
@@ -303,7 +438,7 @@ class FlashDenoiserSession::Impl final {
     qPooled_ = flashDeviceTensor(context_, ov::element::f32, kPooled);
     kPooled_ = flashDeviceTensor(context_, ov::element::f32, kPooled);
     postOutput_ = allocate(kRows);
-    canonicalHost_.resize(ov::shape_size(kTokens));
+    canonicalHost_.resize(ov::shape_size(tokensShape_));
     const auto windows = tokenGeometry_.windowCount();
     qHost_.resize(kHeads * windows * kHeadDim);
     kHost_.resize(qHost_.size());
@@ -367,6 +502,7 @@ class FlashDenoiserSession::Impl final {
   ov::Core core_;
   FlashGeometry geometry_;
   FlashTokenGeometry tokenGeometry_;
+  ov::Shape latentShape_, tokensShape_;
   ov::RemoteContext context_;
   std::array<std::pair<ov::Tensor, ov::Tensor>, kLayers> cross_;
   std::unique_ptr<FlashPostSession> post_;
@@ -382,18 +518,26 @@ class FlashDenoiserSession::Impl final {
   std::vector<std::vector<std::size_t>> indices_;
   std::vector<std::pair<ov::Tensor, ov::Tensor>> rope_;
   std::size_t call_ = 0U;
+  FlashLayerCachePolicy cachePolicy_{};
+  bool cachePolicyInitialized_ = false;
+  const bool statsEnabled_ = [] {
+    const char* env = std::getenv("OTC_FLASH_STATS");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+  }();
   bool failed_ = false;
 };
 
 FlashDenoiserSession::FlashDenoiserSession(ov::Core& core, ov::RemoteContext context,
     const std::filesystem::path& assets, const std::filesystem::path& scratch,
-    FlashMode mode, std::size_t sourceFrames)
-    : impl_(std::make_unique<Impl>(core, std::move(context), assets, scratch, mode, sourceFrames)) {}
+    FlashMode mode, FlashGeometry geometry, std::size_t sourceFrames)
+    : impl_(std::make_unique<Impl>(core, std::move(context), assets, scratch, mode,
+                                   geometry, sourceFrames)) {}
 FlashDenoiserSession::~FlashDenoiserSession() = default;
 FlashDenoiserSession::FlashDenoiserSession(FlashDenoiserSession&&) noexcept = default;
 FlashDenoiserSession& FlashDenoiserSession::operator=(FlashDenoiserSession&&) noexcept = default;
 std::vector<std::uint16_t> FlashDenoiserSession::run(FlashBf16ConstBuffer noise,
     FlashBf16ConstBuffer condition, const Progress& progress) { return impl_->run(noise, condition, progress); }
+void FlashDenoiserSession::checkMemoryPressure() noexcept { impl_->checkMemoryPressure(); }
 void FlashDenoiserSession::suspend() noexcept { impl_->suspend(); }
 
 } // namespace otc::upscale

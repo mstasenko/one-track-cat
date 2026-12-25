@@ -4,9 +4,20 @@
 
 #include <openvino/openvino.hpp>
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace otc::upscale {
+
+struct FlashConstantEdit final {
+  const char* friendlyName = nullptr;
+  const char* consumerType = nullptr;
+  std::size_t consumerInputIndex = 0U;
+  std::vector<std::int64_t> expected;
+  std::vector<std::int64_t> target;
+};
 
 // Shared fixed hygiene for the stateless external-weight graphs. Raw F16
 // storage is confined to the registered bit-preserving attention transport;
@@ -16,6 +27,17 @@ namespace otc::upscale {
 void validateFlashStructuralModel(const ov::Model& model,
                                   const FlashPorts& expectedInputs,
                                   const FlashPorts& expectedOutputs);
+
+// Specialize one fresh authenticated spatial graph in memory after validating
+// its complete original contract and every exact named i64 Constant site.
+// Identical source/target contracts return untouched; any drift throws before
+// mutating the model.
+void applyFlashSpatialEdits(ov::Model& model,
+                            const FlashPorts& expectedSourceInputs,
+                            const FlashPorts& expectedSourceOutputs,
+                            const FlashPorts& targetInputs,
+                            const FlashPorts& targetOutputs,
+                            const std::vector<FlashConstantEdit>& edits);
 
 // Check completed BF16 output roots in a separate, weight-free request. The
 // data model is never mutated: an inline predicate fanout prevents the pinned

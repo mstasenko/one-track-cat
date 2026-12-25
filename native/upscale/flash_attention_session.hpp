@@ -26,7 +26,7 @@ class FlashAttentionSession final {
  public:
   FlashAttentionSession(ov::Core& core, ov::RemoteContext context,
                         const std::filesystem::path& assets,
-                        std::size_t spatialWindows = 510U);
+                        std::size_t spatialWindows);
   ~FlashAttentionSession();
   FlashAttentionSession(FlashAttentionSession&&) noexcept;
   FlashAttentionSession& operator=(FlashAttentionSession&&) noexcept;

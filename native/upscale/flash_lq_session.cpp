@@ -10,8 +10,19 @@
 namespace otc::upscale {
 namespace {
 
-constexpr std::size_t kHeight = 2176;
-constexpr std::size_t kWidth = 3840;
+FlashGeometry canonicalGeometry(const FlashGeometry& geometry) {
+  const auto canonical = makeFlashGeometry(geometry.visibleHeight, geometry.visibleWidth);
+  if (geometry.workingHeight != canonical.workingHeight ||
+      geometry.workingWidth != canonical.workingWidth ||
+      geometry.tokenHeight != canonical.tokenHeight ||
+      geometry.tokenWidth != canonical.tokenWidth ||
+      geometry.latentHeight != canonical.latentHeight ||
+      geometry.latentWidth != canonical.latentWidth ||
+      geometry.spatialTokens != canonical.spatialTokens ||
+      geometry.spatialWindows != canonical.spatialWindows)
+    throw std::invalid_argument("FlashVSR+ LQ: geometry is not canonical");
+  return canonical;
+}
 
 const std::array<ModelAssetPin, 3>& modeBins(FlashMode mode) {
   switch (mode) {
@@ -31,11 +42,12 @@ struct ProjectionStage final {
   ProjectionStage(ov::Core& core, const ov::RemoteContext& context,
                   const std::filesystem::path& assets,
                   const ModelAssetPin& xmlPin, const ModelAssetPin& binPin,
-                  const Bindings& bindings, FlashLqRole role)
+                  const Bindings& bindings, FlashLqRole role,
+                  const FlashGeometry& geometry)
       : owner(readModelIr(assets, xmlPin, binPin, flashWeightSpans(bindings))) {
     const ov::Tensor bin(ov::element::u8, {owner.binBytes()}, owner.binData());
     auto model = core.read_model(owner.xml(), bin);
-    validateFlashLqModel(*model, role, kHeight, kWidth);
+    prepareFlashLqModel(*model, role, geometry);
     gpu = std::make_unique<FlashGpuStage>(core, context, model,
         flashStageWeights(bindings), FlashPrecision::pluginDefault, std::string{},
         std::vector<std::string>{}, FlashOutputCheck::bf16);
@@ -48,14 +60,18 @@ struct ProjectionStage final {
 class FlashLqSession::Impl final {
  public:
   Impl(ov::Core& core, ov::RemoteContext context,
-       const std::filesystem::path& assets, FlashMode mode)
-      : core_(core), context_(std::move(context)), assets_(assets), mode_(mode) {
+       const std::filesystem::path& assets, FlashMode mode,
+       FlashGeometry geometry)
+      : core_(core), context_(std::move(context)), assets_(assets), mode_(mode),
+        geometry_(canonicalGeometry(geometry)) {
     const auto& bins = modeBins(mode);
     startup_ = std::make_unique<ProjectionStage>(core, context_, assets,
-        kFlashLqStartupXml, bins[0], kFlashLqStartupWeights, FlashLqRole::startup);
+        kFlashLqStartupXml, bins[0], kFlashLqStartupWeights, FlashLqRole::startup, geometry_);
     for (std::size_t i = 0; i < cache1_.size(); ++i) {
-      cache1_[i] = flashDeviceTensor(context_, ov::element::bf16, {1, 768, 2, kHeight / 16, kWidth / 16});
-      cache2_[i] = flashDeviceTensor(context_, ov::element::bf16, {1, 2048, 2, kHeight / 16, kWidth / 16});
+      cache1_[i] = flashDeviceTensor(context_, ov::element::bf16,
+          {1, 768, 2, geometry_.tokenHeight, geometry_.tokenWidth});
+      cache2_[i] = flashDeviceTensor(context_, ov::element::bf16,
+          {1, 2048, 2, geometry_.tokenHeight, geometry_.tokenWidth});
     }
   }
 
@@ -68,9 +84,9 @@ class FlashLqSession::Impl final {
       startup_.reset();
       const auto& bins = modeBins(mode_);
       prefix_ = std::make_unique<ProjectionStage>(core_, context_, assets_,
-          kFlashLqPrefixXml, bins[1], kFlashLqPrefixWeights, FlashLqRole::prefix);
+          kFlashLqPrefixXml, bins[1], kFlashLqPrefixWeights, FlashLqRole::prefix, geometry_);
       suffix_ = std::make_unique<ProjectionStage>(core_, context_, assets_,
-          kFlashLqSuffixXml, bins[2], kFlashLqSuffixWeights, FlashLqRole::suffix);
+          kFlashLqSuffixXml, bins[2], kFlashLqSuffixWeights, FlashLqRole::suffix, geometry_);
       started_ = true;
     } catch (...) {
       invalidate();
@@ -112,6 +128,7 @@ class FlashLqSession::Impl final {
   ov::RemoteContext context_;
   std::filesystem::path assets_;
   FlashMode mode_;
+  FlashGeometry geometry_;
   std::array<ov::Tensor, 2> cache1_, cache2_;
   std::unique_ptr<ProjectionStage> startup_, prefix_, suffix_;
   std::size_t current_ = 0;
@@ -120,8 +137,9 @@ class FlashLqSession::Impl final {
 };
 
 FlashLqSession::FlashLqSession(ov::Core& core, ov::RemoteContext context,
-                             std::filesystem::path assets, FlashMode mode)
-    : impl_(std::make_unique<Impl>(core, std::move(context), assets, mode)) {}
+                             std::filesystem::path assets, FlashMode mode,
+                             FlashGeometry geometry)
+    : impl_(std::make_unique<Impl>(core, std::move(context), assets, mode, geometry)) {}
 FlashLqSession::~FlashLqSession() = default;
 FlashLqSession::FlashLqSession(FlashLqSession&&) noexcept = default;
 FlashLqSession& FlashLqSession::operator=(FlashLqSession&&) noexcept = default;

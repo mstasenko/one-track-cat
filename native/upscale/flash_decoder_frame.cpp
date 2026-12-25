@@ -1,4 +1,5 @@
 #include "flash_decoder_frame.hpp"
+#include "parallel_for.hpp"
 
 #include "model_prepare_detail.hpp"
 
@@ -16,9 +17,6 @@ constexpr std::size_t kMiddleRows = kFlashDecoderFrameWorkingHeight / 2;
 constexpr std::size_t kMiddleCoreRows = kMiddleRows / kFlashDecoderFrameLanes;
 constexpr std::size_t kMiddleHaloRows = 12;
 constexpr std::size_t kTileMiddleRows = kMiddleCoreRows + 2 * kMiddleHaloRows;
-constexpr std::size_t kRawTileElements =
-    kFlashDecoderFrameChannels * kFlashDecoderFrameTileRows *
-    kFlashDecoderFrameWorkingWidth;
 
 void require(bool condition, const char* message) {
   if (!condition) throw std::invalid_argument(message);
@@ -146,18 +144,22 @@ const std::array<std::uint8_t, 1U << 16>& rgb8NormalizationLut() {
 
 const FlashDecoderFrameTile& validateTileScatter(const std::uint16_t* raw_bf16,
                                                  std::size_t raw_elements,
-                                                 std::size_t lane,
+                                                 const FlashDecoderFrameTile& tile,
+                                                 std::size_t working_height,
+                                                 std::size_t working_width,
+                                                 std::size_t compact_rows,
+                                                 std::size_t tile_raw_rows,
                                                  std::size_t visible_height,
                                                  std::size_t visible_width,
                                                  const void* destination,
                                                  std::size_t destination_elements,
                                                  std::size_t element_bytes) {
-  const auto& tile = flashDecoderFrameTile(lane);
-  require(visible_height > 0 && visible_height <= kFlashDecoderFrameWorkingHeight &&
-              visible_width > 0 && visible_width <= kFlashDecoderFrameWorkingWidth,
-          "decoder visible crop exceeds the fixed working raster");
-  require(raw_elements == kRawTileElements, "decoder raw tile element count differs");
-  // The crop bounds above cap this product at 25,067,520 elements.
+  require(visible_height > 0 && visible_height <= working_height &&
+              visible_width > 0 && visible_width <= working_width,
+          "decoder visible crop exceeds the working raster");
+  const auto expectedRaw = kFlashDecoderFrameChannels * tile_raw_rows * working_width;
+  require(raw_elements == expectedRaw, "decoder raw tile element count differs");
+  // Canonical geometry bounds this product at 25,067,520 elements.
   const auto expectedDestination = kFlashDecoderFrameChannels * visible_height * visible_width;
   require(destination_elements == expectedDestination,
           "decoder destination element count differs");
@@ -165,13 +167,10 @@ const FlashDecoderFrameTile& validateTileScatter(const std::uint16_t* raw_bf16,
           "decoder tile and destination pointers are required");
   requireDisjoint(raw_bf16, raw_elements * sizeof(*raw_bf16),
                   destination, destination_elements * element_bytes);
-  require(tile.compact_row_start + tile.compact_row_count <=
-              kFlashDecoderFrameCompactRows,
+  require(tile.compact_row_start + tile.compact_row_count <= compact_rows,
           "decoder compact tile exceeds its parent");
-  require(tile.local_frame_output_start + tile.core_rows <=
-              kFlashDecoderFrameTileRows &&
-              tile.global_frame_start + tile.core_rows <=
-                  kFlashDecoderFrameWorkingHeight,
+  require(tile.local_frame_output_start + tile.core_rows <= tile_raw_rows &&
+              tile.global_frame_start + tile.core_rows <= working_height,
           "decoder tile core exceeds its raw or global raster");
 
   // Validate the entire raw result, including halo/discarded rows, before
@@ -182,7 +181,120 @@ const FlashDecoderFrameTile& validateTileScatter(const std::uint16_t* raw_bf16,
   return tile;
 }
 
+void scatterPlanar(const std::uint16_t* raw_bf16, const FlashDecoderFrameTile& tile,
+                   std::size_t working_width, std::size_t tile_raw_rows,
+                   std::size_t visible_height, std::size_t visible_width,
+                   float* destination) {
+  const auto& lut = normalizationLut();
+  const auto targetStop = std::min(tile.global_frame_start + tile.core_rows, visible_height);
+  if (targetStop <= tile.global_frame_start) return;
+  const auto plane = visible_height * visible_width;
+  for (std::size_t channel = 0; channel < kFlashDecoderFrameChannels; ++channel) {
+    const auto rawChannel = channel * tile_raw_rows * working_width;
+    const auto destinationChannel = channel * plane;
+    for (std::size_t globalRow = tile.global_frame_start; globalRow < targetStop; ++globalRow) {
+      const auto localRow = tile.local_frame_output_start + (globalRow - tile.global_frame_start);
+      const auto rawRow = rawChannel + localRow * working_width;
+      const auto destinationRow = destinationChannel + globalRow * visible_width;
+      for (std::size_t column = 0; column < visible_width; ++column)
+        destination[destinationRow + column] = lut[raw_bf16[rawRow + column]];
+    }
+  }
+}
+
+void scatterRgb8(const std::uint16_t* raw_bf16, const FlashDecoderFrameTile& tile,
+                 std::size_t working_width, std::size_t tile_raw_rows,
+                 std::size_t visible_height, std::size_t visible_width,
+                 std::uint8_t* destination) {
+  const auto& lut = rgb8NormalizationLut();
+  const auto targetStop = std::min(tile.global_frame_start + tile.core_rows, visible_height);
+  if (targetStop <= tile.global_frame_start) return;
+  const auto rawPlane = tile_raw_rows * working_width;
+  for (std::size_t globalRow = tile.global_frame_start; globalRow < targetStop; ++globalRow) {
+    const auto localRow = tile.local_frame_output_start + (globalRow - tile.global_frame_start);
+    const auto* rawR = raw_bf16 + localRow * working_width;
+    const auto* rawG = rawR + rawPlane;
+    const auto* rawB = rawG + rawPlane;
+    auto* dst = destination + globalRow * visible_width * kFlashDecoderFrameChannels;
+    for (std::size_t column = 0; column < visible_width; ++column) {
+      dst[column * 3U] = lut[rawR[column]];
+      dst[column * 3U + 1U] = lut[rawG[column]];
+      dst[column * 3U + 2U] = lut[rawB[column]];
+    }
+  }
+}
+
+void requireCanonicalPlan(const FlashDecoderPlan& plan) {
+  const auto expected = makeFlashDecoderPlan(plan.geometry);
+  require(plan.compactRows == expected.compactRows &&
+              plan.compactWidth == expected.compactWidth &&
+              plan.lanes == expected.lanes &&
+              plan.tileCompactRows == expected.tileCompactRows &&
+              plan.tileGrowthRows == expected.tileGrowthRows &&
+              plan.tileRawRows == expected.tileRawRows &&
+              plan.rawTileElements == expected.rawTileElements &&
+              plan.frontHistoryBytes == expected.frontHistoryBytes &&
+              plan.tileHistoryBytes == expected.tileHistoryBytes &&
+              plan.swappedTileRootCount == expected.swappedTileRootCount &&
+              plan.hostRootBytes == expected.hostRootBytes &&
+              plan.deviceRootBytes == expected.deviceRootBytes &&
+              plan.tiles == expected.tiles,
+          "decoder plan is not canonical");
+}
+
 }  // namespace
+
+const FlashDecoderFrameTile& FlashDecoderPlan::tile(std::size_t lane) const {
+  if (lane >= tiles.size())
+    throw std::out_of_range("decoder frame lane is outside the plan");
+  return tiles[lane];
+}
+
+FlashDecoderPlan makeFlashDecoderPlan(const FlashGeometry& geometry) {
+  const auto g = makeFlashGeometry(geometry.visibleHeight, geometry.visibleWidth);
+  require(geometry.workingHeight == g.workingHeight &&
+              geometry.workingWidth == g.workingWidth &&
+              geometry.tokenHeight == g.tokenHeight &&
+              geometry.tokenWidth == g.tokenWidth &&
+              geometry.latentHeight == g.latentHeight &&
+              geometry.latentWidth == g.latentWidth &&
+              geometry.spatialTokens == g.spatialTokens &&
+              geometry.spatialWindows == g.spatialWindows,
+          "decoder geometry is not canonical");
+  FlashDecoderPlan plan;
+  plan.geometry = g;
+  plan.compactRows = g.workingHeight / 4U;
+  plan.compactWidth = g.workingWidth / 4U;
+  plan.lanes = (plan.compactRows + 33U) / 34U;
+  plan.tileCompactRows = std::min(plan.compactRows,
+                                  (plan.compactRows + plan.lanes - 1U) / plan.lanes + 12U);
+  plan.tileGrowthRows = 2U * plan.tileCompactRows;
+  plan.tileRawRows = 4U * plan.tileCompactRows;
+  plan.rawTileElements = kFlashDecoderFrameChannels * plan.tileRawRows * g.workingWidth;
+  plan.tiles.reserve(plan.lanes);
+  for (std::size_t lane = 0U; lane < plan.lanes; ++lane) {
+    const auto a = (lane * plan.compactRows) / plan.lanes;
+    const auto b = ((lane + 1U) * plan.compactRows) / plan.lanes;
+    const auto s = std::min(a > 6U ? a - 6U : 0U, plan.compactRows - plan.tileCompactRows);
+    plan.tiles.push_back({s, plan.tileCompactRows, 4U * (a - s), 4U * a, 4U * (b - a)});
+  }
+  const auto h8 = static_cast<std::uint64_t>(g.workingHeight / 8U);
+  const auto w8 = static_cast<std::uint64_t>(g.workingWidth / 8U);
+  const auto h4 = static_cast<std::uint64_t>(plan.compactRows);
+  const auto w4 = static_cast<std::uint64_t>(plan.compactWidth);
+  const auto w2 = static_cast<std::uint64_t>(g.workingWidth / 2U);
+  const auto w = static_cast<std::uint64_t>(g.workingWidth);
+  plan.frontHistoryBytes = 3ULL * (512ULL * h8 * w8 + 256ULL * h4 * w4) * 2ULL;
+  plan.tileHistoryBytes = 128ULL * static_cast<std::uint64_t>(plan.tileGrowthRows) * w2 * 2ULL;
+  plan.swappedTileRootCount = 3ULL * static_cast<std::uint64_t>(plan.lanes) + 3ULL;
+  plan.hostRootBytes = 3ULL * plan.frontHistoryBytes + 256ULL * h4 * w4 * 2ULL;
+  plan.deviceRootBytes =
+      256ULL * static_cast<std::uint64_t>(plan.tileCompactRows) * w4 * 2ULL +
+      (plan.swappedTileRootCount + 4ULL) * plan.tileHistoryBytes +
+      3ULL * static_cast<std::uint64_t>(plan.tileRawRows) * w * 2ULL +
+      2ULL * (256ULL * 256ULL + 128ULL * 128ULL) * 2ULL;
+  return plan;
+}
 
 const FlashDecoderFrameTile& flashDecoderFrameTile(std::size_t lane) {
   if (lane >= kFlashDecoderFrameLanes)
@@ -209,15 +321,20 @@ void packFlashLqRgb(const std::array<const std::uint8_t*, 4>& rgb,
     requireDisjoint(rgb[frame], rgb_frame_bytes, packed, packed_elements * sizeof(*packed));
   }
   const auto& lut = rgbLut();
-  for (std::size_t channel = 0; channel < 3U; ++channel)
-    for (std::size_t frame = 0; frame < frame_count; ++frame)
-      for (std::size_t y = 0; y < canonical.workingHeight; ++y) {
-        const auto row = std::min(y, canonical.visibleHeight - 1U);
-        const auto* source = rgb[frame] + row * canonical.visibleWidth * 3U;
-        auto* target = packed + (channel * frame_count + frame) * plane + y * canonical.workingWidth;
-        for (std::size_t x = 0; x < canonical.workingWidth; ++x)
-          target[x] = lut[source[3U * std::min(x, canonical.visibleWidth - 1U) + channel]];
-      }
+  const auto packPlane = [&](std::size_t task) {
+    const std::size_t channel = task / frame_count;
+    const std::size_t frame = task % frame_count;
+    for (std::size_t y = 0; y < canonical.workingHeight; ++y) {
+      const auto row = std::min(y, canonical.visibleHeight - 1U);
+      const auto* source = rgb[frame] + row * canonical.visibleWidth * 3U;
+      auto* target = packed + (channel * frame_count + frame) * plane + y * canonical.workingWidth;
+      for (std::size_t x = 0; x < canonical.workingWidth; ++x)
+        target[x] = lut[source[3U * std::min(x, canonical.visibleWidth - 1U) + channel]];
+    }
+  };
+  const std::size_t taskCount = 3U * frame_count;
+  if (plane >= 262'144U && taskCount >= 3U) sharedCpuPool().parallelFor(taskCount, packPlane);
+  else for (std::size_t task = 0U; task < taskCount; ++task) packPlane(task);
 }
 
 void packFlashDecoderParentRgb(const std::array<const std::uint8_t*, 4>& rgb,
@@ -255,21 +372,26 @@ void packFlashDecoderParentRgb(const std::array<const std::uint8_t*, 4>& rgb,
             "decoder latent chunk contains non-finite BF16");
 
   const auto& lut = rgbLut();
-  for (std::size_t channel = 0; channel < 3; ++channel)
-    for (std::size_t frame = 0; frame < rgb.size(); ++frame)
-      for (std::size_t dy = 0; dy < 8; ++dy)
-        for (std::size_t dx = 0; dx < 8; ++dx) {
-          const auto packed_channel = ((channel * 4 + frame) * 8 + dy) * 8 + dx;
-          auto* target = packed + packed_channel * plane;
-          for (std::size_t y = 0; y < canonical.latentHeight; ++y) {
-            const auto row = std::min(8 * y + dy, canonical.visibleHeight - 1);
-            const auto* source = rgb[frame] + row * canonical.visibleWidth * 3;
-            for (std::size_t x = 0; x < canonical.latentWidth; ++x) {
-              const auto column = std::min(8 * x + dx, canonical.visibleWidth - 1);
-              target[y * canonical.latentWidth + x] = lut[source[3 * column + channel]];
-            }
+  const auto packPlane = [&](std::size_t task) {
+    const std::size_t channel = task / rgb.size();
+    const std::size_t frame = task % rgb.size();
+    for (std::size_t dy = 0; dy < 8; ++dy)
+      for (std::size_t dx = 0; dx < 8; ++dx) {
+        const auto packed_channel = ((channel * 4 + frame) * 8 + dy) * 8 + dx;
+        auto* target = packed + packed_channel * plane;
+        for (std::size_t y = 0; y < canonical.latentHeight; ++y) {
+          const auto row = std::min(8 * y + dy, canonical.visibleHeight - 1);
+          const auto* source = rgb[frame] + row * canonical.visibleWidth * 3;
+          for (std::size_t x = 0; x < canonical.latentWidth; ++x) {
+            const auto column = std::min(8 * x + dx, canonical.visibleWidth - 1);
+            target[y * canonical.latentWidth + x] = lut[source[3 * column + channel]];
           }
         }
+      }
+  };
+  const std::size_t taskCount = 3U * rgb.size();
+  if (plane >= 16'384U) sharedCpuPool().parallelFor(taskCount, packPlane);
+  else for (std::size_t task = 0U; task < taskCount; ++task) packPlane(task);
   for (std::size_t channel = 0; channel < 16; ++channel)
     std::copy_n(latent_chunk + (channel * 4 + inner) * plane, plane,
                 packed + (768 + channel) * plane);
@@ -282,29 +404,14 @@ void normalizeAndScatterFlashDecoderTile(const std::uint16_t* raw_bf16,
                                           std::size_t visible_width,
                                           float* destination,
                                           std::size_t destination_elements) {
-  const auto& tile = validateTileScatter(raw_bf16, raw_elements, lane,
-                                         visible_height, visible_width,
-                                         destination, destination_elements,
-                                         sizeof(*destination));
-  const auto& lut = normalizationLut();
-  const auto targetStop = std::min(tile.global_frame_start + tile.core_rows,
-                                   visible_height);
-  if (targetStop <= tile.global_frame_start) return;
-  const auto plane = visible_height * visible_width;
-  for (std::size_t channel = 0; channel < kFlashDecoderFrameChannels; ++channel) {
-    const auto rawChannel = channel * kFlashDecoderFrameTileRows *
-                            kFlashDecoderFrameWorkingWidth;
-    const auto destinationChannel = channel * plane;
-    for (std::size_t globalRow = tile.global_frame_start;
-         globalRow < targetStop; ++globalRow) {
-      const auto localRow = tile.local_frame_output_start +
-                            (globalRow - tile.global_frame_start);
-      const auto rawRow = rawChannel + localRow * kFlashDecoderFrameWorkingWidth;
-      const auto destinationRow = destinationChannel + globalRow * visible_width;
-      for (std::size_t column = 0; column < visible_width; ++column)
-        destination[destinationRow + column] = lut[raw_bf16[rawRow + column]];
-    }
-  }
+  const auto& tile = validateTileScatter(
+      raw_bf16, raw_elements, flashDecoderFrameTile(lane),
+      kFlashDecoderFrameWorkingHeight, kFlashDecoderFrameWorkingWidth,
+      kFlashDecoderFrameCompactRows, kFlashDecoderFrameTileRows,
+      visible_height, visible_width, destination, destination_elements,
+      sizeof(*destination));
+  scatterPlanar(raw_bf16, tile, kFlashDecoderFrameWorkingWidth,
+                kFlashDecoderFrameTileRows, visible_height, visible_width, destination);
 }
 
 void normalizeAndScatterFlashDecoderTileRgb8(const std::uint16_t* raw_bf16,
@@ -314,29 +421,68 @@ void normalizeAndScatterFlashDecoderTileRgb8(const std::uint16_t* raw_bf16,
                                               std::size_t visible_width,
                                               std::uint8_t* destination,
                                               std::size_t destination_elements) {
-  const auto& tile = validateTileScatter(raw_bf16, raw_elements, lane,
-                                         visible_height, visible_width,
-                                         destination, destination_elements,
-                                         sizeof(*destination));
-  const auto& lut = rgb8NormalizationLut();
-  const auto targetStop = std::min(tile.global_frame_start + tile.core_rows,
-                                   visible_height);
-  if (targetStop <= tile.global_frame_start) return;
-  constexpr auto rawPlane = kFlashDecoderFrameTileRows * kFlashDecoderFrameWorkingWidth;
-  for (std::size_t globalRow = tile.global_frame_start;
-       globalRow < targetStop; ++globalRow) {
-    const auto localRow = tile.local_frame_output_start +
-                          (globalRow - tile.global_frame_start);
-    const auto* rawR = raw_bf16 + localRow * kFlashDecoderFrameWorkingWidth;
-    const auto* rawG = rawR + rawPlane;
-    const auto* rawB = rawG + rawPlane;
-    auto* dst = destination + globalRow * visible_width * kFlashDecoderFrameChannels;
-    for (std::size_t column = 0; column < visible_width; ++column) {
-      dst[column * 3U] = lut[rawR[column]];
-      dst[column * 3U + 1U] = lut[rawG[column]];
-      dst[column * 3U + 2U] = lut[rawB[column]];
-    }
-  }
+  const auto& tile = validateTileScatter(
+      raw_bf16, raw_elements, flashDecoderFrameTile(lane),
+      kFlashDecoderFrameWorkingHeight, kFlashDecoderFrameWorkingWidth,
+      kFlashDecoderFrameCompactRows, kFlashDecoderFrameTileRows,
+      visible_height, visible_width, destination, destination_elements,
+      sizeof(*destination));
+  scatterRgb8(raw_bf16, tile, kFlashDecoderFrameWorkingWidth,
+              kFlashDecoderFrameTileRows, visible_height, visible_width, destination);
+}
+
+void normalizeAndScatterFlashDecoderTileVerified(const std::uint16_t* raw_bf16,
+                                                  std::size_t raw_elements,
+                                                  const FlashDecoderPlan& plan,
+                                                  std::size_t lane,
+                                                  float* destination,
+                                                  std::size_t destination_elements) {
+  const auto& tile = validateTileScatter(
+      raw_bf16, raw_elements, plan.tile(lane),
+      plan.geometry.workingHeight, plan.geometry.workingWidth,
+      plan.compactRows, plan.tileRawRows,
+      plan.geometry.visibleHeight, plan.geometry.visibleWidth,
+      destination, destination_elements, sizeof(*destination));
+  scatterPlanar(raw_bf16, tile, plan.geometry.workingWidth, plan.tileRawRows,
+                plan.geometry.visibleHeight, plan.geometry.visibleWidth, destination);
+}
+
+void normalizeAndScatterFlashDecoderTileRgb8Verified(const std::uint16_t* raw_bf16,
+                                                      std::size_t raw_elements,
+                                                      const FlashDecoderPlan& plan,
+                                                      std::size_t lane,
+                                                      std::uint8_t* destination,
+                                                      std::size_t destination_elements) {
+  const auto& tile = validateTileScatter(
+      raw_bf16, raw_elements, plan.tile(lane),
+      plan.geometry.workingHeight, plan.geometry.workingWidth,
+      plan.compactRows, plan.tileRawRows,
+      plan.geometry.visibleHeight, plan.geometry.visibleWidth,
+      destination, destination_elements, sizeof(*destination));
+  scatterRgb8(raw_bf16, tile, plan.geometry.workingWidth, plan.tileRawRows,
+              plan.geometry.visibleHeight, plan.geometry.visibleWidth, destination);
+}
+
+void normalizeAndScatterFlashDecoderTile(const std::uint16_t* raw_bf16,
+                                          std::size_t raw_elements,
+                                          const FlashDecoderPlan& plan,
+                                          std::size_t lane,
+                                          float* destination,
+                                          std::size_t destination_elements) {
+  requireCanonicalPlan(plan);
+  normalizeAndScatterFlashDecoderTileVerified(
+      raw_bf16, raw_elements, plan, lane, destination, destination_elements);
+}
+
+void normalizeAndScatterFlashDecoderTileRgb8(const std::uint16_t* raw_bf16,
+                                              std::size_t raw_elements,
+                                              const FlashDecoderPlan& plan,
+                                              std::size_t lane,
+                                              std::uint8_t* destination,
+                                              std::size_t destination_elements) {
+  requireCanonicalPlan(plan);
+  normalizeAndScatterFlashDecoderTileRgb8Verified(
+      raw_bf16, raw_elements, plan, lane, destination, destination_elements);
 }
 
 }  // namespace otc::upscale

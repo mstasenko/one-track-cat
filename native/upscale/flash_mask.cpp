@@ -1,13 +1,21 @@
 #include "flash_mask.hpp"
+#include "parallel_for.hpp"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace otc::upscale {
 namespace {
@@ -330,15 +338,59 @@ ValidatedMaskInputs validateMaskInputs(const float* q,
           checkedTensorElements(kHeads, kBlocks, "K pooled input")};
 }
 
+// Capture all FP controls that can affect dot/exp/top-k rounding or denormals.
+// Returns nullopt on architectures where we cannot prove full worker parity.
+// On x86-64, fegetround() only inspects x87 RC on glibc, so we also inspect
+// MXCSR bits RC (13-14), FTZ (15), and DAZ (6) while ignoring sticky flags.
+struct FpControlState final {
+  int scalarRound = 0;
+  unsigned int mxcsr = 0U;
+  bool operator==(const FpControlState& other) const noexcept {
+    return scalarRound == other.scalarRound && mxcsr == other.mxcsr;
+  }
+  bool operator!=(const FpControlState& other) const noexcept {
+    return !(*this == other);
+  }
+};
+
+std::optional<FpControlState> fpControlState() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+  constexpr unsigned int kMxcsrControlMask = 0xe040U;
+  return FpControlState{std::fegetround(), _mm_getcsr() & kMxcsrControlMask};
+#else
+  return std::nullopt;
+#endif
+}
+
+void computeSparseHead(std::size_t head,
+                       const float* q,
+                       const float* k,
+                       std::size_t qBlocks,
+                       std::size_t kBlocks,
+                       std::size_t headStride,
+                       const std::vector<std::uint8_t>& candidates,
+                       std::size_t groupedTemporal,
+                       std::size_t topk,
+                       std::vector<std::uint8_t>& blockMask) {
+  std::vector<float> headWeights(headStride, 0.0F);
+  std::vector<std::uint8_t> headMask(headStride, 0U);
+  sparseWeights(headWeights, q + head * qBlocks * kHeadDim,
+                k + head * kBlocks * kHeadDim, 1U, qBlocks, kBlocks, candidates);
+  strictGroupedTopk(headMask, headWeights, candidates, 1U, qBlocks, kBlocks,
+                    groupedTemporal, topk);
+  std::copy(headMask.begin(), headMask.end(), blockMask.begin() + head * headStride);
+}
+
 }  // namespace
 
-FlashMaskLayout buildFlashMaskLayout(const float* q,
-                                     std::size_t qHeads,
-                                     std::size_t qBlocks,
-                                     const float* k,
-                                     std::size_t kHeads,
-                                     std::size_t kBlocks,
-                                     const FlashMaskConfig& config) {
+FlashMaskLayout buildFlashMaskLayoutImpl(const float* q,
+                                          std::size_t qHeads,
+                                          std::size_t qBlocks,
+                                          const float* k,
+                                          std::size_t kHeads,
+                                          std::size_t kBlocks,
+                                          const FlashMaskConfig& config,
+                                          bool allowParallel) {
   const auto info = validateMaskInputs(q, qHeads, qBlocks, k, kHeads, kBlocks, config);
   const std::size_t spatialBlocks = info.spatialBlocks;
   const std::size_t topk = info.topk;
@@ -371,12 +423,32 @@ FlashMaskLayout buildFlashMaskLayout(const float* q,
       require(std::isfinite(bound) &&
                   bound <= static_cast<double>(std::numeric_limits<float>::max()) / 2.0,
               "finite pooled Q/K values exceed the safe FP32 score bound");
-      const std::size_t weightSize = checkedMultiply(
-          checkedMultiply(qHeads, qBlocks, "weights"), kBlocks, "weights");
-      std::vector<float> weights(weightSize, 0.0F);
-      sparseWeights(weights, q, k, qHeads, qBlocks, kBlocks, candidates);
-      strictGroupedTopk(result.blockMask, weights, candidates, qHeads, qBlocks,
-                        kBlocks, groupedTemporal, topk);
+      const std::size_t headStride = checkedMultiply(qBlocks, kBlocks, "head mask");
+      const auto callerFp = allowParallel && qHeads > 1U && headStride >= 4096U
+                                ? fpControlState()
+                                : std::nullopt;
+      if (callerFp.has_value()) {
+        std::vector<std::uint8_t> fallback(qHeads, 0U);
+        sharedCpuPool().parallelFor(qHeads, [&](std::size_t head) {
+          if (fpControlState() != callerFp) {
+            fallback[head] = 1U;
+            return;
+          }
+          computeSparseHead(head, q, k, qBlocks, kBlocks, headStride,
+                            candidates, groupedTemporal, topk, result.blockMask);
+        });
+        for (std::size_t head = 0U; head < qHeads; ++head) {
+          if (!fallback[head]) continue;
+          computeSparseHead(head, q, k, qBlocks, kBlocks, headStride,
+                            candidates, groupedTemporal, topk, result.blockMask);
+        }
+      } else {
+        const std::size_t weightSize = checkedMultiply(qHeads, headStride, "weights");
+        std::vector<float> weights(weightSize, 0.0F);
+        sparseWeights(weights, q, k, qHeads, qBlocks, kBlocks, candidates);
+        strictGroupedTopk(result.blockMask, weights, candidates, qHeads, qBlocks,
+                          kBlocks, groupedTemporal, topk);
+      }
     }
   }
   fillEmptyRows(result.blockMask, qHeads, qBlocks, kBlocks, candidates);
@@ -401,6 +473,26 @@ FlashMaskLayout buildFlashMaskLayout(const float* q,
     }
   }
   return result;
+}
+
+FlashMaskLayout buildFlashMaskLayout(const float* q,
+                                     std::size_t qHeads,
+                                     std::size_t qBlocks,
+                                     const float* k,
+                                     std::size_t kHeads,
+                                     std::size_t kBlocks,
+                                     const FlashMaskConfig& config) {
+  return buildFlashMaskLayoutImpl(q, qHeads, qBlocks, k, kHeads, kBlocks, config, true);
+}
+
+FlashMaskLayout buildFlashMaskLayoutSerial(const float* q,
+                                           std::size_t qHeads,
+                                           std::size_t qBlocks,
+                                           const float* k,
+                                           std::size_t kHeads,
+                                           std::size_t kBlocks,
+                                           const FlashMaskConfig& config) {
+  return buildFlashMaskLayoutImpl(q, qHeads, qBlocks, k, kHeads, kBlocks, config, false);
 }
 
 std::optional<FlashDirectMask> tryPrepareFlashDirectIds(

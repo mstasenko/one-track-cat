@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
+import {
+  deriveUpscaleDialogState, isStartDisabledForSelection, nativeOutdatedMessage,
+  resolveSelectedUpscale, runPackAvailabilityProbe
+} from './upscale-dialog-state'
 import { upscaleExportPresentation, type UpscaleSelection } from './upscale-export-presentation'
-import { upscalePlan, isFlashSpatialSupported } from '@shared/upscale'
 import type { UpscaleMode, UpscaleOptions, UpscaleModelDownloadProgress, UpscalePackStatus, ExportRequest, FocusZoomEffect, ProjectCanvas } from '@shared/types'
 
 export type UpscaleModelDownloadProgressCallback = (progress: UpscaleModelDownloadProgress) => void
@@ -53,7 +56,6 @@ function errorMessage(error: unknown, fallback: string): string {
   if (typeof error === 'string' && error) return error
   return fallback
 }
-
 function safeNumber(value: number | undefined, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
 }
@@ -95,6 +97,10 @@ function initialDownloadProgress(status: UpscalePackStatus): UpscaleModelDownloa
   }
 }
 
+function pathErrorAttributes(pathError: string | null): { 'aria-invalid'?: true; 'aria-describedby'?: string } {
+  return pathError ? { 'aria-invalid': true, 'aria-describedby': 'upscale-export-path-error' } : {}
+}
+
 function restoreFocus(target: HTMLElement | null): void {
   if (!target?.isConnected) return
   try {
@@ -126,22 +132,26 @@ export function UpscaleDialog({
   const startRef = useRef<HTMLButtonElement>(null)
   const returnFocusRef = useRef<HTMLElement | null>(null)
   const downloadSessionRef = useRef<DownloadSession | null>(null)
-  const plan = upscalePlan(canvas, 'turbo', focusZooms, timeline)
-  const needsSpatial = plan.spatial
-  const spatialSupported = isFlashSpatialSupported(plan)
-  const needsInterpolation = plan.interpolate
-  const needsUpscale = needsSpatial || needsInterpolation
+  const generationRef = useRef(0)
+  const dialogState = deriveUpscaleDialogState(canvas, focusZooms, timeline)
+  const { plan, effectsPlan, spatialSupported, canAll, canEffects, needsSpatial, needsInterpolation, rifeUnsupported, needsUpscale } = dialogState
   const [selection, setSelection] = useState<UpscaleSelection>('off')
-  const selectedMode = selection === 'base' ? 'base' : 'turbo'
+  const querySpatial = (canAll || canEffects) && selection !== 'fps60'
+  const needsPackCheck = needsInterpolation || canAll || canEffects
   const [outputPath, setOutputPath] = useState('')
   const [browsing, setBrowsing] = useState(false)
   const [pathError, setPathError] = useState<string | null>(null)
-  const [packStatus, setPackStatus] = useState<UpscalePackStatus | null>(null)
-  const checkingPack = open && needsUpscale && spatialSupported && packStatus === null
+  const [spatialPackStatus, setSpatialPackStatus] = useState<UpscalePackStatus | null>(null)
+  const [rifePackStatus, setRifePackStatus] = useState<UpscalePackStatus | null>(null)
+  const packStatus = querySpatial ? spatialPackStatus : rifePackStatus
+  const spatialUnavailable = Boolean(spatialPackStatus && !spatialPackStatus.available && spatialPackStatus.downloadable !== true)
+  const rifeUnavailable = Boolean(rifePackStatus && !rifePackStatus.available)
+  const effectsNativeOutdated = Boolean(effectsPlan.clipResolutionFlash && spatialPackStatus?.nativeResolution === false)
+  const checkingPack = open && needsPackCheck && packStatus === null
   const [downloadProgress, setDownloadProgress] = useState<UpscaleModelDownloadProgress | null>(null)
   const [downloadActive, setDownloadActive] = useState(false)
   const [downloadError, setDownloadError] = useState<string | null>(null)
-  const resetKey = `${open}:${needsUpscale}:${needsSpatial}:${spatialSupported}`
+  const resetKey = `${open}:${needsUpscale}:${needsSpatial}:${canAll}:${needsInterpolation}:${canEffects}:${rifeUnsupported}`
   const [previousResetKey, setPreviousResetKey] = useState(resetKey)
   if (previousResetKey !== resetKey) {
     setPreviousResetKey(resetKey)
@@ -149,20 +159,25 @@ export function UpscaleDialog({
     setOutputPath('')
     setBrowsing(false)
     setPathError(null)
-    setPackStatus(null)
+    setSpatialPackStatus(null)
+    setRifePackStatus(null)
     setDownloadProgress(null)
     setDownloadActive(false)
     setDownloadError(null)
   }
-  const [previousMode, setPreviousMode] = useState(selectedMode)
-  if (previousMode !== selectedMode) {
-    setPreviousMode(selectedMode)
-    setPackStatus(null)
+  const packKey = `${querySpatial}`
+  const [previousPackKey, setPreviousPackKey] = useState(packKey)
+  if (previousPackKey !== packKey) {
+    setPreviousPackKey(packKey)
+    if (querySpatial) {
+      if (spatialPackStatus?.available !== false) setSpatialPackStatus(null)
+    } else setRifePackStatus(null)
   }
 
   useEffect(() => {
     const dialog = dialogRef.current
     const cleanup = (): void => {
+      generationRef.current += 1
       const session = downloadSessionRef.current
       if (session) {
         session.stale = true
@@ -183,25 +198,19 @@ export function UpscaleDialog({
     if (!dialog.open) dialog.showModal()
     cancelRef.current?.focus()
     return cleanup
-  }, [cancelModelDownload, needsUpscale, needsSpatial, open, spatialSupported])
+  }, [cancelModelDownload, needsUpscale, needsSpatial, open, resetKey, spatialSupported])
 
   useEffect(() => {
     let current = true
-    if (!open || !needsUpscale || !spatialSupported) return
-    const status = needsSpatial ? getUpscalePackStatus(true, selectedMode) : getUpscalePackStatus(false)
-    void status
-      .then((status) => {
-        if (!current) return
-        setPackStatus(status)
-        if (!status.available && status.downloadable !== true) setSelection('off')
-      })
-      .catch(() => {
-        if (!current) return
-        setPackStatus({ available: false, message: 'OneTrackCat could not check the Upscaling pack.' })
-        setSelection('off')
-      })
+    if (!open || !needsPackCheck) return
+    void runPackAvailabilityProbe(getUpscalePackStatus, querySpatial, needsInterpolation).then((outcome) => {
+      if (!current) return
+      if (outcome.spatial) setSpatialPackStatus(outcome.spatial)
+      if (outcome.rife) setRifePackStatus(outcome.rife)
+      if (outcome.resetToOff) setSelection('off')
+    })
     return () => { current = false }
-  }, [getUpscalePackStatus, needsUpscale, needsSpatial, open, selectedMode, spatialSupported])
+  }, [getUpscalePackStatus, needsInterpolation, needsPackCheck, open, querySpatial, resetKey])
 
   const finishDownloadCancel = (session: DownloadSession): void => {
     if (session.stale || downloadSessionRef.current !== session) return
@@ -240,7 +249,8 @@ export function UpscaleDialog({
       if (!status.available) {
         throw new Error(status.message || 'The Upscaling model is still unavailable.')
       }
-      setPackStatus(status)
+      if (session.upscale.mode) setSpatialPackStatus(status)
+      else setRifePackStatus(status)
       unsubscribeDownload(session)
       downloadSessionRef.current = null
       setDownloadActive(false)
@@ -291,16 +301,12 @@ export function UpscaleDialog({
     )
   }
 
-  const selectedUpscale = (): UpscaleOptions | undefined => {
-    if (!needsUpscale || selection === 'off' || (needsSpatial && !spatialSupported)) return undefined
-    if (!needsSpatial) return {}
-    return { mode: selection }
-  }
+  const selectedUpscale = (): UpscaleOptions | undefined =>
+    resolveSelectedUpscale(dialogState, selection, rifeUnavailable, effectsNativeOutdated)
 
   const handleStart = (): void => {
     const upscale = selectedUpscale()
-    // Choosing a mode can precede verification; starting its export cannot.
-    if (downloadActive || (upscale && checkingPack)) return
+    if (downloadActive || (selection !== 'off' && (checkingPack || !upscale))) return
     if (!upscale || packStatus?.available) {
       const path = outputPath.trim()
       if (path) onStart(upscale, path)
@@ -312,15 +318,18 @@ export function UpscaleDialog({
 
   const handleBrowse = async (): Promise<void> => {
     if (!onBrowse || browsing || downloadActive) return
+    const generation = generationRef.current
     setBrowsing(true)
     setPathError(null)
     try {
       const selected = await onBrowse()
-      if (selected) setOutputPath(selected)
+      if (generationRef.current === generation && selected) setOutputPath(selected)
     } catch (error) {
-      setPathError(errorMessage(error, 'OneTrackCat could not open the file browser.'))
+      if (generationRef.current === generation) {
+        setPathError(errorMessage(error, 'OneTrackCat could not open the file browser.'))
+      }
     } finally {
-      setBrowsing(false)
+      if (generationRef.current === generation) setBrowsing(false)
     }
   }
 
@@ -341,13 +350,17 @@ export function UpscaleDialog({
   }
 
   const { upscaleDisabled, statusMessage, selectionOptions, modeDescription, progressPercent, progressStatus } =
-    upscaleExportPresentation({ needsUpscale, needsSpatial, spatialSupported, needsInterpolation, closeupsOnly: Boolean(plan.spatialRanges), checkingPack,
-      downloadActive, packStatus, downloadError, selection, downloadProgress })
+    upscaleExportPresentation({ needsUpscale, needsSpatial, spatialSupported, needsInterpolation, rifeUnsupported,
+      closeupsOnly: Boolean(plan.spatialRanges), isNativePlan: Boolean(plan.clipResolutionFlash),
+      visibleResolution: `${plan.canvas.width}×${plan.canvas.height}`, targetFps: plan.canvas.fps,
+      canAll, canEffects, effectsNativeOutdated, nativeOutdatedMessage,
+      effectsResolution: `${effectsPlan.canvas.width}×${effectsPlan.canvas.height}`, checkingPack,
+      downloadActive, packStatus, spatialUnavailable, rifeUnavailable, downloadError, selection, downloadProgress })
 
   return (
     <dialog
       ref={dialogRef}
-      className="confirmation-dialog"
+      className="hud-dialog confirmation-dialog"
       data-upscale-export-dialog
       role="dialog"
       aria-modal="true"
@@ -386,6 +399,7 @@ export function UpscaleDialog({
             placeholder={defaultOutputName ? `/path/to/${defaultOutputName}` : '/path/to/video.mp4'}
             spellCheck={false}
             disabled={downloadActive || browsing}
+            {...pathErrorAttributes(pathError)}
             onChange={(event) => { setOutputPath(event.currentTarget.value); setPathError(null) }}
             onKeyDown={(event) => {
               if (event.key !== 'Enter') return
@@ -397,9 +411,9 @@ export function UpscaleDialog({
             {browsing ? 'Opening…' : 'Browse…'}
           </button>
         </div>
-        {pathError && <p className="upscale-export-path-error" role="alert">{pathError}</p>}
-        <p>
-          <label htmlFor="upscale-select">Upscale</label>{' '}
+        {pathError && <p id="upscale-export-path-error" className="upscale-export-path-error" role="alert">{pathError}</p>}
+        <div className="upscale-export-field">
+          <label htmlFor="upscale-select">Upscale</label>
           <select
             ref={selectorRef}
             id="upscale-select"
@@ -409,10 +423,10 @@ export function UpscaleDialog({
             aria-describedby={statusMessage ? 'upscale-export-pack-status' : progressStatus ? 'upscale-export-download-status' : 'upscale-export-dialog-description'}
             data-upscale-select
           >
-            {selectionOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            {selectionOptions.map((option) => <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>)}
           </select>
-        </p>
-        {statusMessage && <p id="upscale-export-pack-status" role="status">{statusMessage}</p>}
+        </div>
+        {statusMessage && <p id="upscale-export-pack-status" className="upscale-export-status" role="status">{statusMessage}</p>}
         {downloadProgress && downloadActive && (
           <div data-upscale-download-progress-container>
             <p id="upscale-export-download-status" role="status">{progressStatus}</p>
@@ -435,9 +449,9 @@ export function UpscaleDialog({
             </div>
           </div>
         )}
-        <div className="confirmation-dialog-actions">
+        <div className="dialog-actions confirmation-dialog-actions">
           <button type="button" ref={cancelRef} data-upscale-export-cancel onClick={handleCancel}>{downloadActive ? 'Cancel download' : 'Cancel'}</button>
-          <button type="button" ref={startRef} data-upscale-export-start className="confirmation-dialog-destructive" disabled={downloadActive || (selection !== 'off' && checkingPack)} onClick={handleStart}>Start</button>
+          <button type="button" ref={startRef} data-upscale-export-start className="btn-primary" disabled={isStartDisabledForSelection(downloadActive, selection, checkingPack, Boolean(plan.clipResolutionFlash), effectsNativeOutdated)} onClick={handleStart}>Start</button>
         </div>
       </section>
     </dialog>

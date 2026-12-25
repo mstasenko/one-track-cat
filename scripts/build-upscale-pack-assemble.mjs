@@ -166,6 +166,7 @@ writeFileSync(join(options.out, 'manifest.json'), JSON.stringify({
   model: 'flashvsr-plus-rife-v4.25-v5',
   openvino: releasePins.runtime.version,
   modes: ['turbo', 'base'],
+  nativeResolution: true,
   runtime: { name: 'OpenVINO Runtime', version: releasePins.runtime.version, libraries },
   sources: { path: 'sources.json', modelId: releasePins.flash.modelId, learnedPayload: 'external' },
   structural: { directory: 'flash', complements: 'flash-complements', files: flashStructuralFiles, complementFiles: flashComplementFiles },

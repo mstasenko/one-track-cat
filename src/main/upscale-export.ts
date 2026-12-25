@@ -1,13 +1,17 @@
 import { rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { upscalePlan, upscaleSourceFrame, flashSpatialSupportMessage, isFlashSpatialSupported, type UpscalePlan } from '../upscale'
-import type { UpscaleMode, ExportRequest, ProjectCanvas } from '../types'
+import {
+  timelineCutFrames, upscaleSourceFrame, flashSpatialSupportMessage, isFlashSpatialSupported,
+  isRifeGeometrySupported, rifeGeometrySupportMessage, type UpscalePlan
+} from '../upscale'
+import type { ExportRequest, ProjectCanvas } from '../types'
+import { upscalePlan } from '../upscale'
 import type { UpscalePack } from './upscale-pack'
 import { ffmpegPath } from './binaries'
-import { exportBitrateTarget, muxVideoAudioArgs, withExportBitrate } from './export-bitrate'
+import { exportBitrateTarget, muxStallLimitMs, muxVideoAudioArgs, withExportBitrate } from './export-bitrate'
 import { exportEncoders, softwareEncoder, type ExportEncoder } from './export-encoder'
 import { prepareFaceDetectionCache, type FaceDetectionCacheSession } from './face-detection-cache'
-import { decoderCommand, faceEffectRows, rawVideoEncoderCommand } from './face-export'
+import { decoderCommand, faceEffectRows, rawRgbVideoEncoder, rawVideoEncoderCommand } from './face-export'
 import { prepareFfmpegArguments } from './ffmpeg-arguments'
 import { requireFacePack } from './face-pack'
 import { ensureFaceModels } from './face-models'
@@ -16,6 +20,11 @@ import { nativeFaceWorkerCommand } from './face-worker'
 import { restrictedIntelRenderNode } from './intel-device'
 import { jobs } from './jobs'
 import { nutVideoRemuxCommand, privilegedFacePipelineCommand, privilegedVideoEncoderCommand, vaapiFfmpegPath } from './privileged-export'
+import { upscaleWorkerCommand } from './upscale-command'
+import { buildWorkerProgressSegments, UpscaleProgressTracker } from './upscale-progress'
+import { tryEncodeWithUpscaleSpans } from './upscale-spans'
+
+export { upscaleWorkerCommand } from './upscale-command'
 
 async function removeScratchFile(path: string): Promise<void> {
   await rm(path, { force: true }).catch(() => undefined)
@@ -32,40 +41,34 @@ export interface UpscaleExportContext {
   pack: UpscalePack
 }
 
-export function upscaleWorkerCommand(
-  pack: UpscalePack,
-  input: ProjectCanvas,
-  output: ProjectCanvas,
+async function resolveSpanAttempt(
+  request: ExportRequest,
+  directory: string,
+  output: string,
   duration: number,
-  cpu: boolean,
-  mode?: UpscaleMode,
-  scratch?: string,
-  spatialRanges?: [number, number][],
-  interpolationRanges?: [number, number][]
-): FaceCommand {
-  const args = [
-    ...(pack.models ? ['--models', pack.models] : []), '--rife', pack.rife,
-    ...(mode ? ['--mode', mode, ...(scratch ? ['--scratch', scratch] : [])] : []),
-    ...(scratch ? ['--cancel-file', join(scratch, 'upscale.cancel')] : []),
-    ...(spatialRanges ?? []).flatMap(([start, end]) => {
-      const first = upscaleSourceFrame(Math.min(start, duration), input.fps)
-      const stop = upscaleSourceFrame(Math.min(end, duration), input.fps)
-      return stop > first ? ['--spatial-range', `${first}:${stop}`] : []
-    }),
-    ...(interpolationRanges ?? []).flatMap(([start, end]) => {
-      const first = upscaleSourceFrame(Math.min(start, duration), input.fps)
-      const stop = upscaleSourceFrame(Math.min(end, duration), input.fps)
-      return stop > first ? ['--interpolation-range', `${first}:${stop}`] : []
-    }),
-    '--width', String(input.width), '--height', String(input.height), '--fps', String(input.fps),
-    '--output-width', String(output.width), '--output-height', String(output.height), '--output-fps', String(output.fps),
-    '--duration', String(duration), '--device', cpu ? 'CPU' : 'AUTO'
-  ]
-  return {
-    executable: pack.executable,
-    args,
-    gpuWorker: !cpu
+  jobId: string,
+  resolvedContext: UpscaleExportContext,
+  restricted: string | undefined
+): Promise<{ done: boolean; restricted: string | undefined; fallbackMessage: string }> {
+  const spanResult = await tryEncodeWithUpscaleSpans(request, directory, output, duration, jobId, resolvedContext, restricted)
+  if (spanResult.status === 'completed') return { done: true, restricted, fallbackMessage: '' }
+  if (spanResult.status === 'failed') throw spanResult.error
+  if (spanResult.status === 'authorization_failed') {
+    if (resolvedContext.plan.spatial) {
+      throw new Error('FlashVSR+ enhancement requires GPU access; authorization was unavailable')
+    }
+    return { done: false, restricted: undefined, fallbackMessage: 'GPU authorization unavailable; trying available hardware…' }
   }
+  return { done: false, restricted, fallbackMessage: '' }
+}
+
+/** Rejects a plan this host or geometry cannot run before any worker starts. */
+function assertUpscaleSupported(plan: UpscalePlan, cpuOnly: boolean): void {
+  if (!isFlashSpatialSupported(plan)) throw new Error(flashSpatialSupportMessage)
+  if (plan.interpolate && !isRifeGeometrySupported(plan.canvas.width, plan.canvas.height)) {
+    throw new Error(rifeGeometrySupportMessage)
+  }
+  if (plan.spatial && cpuOnly) throw new Error('FlashVSR+ enhancement requires an Intel discrete GPU')
 }
 
 /** The optional worker streams a few frames at a time; no decoded-frame or AI preview cache. */
@@ -80,11 +83,8 @@ export async function encodeWithUpscale(
   resolvedContext: UpscaleExportContext
 ): Promise<void> {
   const { plan, pack } = resolvedContext
-  if (!isFlashSpatialSupported(plan)) {
-    throw new Error(flashSpatialSupportMessage)
-  }
   const cpuOnly = process.env.otc_CPU_ONLY === '1'
-  if (plan.spatial && cpuOnly) throw new Error('FlashVSR+ enhancement requires an Intel discrete GPU')
+  assertUpscaleSupported(plan, cpuOnly)
   const facePack = request.faceBlurs?.length ? await requireFacePack() : undefined
   if (facePack) await ensureFaceModels(facePack, jobId)
   const canvas = plan.canvas
@@ -110,23 +110,38 @@ export async function encodeWithUpscale(
     decoder.args = await prepareFfmpegArguments(decoder.args, directory)
     if (facePack) {
       cache = await prepareFaceDetectionCache(request, 0)
-      await writeFile(effects, faceEffectRows(request.faceBlurs ?? []))
+      await writeFile(effects, faceEffectRows(request.faceBlurs ?? [], request.canvas.fps))
     }
+    const cutFrames = pack.nativeResolution ? timelineCutFrames(request, duration, request.canvas.fps) : []
     const workers = (cpu: boolean): { face?: FaceCommand; upscale: FaceCommand } => {
       const face = facePack
         ? nativeFaceWorkerCommand(facePack, request.canvas, effects, cpu || cache?.hasCompleteDetections ? 'CPU' : 'AUTO')
         : undefined
       if (face) face.args.push(...(cache?.workerArgs ?? []))
+      const frameOptions = {
+        ...(plan.spatialRanges ? { selectiveSpatial: true } : {}),
+        ...(cutFrames.length ? { cutFrames } : {})
+      }
       return {
         ...(face ? { face } : {}),
-        upscale: upscaleWorkerCommand(pack, request.canvas, canvas, duration, cpu, plan.spatial ? plan.mode : undefined, directory, plan.spatialRanges, plan.interpolationRanges)
+        upscale: upscaleWorkerCommand(
+          pack, request.canvas, canvas, duration, cpu, plan.spatial ? plan.mode : undefined, directory, plan.spatialRanges, plan.interpolationRanges,
+          Object.keys(frameOptions).length ? frameOptions : undefined
+        )
       }
     }
+    const sourceFrame = (time: number): number => upscaleSourceFrame(Math.min(time, duration), request.canvas.fps)
+    const toFrameRanges = (ranges?: readonly [number, number][]): [number, number][] =>
+      (ranges ?? []).map(([s, e]) => [sourceFrame(s), sourceFrame(e)])
     const run = async (commands: FacePipelineCommands, message = ''): Promise<void> => {
       await removeScratchFile(video)
       await rm(cancelFile, { force: true })
+      const spatialFrameRanges = plan.spatial ? (plan.spatialRanges ? toFrameRanges(plan.spatialRanges) : [[0, frameCount] as [number, number]]) : []
+      const interpFrameRanges = plan.interpolate ? toFrameRanges(plan.interpolationRanges) : []
+      const tracker = new UpscaleProgressTracker(buildWorkerProgressSegments(frameCount, spatialFrameRanges, interpFrameRanges))
       await runFacePipeline(commands, jobId, duration, {
         label: 'Upscaling video', phase: 'upscaling', message,
+        progressTracker: tracker, progressStartFrame: 0, progressFrameCount: frameCount,
         onCancel: () => writeFile(cancelFile, '', { flag: 'wx', mode: 0o600 }),
         authorizationMessage: 'GPU authorization unavailable; trying available hardware…',
         ...(cache ? { onWorkerStderr: cache.onWorkerStderr } : {})
@@ -136,7 +151,7 @@ export async function encodeWithUpscale(
       if (error instanceof Error && error.message === 'Job cancelled') throw error
       if (cache) {
         // Retain completed face detections even when the later AI/encoder stage fails.
-        await cache.commit().catch(() => undefined)
+        await cache.commit('retry').catch(() => undefined)
         await cache.cleanup().catch(() => undefined)
         cache = await prepareFaceDetectionCache(request, 0)
       }
@@ -145,9 +160,12 @@ export async function encodeWithUpscale(
         : 'GPU enhancement or encoding unavailable; trying fallback…'
     }
     let encoded = false
-    let fallbackMessage = ''
     const bitrateTarget = exportBitrateTarget(request, canvas, plan.spatial || plan.interpolate)
-    const restricted = cpuOnly ? undefined : await restrictedIntelRenderNode()
+    const initialRestricted = cpuOnly ? undefined : await restrictedIntelRenderNode()
+    const spanAttempt = await resolveSpanAttempt(request, directory, output, duration, jobId, resolvedContext, initialRestricted)
+    if (spanAttempt.done) return
+    const restricted = spanAttempt.restricted
+    let fallbackMessage = spanAttempt.fallbackMessage
     if (restricted) {
       try {
         const executable = await vaapiFfmpegPath()
@@ -194,14 +212,14 @@ export async function encodeWithUpscale(
     if (!encoded) throw new Error('No video encoder is available')
     await jobs.run(
       ffmpegPath(), muxVideoAudioArgs(video, audio, output),
-      'export', duration, jobId, '', { phase: 'finalizing', announce: false }
+      'export', duration, jobId, '', { phase: 'finalizing', announce: false, stallLimitMs: await muxStallLimitMs([video, audio]) }
     )
     await cache?.commit()
 
     function ordinaryCommands(encoder: ExportEncoder, cpu: boolean): FacePipelineCommands {
       const { face, upscale } = workers(cpu)
       const writer = rawVideoEncoderCommand(
-        withExportBitrate(encoder, bitrateTarget), canvas.width, canvas.height, canvas.fps, duration, video, outputFrames
+        rawRgbVideoEncoder(withExportBitrate(encoder, bitrateTarget)), canvas.width, canvas.height, canvas.fps, duration, video, outputFrames
       )
       return face ? [decoder, face, upscale, writer] : [decoder, upscale, writer]
     }

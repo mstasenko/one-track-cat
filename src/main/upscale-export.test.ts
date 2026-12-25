@@ -6,6 +6,12 @@ import { FaceAuthorizationError, type FaceCommand, type FacePipelineOptions } fr
 import { mocks, upscalePack, hardwareEncoder, cpuEncoder, filter, request, runExport } from './upscale-export-fixture'
 import { upscaleExportCanvas, encodeWithUpscale } from './upscale-export'
 
+const colorMatchedHardwareEncoder = {
+  ...hardwareEncoder,
+  rawVideoFilter: 'scale=in_range=full:out_range=limited:out_color_matrix=bt709,setparams=color_primaries=bt709:color_trc=bt709,format=nv12,hwupload',
+  output: [...hardwareEncoder.output, '-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709']
+}
+
 describe('Upscale export geometry and worker setup', () => {
   it('passes only zoom ranges and the cropped portrait feed for a 4K-source Short', async () => {
     await runExport({
@@ -73,7 +79,7 @@ describe('Upscale export geometry and worker setup', () => {
       }), 3, expect.stringContaining('/tmp/upscale-work/audio.m4a'), 72
     )
     expect(mocks.rawVideoEncoderCommand).toHaveBeenCalledWith(
-      hardwareEncoder, 3840, 2160, 60, 3, '/tmp/upscale-work/upscale-video.mp4', 180
+      colorMatchedHardwareEncoder, 3840, 2160, 60, 3, '/tmp/upscale-work/upscale-video.mp4', 180
     )
     const commands = mocks.runFacePipeline.mock.calls[0]?.[0] as FaceCommand[]
     expect(commands[0]).toMatchObject({ executable: '/decoder' })
@@ -109,7 +115,7 @@ describe('Upscale export geometry and worker setup', () => {
       '--output-width', '2160', '--output-height', '3840', '--output-fps', '60'
     ]))
     expect(mocks.rawVideoEncoderCommand).toHaveBeenCalledWith(
-      hardwareEncoder, 2160, 3840, 60, 3, '/tmp/upscale-work/upscale-video.mp4', 180
+      colorMatchedHardwareEncoder, 2160, 3840, 60, 3, '/tmp/upscale-work/upscale-video.mp4', 180
     )
   })
 
@@ -126,7 +132,7 @@ describe('Upscale export geometry and worker setup', () => {
     })
 
     expect(mocks.rawVideoEncoderCommand).toHaveBeenCalledWith(
-      hardwareEncoder, expected.width, expected.height, expected.fps, 3, '/tmp/upscale-work/upscale-video.mp4', 3 * expected.fps
+      colorMatchedHardwareEncoder, expected.width, expected.height, expected.fps, 3, '/tmp/upscale-work/upscale-video.mp4', 3 * expected.fps
     )
     const commands = mocks.runFacePipeline.mock.calls[0]?.[0] as FaceCommand[]
     expect(commands[1]?.args).toEqual(expect.arrayContaining([
@@ -464,7 +470,30 @@ describe('Upscale export fallback and cleanup behavior', () => {
     const encoderArg = mocks.rawVideoEncoderCommand.mock.calls[0]?.[0] as { output: string[] } | undefined
     expect(encoderArg?.output).toEqual([
       '-c:v', 'av1_vaapi', '-rc_mode', 'VBR', '-b:v', '39000k', '-maxrate', '48750k', '-bufsize', '78000k',
-      '-async_depth', '8', '-compression_level', '6'
+      '-async_depth', '8', '-compression_level', '6',
+      '-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709'
     ])
+  })
+
+  it('runs scope=interpolate below 4K at native resolution without --models or --mode', async () => {
+    const canvas = { width: 1920, height: 1080, fps: 30, fit: 'contain' as const }
+    const plan = upscalePlan(canvas, 'turbo', [], undefined, 'interpolate')
+    await encodeWithUpscale({ ...request, canvas, upscale: { scope: 'interpolate' } }, ['-i', '/input.mp4'], filter,
+      '/tmp/upscale-work', request.outputPath, 3, 'rife-below-4k', { plan, pack: upscalePack })
+    const worker = (mocks.runFacePipeline.mock.calls[0]?.[0] as FaceCommand[]).find((c) => c.executable === upscalePack.executable)
+    expect(worker?.args).not.toContain('--models')
+    expect(worker?.args).not.toContain('--mode')
+    expect(worker?.args).toEqual(expect.arrayContaining(['--rife', upscalePack.rife, '--width', '1920',
+      '--height', '1080', '--output-width', '1920', '--output-height', '1080', '--output-fps', '60']))
+  })
+  it('runs scope=effects at clip resolution with --spatial-range only for zooms', async () => {
+    const canvas = { width: 2560, height: 1440, fps: 30, fit: 'contain' as const }
+    const zoom = { id: 'zoom', start: 0.5, duration: 1, zoom: 2 as const, focusX: 0.5, focusY: 0.5 }
+    const plan = upscalePlan(canvas, 'base', [zoom], undefined, 'effects')
+    await encodeWithUpscale({ ...request, canvas, focusZooms: [zoom], upscale: { mode: 'base', scope: 'effects' } },
+      ['-i', '/input.mp4'], filter, '/tmp/upscale-work', request.outputPath, 3, 'effects-clip-res', { plan, pack: upscalePack })
+    const worker = (mocks.runFacePipeline.mock.calls[0]?.[0] as FaceCommand[]).find((c) => c.executable === upscalePack.executable)
+    expect(worker?.args).toEqual(expect.arrayContaining(['--models', upscalePack.models, '--mode', 'base', '--spatial-range', '15:45',
+      '--width', '2560', '--height', '1440', '--output-width', '2560', '--output-height', '1440', '--output-fps', '60']))
   })
 })

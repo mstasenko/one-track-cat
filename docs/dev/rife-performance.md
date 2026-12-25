@@ -2,11 +2,14 @@
 
 RIFE fills missing output slots; it must not reconstruct frames already present.
 For interpolation without spatial upscaling, render the timeline directly at the
-output rate and replace repeated slots only inside lower-rate video segments.
-Explicit freezes remain holds. With Flash, keep the input rate so Flash does not
-process additional frames; retain inputs at their nearest output slots instead.
-This quantizes timestamps by at most half an output frame without changing the
-video duration or audio timing.
+output rate and replace repeated slots inside lower-rate video segments. Elsewhere,
+when RIFE is loaded anyway, it replaces only a lone exact repeat between two
+different frames (a stutter, or 30 fps footage in a 60 fps file); three or more
+equal frames and repeats next to a cut stay. Explicit freezes remain holds.
+With Flash, keep the input rate so Flash does not process additional frames;
+retain inputs at their nearest output slots instead. This quantizes timestamps
+by at most half an output frame without changing the video duration or audio
+timing.
 
 The authenticated RIFE v4.25 model uses explicit FP16 convolution blocks, with
 FP32 motion coordinates and warps. A global FP16 inference hint is unsafe in the
@@ -48,11 +51,12 @@ or above (with 1 ns tolerance for timestamp rounding), keep the preceding record
 never turn missing footage into a long morph. Scene cuts and exact endpoints
 remain intact. This also applies to genuinely sparse source clocks.
 
-The worker borrows retained frames for duplicate checks and output instead of
-copying unchanged UHD buffers. A two-frame writer overlaps output backpressure
-with inference; shared ownership keeps queued pixels alive after the input
-window advances. Cancellation drops queued output, joins the writer, and
-propagates errors. RIFE hardware is reported on activation rather than every frame.
+The worker reads one source frame ahead to compare raw frames for duplicate
+checks, and borrows retained frames for output instead of copying unchanged UHD
+buffers. A two-frame writer overlaps output backpressure with inference; shared
+ownership keeps queued pixels alive after the input window advances.
+Cancellation drops queued output, joins the writer, and propagates errors.
+RIFE hardware is reported on activation rather than every frame.
 The decoder-to-worker relay has a bounded 32 MiB high-water mark and is explicitly
 unlinked before cancellation closes GPU stdin. Model precision is unchanged.
 

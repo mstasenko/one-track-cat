@@ -110,7 +110,7 @@ afterEach(() => {
 })
 
 describe('UpscaleDialog', () => {
-  it('checks and downloads Base without resetting the chosen mode', async () => {
+  it('checks and downloads the upscale model without resetting the chosen option', async () => {
     let installed = false
     const status = vi.fn<(spatial?: boolean, mode?: UpscaleMode) => Promise<UpscalePackStatus>>(
       () => Promise.resolve({ available: installed, downloadable: !installed, message: '', downloadBytes: 100 }))
@@ -122,25 +122,23 @@ describe('UpscaleDialog', () => {
     })
     await settle()
     expect(app.querySelector('label[for="upscale-select"]')?.textContent).toBe('Upscale')
-    selectMode(app, 'base')
+    selectMode(app, 'turbo')
     await settle()
-    expect(app.querySelector<HTMLSelectElement>('[data-upscale-select]')?.value).toBe('base')
-    expect(status).toHaveBeenLastCalledWith(true, 'base')
+    expect(app.querySelector<HTMLSelectElement>('[data-upscale-select]')?.value).toBe('turbo')
+    expect(status).toHaveBeenLastCalledWith(true, 'turbo')
     act(() => { app.querySelector<HTMLButtonElement>('[data-upscale-export-start]')?.click() })
     await settle()
-    expect(download).toHaveBeenCalledWith('base')
-    expect(status).toHaveBeenLastCalledWith(true, 'base')
-    expect(onStart).toHaveBeenCalledWith({ mode: 'base' })
+    expect(download).toHaveBeenCalledWith('turbo')
+    expect(status).toHaveBeenLastCalledWith(true, 'turbo')
+    expect(onStart).toHaveBeenCalledWith({ mode: 'turbo' })
   })
 
-  it('explains the Turbo and Base modes without promising an unqualified quality claim', async () => {
+  it('describes 4K60 without exposing internal mode names', async () => {
     const app = renderDialog(() => Promise.resolve({ available: true, message: 'ready' }))
     await settle()
     selectMode(app, 'turbo')
-    expect(app.textContent).toContain('FlashVSR+ Turbo mode.')
-    selectMode(app, 'base')
-    await settle()
-    expect(app.textContent).toContain('FlashVSR+ Base mode.')
+    expect(app.textContent).toContain('Upscale the whole video to 4K60.')
+    expect(app.textContent).not.toMatch(/Turbo|Base/)
   })
 
   it.each([
@@ -157,13 +155,13 @@ describe('UpscaleDialog', () => {
     const selector = app.querySelector<HTMLSelectElement>('[data-upscale-select]')
     if (!(input instanceof HTMLInputElement) || !(start instanceof HTMLButtonElement)) throw new Error('Export path controls missing')
     expect(selector?.disabled).toBe(false)
-    if (order === 'AI first') selectMode(app, 'base')
+    if (order === 'AI first') selectMode(app, 'turbo')
     if (method === 'typed') act(() => { setInputValue(input, '/exports/chosen.mp4') })
     else act(() => { [...app.querySelectorAll('button')].find((button) => button.textContent === 'Browse…')?.click() })
     await settle()
-    if (order === 'filename first') selectMode(app, 'base')
+    if (order === 'filename first') selectMode(app, 'turbo')
     expect(input.value).toBe('/exports/chosen.mp4')
-    expect(selector?.value).toBe('base')
+    expect(selector?.value).toBe('turbo')
     expect(start.disabled).toBe(true)
     act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })) })
     expect(onStart).not.toHaveBeenCalled()
@@ -171,7 +169,7 @@ describe('UpscaleDialog', () => {
     await settle()
     expect(start.disabled).toBe(false)
     act(() => { start.click() })
-    expect(onStart).toHaveBeenCalledWith({ mode: 'base' }, '/exports/chosen.mp4')
+    expect(onStart).toHaveBeenCalledWith({ mode: 'turbo' }, '/exports/chosen.mp4')
   })
 
   it('starts ordinary export by default and disables enhancement when its pack is missing', async () => {
@@ -217,25 +215,24 @@ describe('UpscaleDialog', () => {
     const start = app.querySelector('[data-upscale-export-start]')
     if (!(selector instanceof HTMLSelectElement) || !(start instanceof HTMLButtonElement)) throw new Error('Upscale export controls missing')
     expect(selector.disabled).toBe(false)
-    expect(Array.from(selector.options).map((option) => option.textContent)).toEqual(['Off', '4K60 · Turbo', '4K60 · Base'])
-    selectMode(app, 'turbo')
-    act(() => { start.click() })
-    expect(onStart).toHaveBeenCalledWith({ mode: 'turbo' })
+    expect(Array.from(selector.options).map((option) => option.textContent)).toEqual(['Off', '60 fps only', '4K60'])
+    selectMode(app, 'turbo'); act(() => { start.click() }); expect(onStart).toHaveBeenCalledWith({ mode: 'turbo' })
   })
 
   it.each([
-    ['landscape below 4K', { width: 1920, height: 1080, fps: 60, fit: 'contain' }, ['Off', '4K · Turbo', '4K · Base'], false],
-    ['portrait below 4K', { width: 1080, height: 1920, fps: 60, fit: 'contain' }, ['Off', '4K · Turbo', '4K · Base'], false],
-    ['4K-source Short with close-ups', { width: 1080, height: 1920, fps: 60, fit: 'cover' }, ['Off', '4K · Turbo', '4K · Base'], false],
-    ['portrait 4K target at source rate', { width: 1080, height: 1920, fps: 30.000845, fit: 'contain' }, ['Off', '4K60 · Turbo', '4K60 · Base'], false],
+    ['landscape below 4K', { width: 1920, height: 1080, fps: 60, fit: 'contain' }, ['Off', '4K'], false],
+    ['portrait below 4K', { width: 1080, height: 1920, fps: 60, fit: 'contain' }, ['Off', '4K'], false],
+    ['4K-source Short with close-ups', { width: 1080, height: 1920, fps: 60, fit: 'cover' }, ['Off', 'Zooms only', '4K'], false],
+    ['portrait 4K target at source rate', { width: 1080, height: 1920, fps: 30.000845, fit: 'contain' }, ['Off', '60 fps only', '4K60'], false],
     ['landscape at 4K', { width: 3840, height: 2160, fps: 60, fit: 'contain' }, ['Not needed'], true],
-    ['4K with close-ups', { width: 3840, height: 2160, fps: 60, fit: 'contain' }, ['Off', '4K · Turbo', '4K · Base'], false],
-    ['4K near 60 fps with close-ups', { width: 3840, height: 2160, fps: 58.4367, fit: 'contain' }, ['Off', '4K60 · Turbo', '4K60 · Base'], false],
+    ['4K with close-ups', { width: 3840, height: 2160, fps: 60, fit: 'contain' }, ['Off', '4K'], false],
+    ['4K near 60 fps with close-ups', { width: 3840, height: 2160, fps: 58.4367, fit: 'contain' }, ['Off', '60 fps only', '4K60'], false],
     ['portrait at 4K', { width: 2160, height: 3840, fps: 60, fit: 'contain' }, ['Not needed'], true],
     ['landscape above 4K', { width: 4096, height: 2160, fps: 60, fit: 'contain' }, ['Not needed'], true],
     ['portrait above 4K', { width: 2160, height: 4096, fps: 60, fit: 'contain' }, ['Not needed'], true],
-    ['unsupported 4:3', { width: 1440, height: 1080, fps: 30, fit: 'contain' }, ['Off'], true],
-    ['unsupported ultrawide', { width: 2560, height: 1080, fps: 30, fit: 'contain' }, ['Off'], true]
+    ['unsupported 4:3', { width: 1440, height: 1080, fps: 30, fit: 'contain' }, ['Off', '60 fps only'], false],
+    ['unsupported 4:3 at 60 fps', { width: 1440, height: 1080, fps: 60, fit: 'contain' }, ['Off'], true],
+    ['unsupported ultrawide', { width: 2560, height: 1080, fps: 30, fit: 'contain' }, ['Off', '60 fps only'], false]
   ] as const)('adapts the selector to the %s canvas', async (_name, canvas, labels, disabled) => {
     const focusZooms: FocusZoomEffect[] = _name.includes('close-ups')
       ? [{ id: 'zoom', start: 1, duration: 2, zoom: 2, focusX: 0.5, focusY: 0.5 }] : []
@@ -265,7 +262,7 @@ describe('UpscaleDialog', () => {
     const getUpscalePackStatus = vi.fn(() => Promise.resolve({ available: true, message: 'ready' }))
     const onStart = vi.fn()
     const app = renderDialog(getUpscalePackStatus, onStart, vi.fn(), {
-      canvas: { width: 1440, height: 1080, fps: 30, fit: 'contain' }
+      canvas: { width: 1440, height: 1080, fps: 60, fit: 'contain' }
     })
     await settle()
     expect(getUpscalePackStatus).not.toHaveBeenCalled()

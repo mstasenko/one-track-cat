@@ -12,8 +12,19 @@
 namespace otc::upscale {
 namespace {
 
-constexpr std::size_t kWorkingHeight = 2176U;
-constexpr std::size_t kWorkingWidth = 3840U;
+FlashGeometry canonicalGeometry(const FlashGeometry& geometry) {
+  const auto canonical = makeFlashGeometry(geometry.visibleHeight, geometry.visibleWidth);
+  if (geometry.workingHeight != canonical.workingHeight ||
+      geometry.workingWidth != canonical.workingWidth ||
+      geometry.tokenHeight != canonical.tokenHeight ||
+      geometry.tokenWidth != canonical.tokenWidth ||
+      geometry.latentHeight != canonical.latentHeight ||
+      geometry.latentWidth != canonical.latentWidth ||
+      geometry.spatialTokens != canonical.spatialTokens ||
+      geometry.spatialWindows != canonical.spatialWindows)
+    throw std::invalid_argument("FlashVSR+ edges: geometry is not canonical");
+  return canonical;
+}
 
 const std::array<ModelAssetPin, 1>& prefixBins(FlashMode mode) {
   switch (mode) {
@@ -53,8 +64,10 @@ ModelOwnedIr loadOwner(const std::filesystem::path& assets, FlashMode mode,
 class FlashEdgesSession::Impl final {
  public:
   Impl(ov::Core& core, ov::RemoteContext context,
-       std::filesystem::path assets, FlashMode mode, FlashEdgesRole role)
-      : role_(role), owner_(loadOwner(assets, mode, role)) {
+       std::filesystem::path assets, FlashMode mode, FlashEdgesRole role,
+       FlashGeometry geometry)
+      : role_(role), geometry_(canonicalGeometry(geometry)),
+        owner_(loadOwner(assets, mode, role)) {
     init(core, std::move(context));
   }
 
@@ -88,7 +101,7 @@ class FlashEdgesSession::Impl final {
   void init(ov::Core& core, ov::RemoteContext context) {
     const ov::Tensor bin(ov::element::u8, {owner_.binBytes()}, owner_.binData());
     auto model = core.read_model(owner_.xml(), bin);
-    validateFlashEdgesModel(*model, role_, kWorkingHeight, kWorkingWidth);
+    prepareFlashEdgesModel(*model, role_, geometry_);
     std::vector<FlashStageWeight> weights;
     switch (role_) {
       case FlashEdgesRole::prefix:
@@ -107,14 +120,16 @@ class FlashEdgesSession::Impl final {
   }
 
   FlashEdgesRole role_;
+  FlashGeometry geometry_;
   ModelOwnedIr owner_;
   std::unique_ptr<FlashGpuStage> stage_;
 };
 
 FlashEdgesSession::FlashEdgesSession(ov::Core& core, ov::RemoteContext context,
                                      std::filesystem::path assets, FlashMode mode,
-                                     FlashEdgesRole role)
-    : impl_(std::make_unique<Impl>(core, std::move(context), std::move(assets), mode, role)) {}
+                                     FlashEdgesRole role, FlashGeometry geometry)
+    : impl_(std::make_unique<Impl>(core, std::move(context), std::move(assets),
+                                   mode, role, geometry)) {}
 
 FlashEdgesSession::~FlashEdgesSession() = default;
 FlashEdgesSession::FlashEdgesSession(FlashEdgesSession&&) noexcept = default;
