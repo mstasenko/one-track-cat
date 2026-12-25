@@ -1,65 +1,21 @@
 import { useEffect, useRef, useState } from 'react'
 import { transitionEffects, type EditSession, type InsertTransitions, type ProjectCanvas, type TransitionEffect, type VideoTransition } from '@shared/types'
+import { pickRandom } from '@shared/random-pick'
 import { deletionRange, isFreezeSegment, positionAtOutputTime, timelineDuration } from '../model/timeline'
 import { effectiveEndTransitionDuration, findVideoEndTransition, type VideoEndPosition } from '../model/video-range-transition'
 import { TransitionEffectPreview } from './TransitionEffectPreview'
+import { legacyTransitionChoices, legacyTransitionEffects, transitionChoices, transitionLabel } from '@shared/transitions/registry'
 
 interface TransitionOption {
   value: TransitionEffect | 'none'
   label: string
 }
 
-const transitionOptions: TransitionOption[] = [
-  { value: 'none', label: 'None' },
-  { value: 'fade', label: 'Fade' },
-  { value: 'dissolve', label: 'Soft dissolve' },
-  { value: 'fadewhite', label: 'Flash white' },
-  { value: 'fadeblack', label: 'Dip to black' },
-  { value: 'glitch', label: 'RGB Glitch' },
-  { value: 'cyberglitch', label: 'Cyberpunk glitch' },
-  { value: 'cyberscan', label: 'Cyber laser scan' },
-  { value: 'holowipe', label: 'Hologram dissolve' },
-  { value: 'datamosh', label: 'Neon warp' },
-  { value: 'straydigitize', label: 'Stray B-12 Digitize' },
-  { value: 'straydefluxor', label: 'Stray Defluxor UV' },
-  { value: 'strayneon', label: 'Stray Slums Neon' },
-  { value: 'straysentinel', label: 'Stray Sentinel Sweep' },
-  { value: 'matrix', label: 'Matrix rain' },
-  { value: 'pullout', label: 'Pull out' },
-  { value: 'zoomin', label: 'Zoom in' },
-  { value: 'vortex', label: 'Vortex swirl' },
-  { value: 'ripple', label: 'Liquid ripple' },
-  { value: 'shockwave', label: 'Shockwave ring' },
-  { value: 'hexshatter', label: 'Block shatter' },
-  { value: 'nyancat', label: 'Nyan Cat rainbow' },
-  { value: 'catlaser', label: 'Cat laser eyes' },
-  { value: 'catclaw', label: 'Cat claw swipe' },
-  { value: 'cateye', label: 'Cat eye' },
-  { value: 'catpaw', label: 'Cat paw stamp' },
-  { value: 'cathead', label: 'Neon cat' },
-  { value: 'catpounce', label: 'Cat pounce' },
-  { value: 'wipeleft', label: 'Wipe left' },
-  { value: 'wiperight', label: 'Wipe right' },
-  { value: 'slideleft', label: 'Slide left' },
-  { value: 'slideright', label: 'Slide right' },
-  { value: 'slideup', label: 'Slide up' },
-  { value: 'diagtl', label: 'Diagonal slash' },
-  { value: 'radial', label: 'Clock wipe' },
-  { value: 'circleopen', label: 'Circle reveal' },
-  { value: 'vertopen', label: 'Curtain open' },
-  { value: 'horzopen', label: 'Cinema open' },
-  { value: 'squeezeh', label: 'Squeeze horizontal' },
-  { value: 'squeezev', label: 'Squeeze vertical' },
-  { value: 'pixelize', label: 'Pixelate' },
-  { value: 'spin', label: 'Spin' },
-  { value: 'hblur', label: 'Blur' }
-]
+const transitionOptions: TransitionOption[] = [{ value: 'none', label: 'None' }, ...transitionChoices]
+// Export draws Intro and Outro with the legacy range graph against black (validation.ts accepts only these).
+const rangeTransitionOptions: TransitionOption[] = [{ value: 'none', label: 'None' }, ...legacyTransitionChoices]
 
 const cutDurations = [0.35, 0.5, 0.65, 1, 1.5, 2, 3, 4, 5] as const
-
-function transitionLabel(effect: TransitionEffect | 'none'): string {
-  return transitionOptions.find((option) => option.value === effect)?.label ?? effect
-}
 
 /**
  * Custom dropdown list anchored to a real `<select>` so hovering or arrow-keying
@@ -225,12 +181,14 @@ export function VideoTransitionOptions({ session, onBack, onVideoTransition }: {
   const existing = findVideoEndTransition(session.videoTransitions, total, position)
   const savedKey = `${position}:${existing?.effect ?? ''}:${existing ? existing.duration.toFixed(4) : ''}`
   const [syncedKey, setSyncedKey] = useState(savedKey)
-  const [effect, setEffect] = useState<TransitionEffect | 'none'>(existing?.effect ?? 'fade')
+  // Drawn once per opening, for a side without a saved transition; a saved one keeps its effect.
+  const [randomEffect] = useState(() => pickRandom(legacyTransitionEffects))
+  const [effect, setEffect] = useState<TransitionEffect | 'none'>(existing?.effect ?? randomEffect)
   const [hoveredEffect, setHoveredEffect] = useState<TransitionEffect | 'none' | null>(null)
   const [duration, setDuration] = useState<number>(existing?.duration ?? 1)
   if (syncedKey !== savedKey) {
     setSyncedKey(savedKey)
-    setEffect(existing?.effect ?? 'fade')
+    setEffect(existing?.effect ?? randomEffect)
     setDuration(existing?.duration ?? 1)
   }
   const effectiveDuration = effect === 'none'
@@ -249,7 +207,7 @@ export function VideoTransitionOptions({ session, onBack, onVideoTransition }: {
   return (
     <section className="asset-panel floating-preview-menu">
       <div className="effect-menu floating-preview-body">
-        <div className="panel-heading"><button onClick={onBack}>← Back</button><strong>Intro / Outro</strong></div>
+        <div className="panel-heading"><button className="btn-quiet" onClick={onBack}>← Back</button><strong>Intro / Outro</strong></div>
         <p className="empty-note">Transitions from black at the start or to black at the end of the video (Blur softens the image without black).</p>
         <label className="stacked-control">
           <span>Where</span>
@@ -261,7 +219,7 @@ export function VideoTransitionOptions({ session, onBack, onVideoTransition }: {
         <TransitionCombobox
           label="Effect"
           value={effect}
-          options={transitionOptions}
+          options={rangeTransitionOptions}
           active={previewEffect !== 'none'}
           onChange={setEffect}
           onHighlight={setHoveredEffect}
@@ -286,7 +244,7 @@ export function VideoTransitionOptions({ session, onBack, onVideoTransition }: {
           <p className="transition-boundary-note">Fits {Number(effectiveDuration.toFixed(2))}s on this video.</p>
         )}
         <button
-          className="wide-button"
+          className={effect === 'none' ? 'wide-button btn-danger' : 'wide-button btn-action'}
           disabled={cannotApply}
           onClick={() => onVideoTransition?.(position, effect === 'none' ? undefined : { effect, duration })}
         >
@@ -305,11 +263,6 @@ export function VideoTransitionOptions({ session, onBack, onVideoTransition }: {
   )
 }
 
-function randomTransitionEffect(random: () => number = Math.random): TransitionEffect {
-  const index = Math.min(transitionEffects.length - 1, Math.max(0, Math.floor(random() * transitionEffects.length)))
-  return transitionEffects[index] ?? 'fade'
-}
-
 export function RemoveMarkedOptions({ session, onBack, onRemoveMarked }: {
   session: EditSession
   onBack: () => void
@@ -317,7 +270,7 @@ export function RemoveMarkedOptions({ session, onBack, onRemoveMarked }: {
 }): React.JSX.Element {
   const total = timelineDuration(session.segments)
   const range = deletionRange(session)
-  const [effect, setEffect] = useState<TransitionEffect | 'none'>(() => randomTransitionEffect())
+  const [effect, setEffect] = useState<TransitionEffect | 'none'>(() => pickRandom(transitionEffects))
   const [hoveredEffect, setHoveredEffect] = useState<TransitionEffect | 'none' | null>(null)
   const [duration, setDuration] = useState(0.5)
   const removedDuration = range ? Math.max(0, range[1] - range[0]) : 0
@@ -330,7 +283,7 @@ export function RemoveMarkedOptions({ session, onBack, onRemoveMarked }: {
   return (
     <section className="asset-panel floating-preview-menu">
       <div className="effect-menu floating-preview-body">
-        <div className="panel-heading"><button onClick={onBack}>← Back</button><strong>Remove</strong></div>
+        <div className="panel-heading"><button className="btn-quiet" onClick={onBack}>← Back</button><strong>Remove</strong></div>
         <p className="empty-note">{range ? `Removes ${removedDuration.toFixed(2)} seconds cleanly without reusing deleted frames.` : 'Mark a section on the timeline first.'}</p>
         <TransitionCombobox
           label="Join transition"
@@ -355,7 +308,7 @@ export function RemoveMarkedOptions({ session, onBack, onRemoveMarked }: {
           </select>
         </label>
         <button
-          className="wide-button danger"
+          className="wide-button btn-danger"
           disabled={!range || removedDuration <= 0.0001}
           onClick={() => onRemoveMarked(effect === 'none' || !joinsTwoParts ? null : { effect, duration })}
         >
@@ -383,8 +336,9 @@ export function InsertVideoPanel({ canvas, playhead, totalDuration, segments, on
   onBack: () => void
   onInsert: (transitions: InsertTransitions) => void
 }): React.JSX.Element {
-  const [into, setInto] = useState<TransitionEffect | 'none'>('none')
-  const [back, setBack] = useState<TransitionEffect | 'none'>('none')
+  // Each side draws its own effect; a side the playhead rules out still inserts none (effectiveInto, effectiveBack).
+  const [into, setInto] = useState<TransitionEffect | 'none'>(() => pickRandom(transitionEffects))
+  const [back, setBack] = useState<TransitionEffect | 'none'>(() => pickRandom(transitionEffects))
   const [hovered, setHovered] = useState<{ slot: 'into' | 'back'; effect: TransitionEffect | 'none' } | null>(null)
   const [duration, setDuration] = useState(2)
   const atStart = playhead !== undefined && playhead <= 0.0001
@@ -411,7 +365,7 @@ export function InsertVideoPanel({ canvas, playhead, totalDuration, segments, on
     <section className="asset-panel floating-preview-menu">
       <div className="insert-menu floating-preview-body">
         <div className="panel-heading">
-          <button onClick={onBack}>← Back</button>
+          <button className="btn-quiet" onClick={onBack}>← Back</button>
           <strong>Insert video</strong>
         </div>
         <p className="empty-note">Choose optional transitions for both sides of the inserted clip.</p>
@@ -448,7 +402,7 @@ export function InsertVideoPanel({ canvas, playhead, totalDuration, segments, on
             ))}
           </select>
         </label>
-        <button className="wide-button select-video-button" onClick={selectVideo}>Select video</button>
+        <button className="wide-button select-video-button btn-action" onClick={selectVideo}>Select video</button>
       </div>
       <TransitionEffectPreview
         effect={previewEffect}

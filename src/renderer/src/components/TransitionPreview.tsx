@@ -3,6 +3,7 @@ import type { ProjectCanvas, TransitionEffect } from '@shared/types'
 import { evaluateRichCatPixel, isRichCatTransition } from '@shared/cat-transitions'
 import type { TransitionPreview } from '../model/transitions'
 import type { ActiveRangeTransition } from '../model/video-range-transition'
+import { frameProgress, isRunnerTransition } from '@shared/transitions/registry'
 import { createWebGlTransitionRenderer, isGpuTransitionEffect, type WebGlTransitionRenderer } from './transition-webgl'
 import type { PreviewAudioMixer } from './usePreviewAudioMixer'
 
@@ -74,25 +75,26 @@ function TransitionVideo({ side, preview, fit, objectPosition, className, playin
   useEffect(() => {
     const video = videoRef.current
     if (!video || !mixer) return
-    let cancelled = false
     if (!audibleFallback || !playing || rate <= 0) {
       mixer.setGain(video, 0)
       return
     }
+    if (audioCutTime !== undefined) {
+      // The primary decoder replaces both sources at the join. Finish the fade
+      // before either decoder reaches it, including a late-starting fallback:
+      // schedule it now, not after a pending play(), which lets the clip's abrupt
+      // end through at full gain (and replays an ended element from zero).
+      const clockTime = Math.max(video.currentTime, audioClockRef?.current?.currentTime ?? video.currentTime)
+      const delay = (audioCutTime - clockTime) / rate - 0.01
+      mixer.setGain(video, 0, delay, 0.01)
+      return
+    }
 
-    // A preloaded decoder can still take time to start. Begin its audio fade
-    // only once playback starts, and ignore completion after the handoff changes.
-    void video.play().then(() => {
-      if (cancelled) return
-      if (audioCutTime !== undefined) {
-        // The primary decoder replaces both sources at the join. Finish the fade
-        // before either decoder reaches it, including a late-starting fallback.
-        const clockTime = Math.max(video.currentTime, audioClockRef?.current?.currentTime ?? video.currentTime)
-        const delay = (audioCutTime - clockTime) / rate - 0.01
-        mixer.setGain(video, 0, delay, 0.01)
-      } else mixer.setGain(video, fallbackGain)
-    }).catch(() => undefined)
-    return () => { cancelled = true }
+    // Fade in on the audio clock now, not once play() settles: the element's samples can flow long before its promise
+    // does, and at a cut that wait was most of the silence. The mixer's startup gate ramps the first samples that
+    // follow silence, as a paused or seeking element gives, so an early fade cannot click.
+    mixer.setGain(video, fallbackGain)
+    void video.play().catch(() => undefined)
   }, [path, playing, rate, audibleFallback, fallbackGain, audioCutTime, audioClockRef, mixer])
 
   useLayoutEffect(() => {
@@ -188,7 +190,7 @@ export function IncomingTransitionVideo(props: TransitionVideoProps): React.JSX.
 }
 
 /**
- * Draws visually rich RGBA overlays (Matrix rain, Nyan Cat, laser eyes, claw
+ * Draws visually rich RGBA overlays (code rain, rainbow trail, laser eyes, claw
  * streaks, cat eye, paw stamp, neon cat) AND full-resolution GPU WebGL shaders
  * (Vortex swirl, Liquid ripple, Shockwave ring, Cyberpunk glitch, Cyber laser
  * scan, Hologram dissolve, Neon warp) directly over the main player.
@@ -196,7 +198,7 @@ export function IncomingTransitionVideo(props: TransitionVideoProps): React.JSX.
 export function TransitionOverlayCanvas({ preview, rangeTransition, canvas, outgoingVideoRef, incomingVideoRef, fit = 'contain', shortPosition }: {
   preview: TransitionPreview | null
   rangeTransition?: ActiveRangeTransition | null
-  canvas: Pick<ProjectCanvas, 'width' | 'height'>
+  canvas: Pick<ProjectCanvas, 'width' | 'height'> & Partial<Pick<ProjectCanvas, 'fps'>>
   outgoingVideoRef?: React.RefObject<HTMLVideoElement | null>
   incomingVideoRef?: React.RefObject<HTMLVideoElement | null>
   fit?: 'contain' | 'cover'
@@ -207,12 +209,13 @@ export function TransitionOverlayCanvas({ preview, rangeTransition, canvas, outg
   const gpuShader = isGpuTransitionEffect(effect)
   const active = richOverlay || gpuShader
   const portrait = canvas.height > canvas.width
-  const pixelated = effect === 'nyancat' || effect === 'matrix'
-  const longEdge = effect === 'nyancat' ? 96 : effect === 'matrix' ? 128 : 160
-  const shortEdge = effect === 'nyancat' ? 54 : effect === 'matrix' ? 72 : 90
+  const pixelated = effect === 'rainbowtrail' || effect === 'coderain'
+  const longEdge = effect === 'rainbowtrail' ? 96 : effect === 'coderain' ? 128 : 160
+  const shortEdge = effect === 'rainbowtrail' ? 54 : effect === 'coderain' ? 72 : 90
   const width = portrait ? shortEdge : longEdge
   const height = portrait ? longEdge : shortEdge
-  const progress = preview ? preview.active.progress : (rangeTransition?.progress ?? 0)
+  const progress = !preview ? (rangeTransition?.progress ?? 0)
+    : isRunnerTransition(effect) ? frameProgress(preview.active.progress, preview.active.duration, canvas.fps) : preview.active.progress
   const rangeDirection = preview ? undefined : rangeTransition?.direction
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const imageRef = useRef<ImageData | null>(null)
@@ -336,13 +339,18 @@ export function TransitionOverlayCanvas({ preview, rangeTransition, canvas, outg
     if (isGpuTransitionEffect(effect)) drawGpuFrame()
   }, [active, effect, progress, rangeDirection, width, height, canvas.width, canvas.height, fit, outgoingVideoRef, incomingVideoRef, shortPosition])
 
-  const blackVeil = !preview && rangeTransition?.blackVeilStyle
-    ? <div className="preview-range-black-veil" style={rangeTransition.blackVeilStyle} />
-    : null
-  if (!active || !effect) return blackVeil
+  // An Intro or Outro over a join applies to the joined picture once, as export does to the mixed frame: the layers (or a
+  // shader join's opaque canvas) take its blur, its fade is one black veil above everything, and an Outro's own black
+  // layer (Cat Pounce) sits above the join as well. Without a join the black layer stays under the range's overlay.
+  const rangeOpacity = typeof preview?.range.opacity === 'number' ? preview.range.opacity : 1
+  const above = preview ? { zIndex: 3 } : {}
+  const veils = <>
+    {rangeTransition?.blackVeilStyle && <div className="preview-range-black-veil" style={{ ...rangeTransition.blackVeilStyle, ...above }} />}
+    {rangeOpacity < 1 && <div className="preview-range-black-veil" style={{ opacity: 1 - rangeOpacity, zIndex: 3 }} />}
+  </>
+  if (!active || !effect) return veils
   return (
     <>
-      {blackVeil}
       <canvas
         key={gpuShader ? 'gl' : '2d'}
         ref={canvasRef}
@@ -350,7 +358,9 @@ export function TransitionOverlayCanvas({ preview, rangeTransition, canvas, outg
         height={height}
         data-transition-overlay={effect}
         className={`preview-transition-overlay${pixelated ? ' pixelated' : ''}`}
+        style={gpuShader && preview?.range.filter ? { filter: preview.range.filter } : undefined}
       />
+      {veils}
     </>
   )
 }

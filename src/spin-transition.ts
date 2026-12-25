@@ -1,3 +1,4 @@
+import { clipFadeFilter } from './clip-fade'
 import { smoothstep, smoothstepExpression } from './focus-zoom'
 
 const fullTurnRadians = Math.PI * 2
@@ -50,10 +51,9 @@ export function spinTransitionFilters(outgoingInput: string, incomingInput: stri
   incoming: string, mixed: string, fps: number, duration: number, width: number, height: number): string[] {
   const outgoingLabel = `[${outgoing}spin]`
   const incomingLabel = `[${incoming}spin]`
-  const blend = "custom:expr='A*(P*P*(3-2*P))+B*(1-P*P*(3-2*P))'"
   return [
     spinVideoFilter(outgoingInput, outgoingLabel, fps, duration, false, width, height),
     spinVideoFilter(incomingInput, incomingLabel, fps, duration, true, width, height),
-    `${outgoingLabel}${incomingLabel}xfade=transition=${blend}:duration=${Math.max(0, duration).toFixed(6)}:offset=0${mixed}`
+    `${outgoingLabel}${incomingLabel}${clipFadeFilter(`${outgoing}spin`, duration, fps)}${mixed}`
   ]
 }

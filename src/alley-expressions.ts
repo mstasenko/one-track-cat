@@ -1,5 +1,5 @@
-// Expanded from the scalar equations in stray-transitions.ts. See the control-plane tests.
-import type { StrayTransitionEffect } from './stray-transitions'
+// Expanded from the scalar equations in alley-transitions.ts. See the control-plane tests.
+import type { AlleyTransitionEffect } from './alley-transitions'
 
 const x = '(X+0.5)'
 const y = '(Y+0.5)'
@@ -34,7 +34,7 @@ function digitize(p: string, w: number, h: number): Channels {
   return { m: mask, key, palette: [0xd5ffff, 0x18faff, 0x008aff], alpha }
 }
 
-function defluxor(p: string, w: number, h: number): Channels {
+function uvBurst(p: string, w: number, h: number): Channels {
   const r = `hypot((${x}-(${w}/2)),(${y}-(${h}/16)))`
   const reach = `hypot((${w}/2),((${h}*15)/16))`
   const s = `(((${reach}+24)*(${p}+((0.375*${p})*(1-${p}))))-12)`
@@ -78,7 +78,7 @@ function neon(p: string, w: number, h: number): Channels {
   return { m, key: tint, palette: [0xffae32, 0x00f6ea, 0xff3873, 0xfff4d8], alpha }
 }
 
-function sentinel(p: string, w: number, h: number): Channels {
+function scanSweep(p: string, w: number, h: number): Channels {
   const xx = `(${x}+6)`
   const yy = `(${y}+6)`
   const theta = `((1.8107963267948965*${p})-0.12)`
@@ -97,9 +97,9 @@ function sentinel(p: string, w: number, h: number): Channels {
   return { m, key, palette: [0xfff1b4, 0xff711c, 0x22edff], alpha }
 }
 
-const programs = { straydigitize: digitize, straydefluxor: defluxor, strayneon: neon, straysentinel: sentinel }
+const programs = { pixeldigitize: digitize, uvburst: uvBurst, alleyneon: neon, scansweep: scanSweep }
 
-export function strayExpressions(effect: StrayTransitionEffect, frames: number, w: number, h: number) {
+export function alleyExpressions(effect: AlleyTransitionEffect, frames: number, w: number, h: number) {
   const p = `(floor(clip(N/${frames},0,1)*4096+0.50000001)/4096)`
   const e = `clip((min(${p},1-${p})-1/32)*8,0,1)`
   const off = `lte(min(${p},1-${p}),1/32)`

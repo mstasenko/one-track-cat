@@ -14,12 +14,12 @@ const segments: SourceSegment[] = [
 
 describe('timeline transitions', () => {
   it('finds only the active incoming transition', () => {
-    expect(transitionAtOutputTime(segments, 1.9)).toBeNull()
-    expect(transitionAtOutputTime(segments, 2.5)).toMatchObject({
+    expect(transitionAtOutputTime(segments, 1.9, 30)).toBeNull()
+    expect(transitionAtOutputTime(segments, 2.5, 30)).toMatchObject({
       effect: 'fade', previousSegmentIndex: 0, progress: 0.5
     })
-    expect(transitionAtOutputTime(segments, 3)).toBeNull()
-    expect(transitionAtOutputTime([], 0)).toBeNull()
+    expect(transitionAtOutputTime(segments, 3, 30)).toBeNull()
+    expect(transitionAtOutputTime([], 0, 30)).toBeNull()
   })
 
   it('uses the complete duration of a short transition', () => {
@@ -27,9 +27,35 @@ describe('timeline transitions', () => {
       { id: 'first', sourceId: 'source', sourceStart: 0, sourceEnd: 2 },
       { id: 'second', sourceId: 'source', sourceStart: 4, sourceEnd: 6, transition: { effect: 'fade', duration: 0.65 } }
     ]
-    expect(transitionAtOutputTime(short, 2.325)?.progress).toBeCloseTo(0.5)
-    expect(transitionAtOutputTime(short, 2.649)).not.toBeNull()
-    expect(transitionAtOutputTime(short, 2.651)).toBeNull()
+    expect(transitionAtOutputTime(short, 2.325, 20)?.progress).toBeCloseTo(0.5)
+    expect(transitionAtOutputTime(short, 2.649, 20)).not.toBeNull()
+    expect(transitionAtOutputTime(short, 2.651, 20)).toBeNull()
+  })
+
+  it('covers the frames the export mixes, from the snapped first frame on the export frame grid', () => {
+    // 0.35 s at 24 fps snaps to 8 frames; a cut at 10.4 frames snaps to frame 10, before the cut time.
+    const fps = 24
+    const timeline: SourceSegment[] = [
+      { id: 'first', sourceId: 'source', sourceStart: 0, sourceEnd: 10.4 / fps },
+      { id: 'second', sourceId: 'source', sourceStart: 4, sourceEnd: 6, transition: { effect: 'blinds', duration: 0.35 } }
+    ]
+    expect(transitionAtOutputTime(timeline, 10 / fps, fps)).toMatchObject({ previousSegmentIndex: 0, progress: 0, duration: 8 / fps })
+    // Frame 13 is the fourth of the mix: export draws it at 3/8.
+    expect(transitionAtOutputTime(timeline, 13.5 / fps, fps)?.progress).toBeCloseTo(3.5 / 8)
+    expect(transitionAtOutputTime(timeline, 17.9 / fps, fps)).not.toBeNull()
+    expect(transitionAtOutputTime(timeline, 18 / fps, fps)).toBeNull()
+  })
+
+  it('gives each output frame to one join when a body is shorter than its incoming mix', () => {
+    // A 10-frame body with an 11-frame Zipper in and Blinds out: the Zipper ends where Blinds starts, on frame 41.
+    const fps = 30
+    const timeline: SourceSegment[] = [
+      { id: 'a', sourceId: 'source', sourceStart: 0, sourceEnd: 31 / fps },
+      { id: 'b', sourceId: 'source', sourceStart: 4, sourceEnd: 4 + 10 / fps, transition: { effect: 'zipper', duration: 0.35 } },
+      { id: 'c', sourceId: 'source', sourceStart: 1, sourceEnd: 2, transition: { effect: 'blinds', duration: 0.35 } }
+    ]
+    expect(transitionAtOutputTime(timeline, 40 / fps, fps)).toMatchObject({ effect: 'zipper', duration: 10 / fps })
+    expect(transitionAtOutputTime(timeline, 41 / fps, fps)).toMatchObject({ effect: 'blinds', progress: 0 })
   })
 
   it('continues the outgoing source past its cut during a transition', () => {
@@ -54,6 +80,25 @@ describe('timeline transitions', () => {
     expect(transitionPreviewAtOutputTime({ ...session, sources: [] }, 2.5)).toBeNull()
   })
 
+  it('shows the outgoing frame the export mixes and never footage a Remove deleted', () => {
+    // After removing 2-4 s with a 0.35 s Zipper at 30 fps, the kept clip ends at 1.65 s and its handle at 2 s.
+    const metadata = {
+      path: '/s.mp4', name: 's.mp4', size: 1, modifiedAt: 1, duration: 10, width: 320, height: 180, fps: 30, videoCodec: 'h264', hasAudio: false
+    }
+    const session = {
+      canvas: { width: 320, height: 180, fps: 30, fit: 'contain' },
+      sources: [{ id: 'source', playbackPath: 'media:/s.mp4', waveform: [], metadata }],
+      segments: [
+        { id: 'a', sourceId: 'source', sourceStart: 0, sourceEnd: 1.65 },
+        { id: 'b', sourceId: 'source', sourceStart: 4, sourceEnd: 6, transition: { effect: 'zipper', duration: 0.35 } }
+      ],
+      overlays: [], focusZooms: [], selectedOverlayId: null, playhead: 0, marks: []
+    } satisfies EditSession
+    // The mix starts on frame 50 (1.65 s snaps up); its frame k shows outgoing frame 50 + k, at most frame 59.
+    expect(transitionPreviewAtOutputTime(session, 50.5 / 30)?.previousSourceTime).toBeCloseTo(50 / 30)
+    expect(transitionPreviewAtOutputTime(session, 2.025)?.previousSourceTime).toBeCloseTo(59 / 30)
+  })
+
   it('keeps a transition after a freeze active and seeks the freeze source time', () => {
     const freezeThenVideo: SourceSegment[] = [
       { kind: 'freeze', id: 'freeze', sourceId: 'source', sourceTime: 3.25, duration: 1 },
@@ -76,7 +121,7 @@ describe('timeline transitions', () => {
       overlays: [], focusZooms: [], selectedOverlayId: null, playhead: 1.5, marks: []
     } satisfies EditSession
 
-    expect(transitionAtOutputTime(freezeThenVideo, 1.5)).toMatchObject({
+    expect(transitionAtOutputTime(freezeThenVideo, 1.5, 20)).toMatchObject({
       previousSegmentIndex: 0, progress: 0.5
     })
     expect(transitionPreviewAtOutputTime(session, 1.5)).toMatchObject({
@@ -95,13 +140,13 @@ describe('timeline transitions', () => {
     ['cyberscan', 'maskImage'],
     ['holowipe', 'maskImage'],
     ['datamosh', 'transform'],
-    ['matrix', 'maskImage'],
+    ['coderain', 'maskImage'],
     ['pullout', 'transform'],
     ['vortex', 'transform'],
     ['ripple', 'clipPath'],
     ['shockwave', 'clipPath'],
     ['hexshatter', 'maskImage'],
-    ['nyancat', 'clipPath'],
+    ['rainbowtrail', 'clipPath'],
     ['catlaser', 'clipPath'],
     ['catclaw', 'maskImage'],
     ['cateye', 'clipPath'],
@@ -177,7 +222,7 @@ describe('timeline transitions', () => {
     expect(transitionStyles({ effect: 'hexshatter', progress: 0.5 }).current.maskImage).toContain('data:image/svg+xml')
     expect(transitionStyles({ effect: 'vortex', progress: 0.5 }).current.transform).toContain('rotate(')
     expect(transitionStyles({ effect: 'shockwave', progress: 0.5 }).current.filter).toContain('brightness(')
-    expect(transitionStyles({ effect: 'nyancat', progress: 0.5 }).current.clipPath).toContain('inset(')
+    expect(transitionStyles({ effect: 'rainbowtrail', progress: 0.5 }).current.clipPath).toContain('inset(')
     expect(transitionStyles({ effect: 'catlaser', progress: 0.5 }).current.filter).toContain('drop-shadow(')
     expect(transitionStyles({ effect: 'wipeleft', progress: 0.5 }).current.clipPath).toBe('inset(0 0 0 50%)')
     expect(transitionStyles({ effect: 'wiperight', progress: 0.5 }).current.clipPath).toBe('inset(0 50% 0 0)')

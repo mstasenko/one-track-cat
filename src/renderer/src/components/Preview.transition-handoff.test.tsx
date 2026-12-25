@@ -259,4 +259,50 @@ describe('Preview transition handoff', () => {
       vi.useRealTimers()
     }
   })
+
+  it('rechecks the hidden primary against the playing fallback when frame callbacks stall', async () => {
+    vi.useFakeTimers()
+    try {
+      const session = fadeTransitionSession()
+      const sourceId = session.sources[1]?.id
+      if (!sourceId) throw new Error('second source missing')
+      session.segments[1] = { id: 'second', sourceId, sourceStart: 0, sourceEnd: 5 }
+      session.canvas.fps = 60
+      session.playhead = 3.9
+      const app = mount({ session, playing: true })
+      const primary = sourceVideo(app)
+      const fallback = app.querySelector('.preview-transition-previous')
+      if (!(fallback instanceof HTMLVideoElement)) throw new Error('missing preloader')
+      for (const video of [primary, fallback]) {
+        Object.defineProperty(video, 'paused', { configurable: true, value: false })
+        Object.defineProperty(video, 'readyState', { configurable: true, value: 4 })
+      }
+      fallback.play = vi.fn().mockResolvedValue(undefined)
+      mediaClock(primary, 3.9)
+      mediaClock(fallback, 0)
+      act(() => { primary.dispatchEvent(new Event('seeked')) })
+      const renderAt = (playhead: number): void => {
+        root?.render(<Preview {...props({ session: { ...session, playhead }, playing: true })} />)
+      }
+      await act(async () => { renderAt(4); await Promise.resolve() })
+      mediaClock(primary, 0.267)
+      mediaClock(fallback, 0.299)
+      act(() => { primary.dispatchEvent(new Event('seeked')) })
+      act(() => { primary.dispatchEvent(new Event('timeupdate')) })
+      // The playhead update resets the 2x catch-up rate; with frame callbacks
+      // stalled, only the frame watchdog rechecks the clocks before the next timeupdate.
+      act(() => { renderAt(4.267) })
+      expect(primary.style.visibility).toBe('hidden')
+      act(() => { vi.advanceTimersByTime(101) })
+      expect(primary.playbackRate).toBe(2)
+      expect(primary.style.visibility).toBe('hidden')
+      mediaClock(primary, 0.299)
+      mediaClock(fallback, 0.315)
+      act(() => { vi.advanceTimersByTime(17) })
+      expect(primary.playbackRate).toBe(1)
+      expect(primary.style.visibility).toBe('visible')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

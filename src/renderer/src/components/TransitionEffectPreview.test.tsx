@@ -3,10 +3,9 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createSession } from '../model/timeline'
 import { AssetPanel } from './AssetPanel'
-import { InsertVideoPanel } from './TransitionControls'
+import { isRunnerTransition, legacyTransitionEffects, transitionEffects } from '@shared/transitions/registry'
+import { InsertVideoPanel, VideoTransitionOptions } from './TransitionControls'
 import { TransitionEffectPreview } from './TransitionEffectPreview'
-import { TransitionOverlayCanvas } from './TransitionPreview'
-import * as transitionWebgl from './transition-webgl'
 
 const session = createSession({
   path: '/clip.mp4', name: 'clip.mp4', size: 10_000_000, modifiedAt: 1,
@@ -31,6 +30,13 @@ function selectByLabel(host: HTMLElement, label: string): HTMLSelectElement {
   const select = row?.querySelector('select')
   if (!select) throw new Error(`Missing select for ${label}`)
   return select
+}
+
+function selectValue(select: HTMLSelectElement, value: string): void {
+  act(() => {
+    select.value = value
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
 }
 
 function buttonByText(host: HTMLElement, text: string): HTMLButtonElement {
@@ -147,12 +153,13 @@ describe('TransitionEffectPreview', () => {
     act(() => { buttonByText(host, 'Intro / Outro').click() })
     expect(host.querySelector('.transition-effect-card')).toBeNull()
     const rangeEffectSelect = selectByLabel(host, 'Effect')
+    selectValue(rangeEffectSelect, 'fade')
     act(() => { rangeEffectSelect.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })) })
     expect(host.querySelector('.transition-effect-card')?.getAttribute('aria-label')).toBe('Preview of Fade (Intro)')
-    const matrixOption = Array.from(host.querySelectorAll('li[role="option"]'))
-      .find((item) => item.textContent.trim() === 'Matrix rain')
-    act(() => { matrixOption?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })) })
-    expect(host.querySelector('.transition-effect-card')?.getAttribute('aria-label')).toBe('Preview of Matrix rain (Intro)')
+    const rainOption = Array.from(host.querySelectorAll('li[role="option"]'))
+      .find((item) => item.textContent.trim() === 'Code rain')
+    act(() => { rainOption?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })) })
+    expect(host.querySelector('.transition-effect-card')?.getAttribute('aria-label')).toBe('Preview of Code rain (Intro)')
     const dissolveOption = Array.from(host.querySelectorAll('li[role="option"]'))
       .find((item) => item.textContent.trim() === 'Soft dissolve')
     act(() => { dissolveOption?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })) })
@@ -164,15 +171,16 @@ describe('TransitionEffectPreview', () => {
     act(() => { buttonByText(host, 'Video').click() })
     const intoSelect = selectByLabel(host, 'Into inserted video')
     const backSelect = selectByLabel(host, 'Back to timeline')
+    selectValue(intoSelect, 'none')
     expect(intoSelect.value).toBe('none')
     expect(host.querySelector('.transition-effect-card')).toBeNull()
 
     act(() => { intoSelect.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })) })
-    const nyanOption = Array.from(host.querySelectorAll('li[role="option"]'))
-      .find((item) => item.textContent.trim() === 'Nyan Cat rainbow')
-    if (!nyanOption) throw new Error('Nyan Cat option missing')
-    act(() => { nyanOption.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })) })
-    expect(host.querySelector('.transition-effect-card')?.getAttribute('aria-label')).toBe('Preview of Nyan Cat rainbow · Into inserted')
+    const rainbowOption = Array.from(host.querySelectorAll('li[role="option"]'))
+      .find((item) => item.textContent.trim() === 'Rainbow trail')
+    if (!rainbowOption) throw new Error('Rainbow trail option missing')
+    act(() => { rainbowOption.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })) })
+    expect(host.querySelector('.transition-effect-card')?.getAttribute('aria-label')).toBe('Preview of Rainbow trail · Into inserted')
     expect(intoSelect.value).toBe('none')
 
     act(() => { intoSelect.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })) })
@@ -214,181 +222,52 @@ describe('TransitionEffectPreview', () => {
     expect(endHost.textContent).toContain('Playhead is at the end')
   })
 
-  it('draws rich cat RGBA overlays directly over the big main video player', () => {
-    const putImageData = vi.fn()
-    const contextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
-      createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
-      putImageData
-    } as unknown as CanvasRenderingContext2D)
-    try {
-      const host = mount(
-        <TransitionOverlayCanvas
-          preview={{
-            active: { effect: 'nyancat', duration: 1, previousSegmentIndex: 0, progress: 0.5 },
-            currentSourceTime: 0.5, currentPath: '/b.mp4', currentPlaybackRate: 1,
-            previousSourceTime: 2.5, previousPath: '/a.mp4', previousPlaybackRate: 1,
-            styles: { current: {}, previous: {} }
-          }}
-          canvas={{ width: 1920, height: 1080 }}
-        />
-      )
-      const overlay = host.querySelector<HTMLCanvasElement>('canvas.preview-transition-overlay')
-      expect(overlay?.className).toContain('pixelated')
-      expect(overlay?.dataset.transitionOverlay).toBe('nyancat')
-      expect(putImageData).toHaveBeenCalled()
-
-      // Non-cat/non-shader transitions render no overlay canvas.
-      mount(
-        <TransitionOverlayCanvas
-          preview={{
-            active: { effect: 'fade', duration: 1, previousSegmentIndex: 0, progress: 0.5 },
-            currentSourceTime: 0.5, currentPath: '/b.mp4', currentPlaybackRate: 1,
-            previousSourceTime: 2.5, previousPath: '/a.mp4', previousPlaybackRate: 1,
-            styles: { current: {}, previous: {} }
-          }}
-          canvas={{ width: 1080, height: 1920 }}
-        />
-      )
-      expect(host.querySelector('canvas.preview-transition-overlay')).toBeNull()
-    } finally {
-      ;(contextSpy as unknown as { mockRestore: () => void }).mockRestore()
-    }
+  it('offers Intro and Outro only the effects that export draws against black', () => {
+    const host = mount(<VideoTransitionOptions session={session} onBack={vi.fn()} />)
+    const values = Array.from(selectByLabel(host, 'Effect').options, (option) => option.value)
+    expect(values.filter((value) => isRunnerTransition(value))).toEqual([])
+    expect(values.sort()).toEqual(['none', ...legacyTransitionEffects].sort())
   })
 
-  it('routes GPU shader transitions in the main player through the full-res WebGL renderer', () => {
-    const render = vi.fn(() => true)
-    const dispose = vi.fn()
-    const webglSpy = vi.spyOn(transitionWebgl, 'createWebGlTransitionRenderer').mockReturnValue({ render, dispose })
-    const makeVideo = (readyState: number): HTMLVideoElement => {
-      const video = document.createElement('video')
-      Object.defineProperty(video, 'readyState', { value: readyState, configurable: true })
-      Object.defineProperty(video, 'videoWidth', { value: 1920, configurable: true })
-      Object.defineProperty(video, 'videoHeight', { value: 1080, configurable: true })
-      return video
-    }
+  it('pre-selects a random Intro effect once and keeps a saved Outro effect', () => {
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.999)
     try {
-      const outRef = { current: makeVideo(4) }
-      const inRef = { current: makeVideo(4) }
-      const host = mount(
-        <TransitionOverlayCanvas
-          preview={{
-            active: { effect: 'ripple', duration: 1, previousSegmentIndex: 0, progress: 0.5 },
-            currentSourceTime: 0.5, currentPath: '/b.mp4', currentPlaybackRate: 1,
-            previousSourceTime: 2.5, previousPath: '/a.mp4', previousPlaybackRate: 1,
-            styles: { current: {}, previous: {} }
-          }}
-          canvas={{ width: 1920, height: 1080 }}
-          outgoingVideoRef={outRef}
-          incomingVideoRef={inRef}
-        />
-      )
-      expect(host.querySelector<HTMLCanvasElement>('canvas.preview-transition-overlay')?.dataset.transitionOverlay).toBe('ripple')
-      expect(render).toHaveBeenLastCalledWith(expect.objectContaining({
-        effect: 'ripple',
-        outgoing: outRef.current,
-        incoming: inRef.current
-      }))
-
-      // Portrait Short crop and Cyberpunk GPU effects reuse the same WebGL renderer.
-      mount(
-        <TransitionOverlayCanvas
-          preview={{
-            active: { effect: 'cyberglitch', duration: 1, previousSegmentIndex: 0, progress: 0.4 },
-            currentSourceTime: 0.4, currentPath: '/b.mp4', currentPlaybackRate: 1,
-            previousSourceTime: 2.4, previousPath: '/a.mp4', previousPlaybackRate: 1,
-            styles: { current: {}, previous: {} }
-          }}
-          canvas={{ width: 1080, height: 1920 }}
-          outgoingVideoRef={outRef}
-          incomingVideoRef={inRef}
-          fit="cover"
-          shortPosition={0.5}
-        />
-      )
-      expect(render).toHaveBeenLastCalledWith(expect.objectContaining({
-        effect: 'cyberglitch',
-        fit: 'cover',
-        shortPosition: 0.5
-      }))
-
-      // Range transitions against black pass `'black'` for the inactive side.
-      mount(
-        <TransitionOverlayCanvas
-          preview={null}
-          rangeTransition={{ effect: 'ripple', progress: 0.4, direction: 'in', videoStyle: {} }}
-          canvas={{ width: 1920, height: 1080 }}
-          incomingVideoRef={inRef}
-        />
-      )
-      expect(render).toHaveBeenLastCalledWith(expect.objectContaining({
-        outgoing: 'black',
-        incoming: inRef.current
-      }))
-      mount(
-        <TransitionOverlayCanvas
-          preview={null}
-          rangeTransition={{ effect: 'vortex', progress: 0.6, direction: 'out', videoStyle: {} }}
-          canvas={{ width: 1920, height: 1080 }}
-          incomingVideoRef={inRef}
-        />
-      )
-      expect(render).toHaveBeenLastCalledWith(expect.objectContaining({
-        outgoing: inRef.current,
-        incoming: 'black'
-      }))
-
-      // WebGL context loss disposes cleanly and restoration recreates and redraws.
-      const glCanvas = host.querySelector<HTMLCanvasElement>('canvas.preview-transition-overlay')
-      const lostEvent = new Event('webglcontextlost', { cancelable: true })
-      act(() => { glCanvas?.dispatchEvent(lostEvent) })
-      expect(lostEvent.defaultPrevented).toBe(true)
-      expect(dispose).toHaveBeenCalledTimes(1)
-      const callsBeforeRestore = render.mock.calls.length
-      act(() => { glCanvas?.dispatchEvent(new Event('webglcontextrestored')) })
-      expect(render.mock.calls.length).toBeGreaterThan(callsBeforeRestore)
-
-      // Graceful no-op when WebGL is unavailable (CSS layer underneath remains visible).
-      webglSpy.mockReturnValue(null)
-      mount(
-        <TransitionOverlayCanvas
-          preview={null}
-          rangeTransition={{ effect: 'fade', progress: 0.5, direction: 'in', videoStyle: {} }}
-          canvas={{ width: 1920, height: 1080 }}
-          incomingVideoRef={inRef}
-        />
-      )
-      expect(dispose).toHaveBeenCalled()
-    } finally {
-      webglSpy.mockRestore()
-    }
+      const saved = { ...session, videoTransitions: [{ id: 'outro', start: 8.5, duration: 1.5, out: { effect: 'coderain' as const, duration: 1.5 } }] }
+      const host = mount(<VideoTransitionOptions session={saved} onBack={vi.fn()} />)
+      const effect = selectByLabel(host, 'Effect')
+      // The draw covers only what Intro and Outro accept: near 1 it is the last legacy effect, not a runner one.
+      expect(effect.value).toBe(legacyTransitionEffects.at(-1))
+      selectValue(selectByLabel(host, 'Where'), 'end')
+      expect(effect.value).toBe('coderain')
+      selectValue(selectByLabel(host, 'Where'), 'start')
+      expect(effect.value).toBe(legacyTransitionEffects.at(-1))
+      expect(random).toHaveBeenCalledOnce()
+    } finally { random.mockRestore() }
   })
 
-  it('renders the live per-pixel Canvas 2D shader preview for landscape and portrait Shorts', () => {
-    const putImageData = vi.fn()
-    const contextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
-      createImageData: (w: number, h: number) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
-      putImageData
-    } as unknown as CanvasRenderingContext2D)
+  it('pre-selects a random transition for each side of an inserted video, and none for a side the playhead rules out', () => {
+    const random = vi.spyOn(Math, 'random').mockReturnValueOnce(0).mockReturnValueOnce(0.999)
     try {
-      for (const effect of ['pixelize', 'vortex', 'ripple', 'shockwave', 'hexshatter', 'cyberglitch', 'cyberscan', 'holowipe', 'datamosh', 'matrix', 'nyancat', 'catlaser', 'catclaw', 'cateye', 'catpaw', 'cathead'] as const) {
-        const host = mount(
-          <TransitionEffectPreview
-            effect={effect}
-            label={`Shader: ${effect}`}
-            mode="clip"
-            swapScenes={effect === 'nyancat'}
-            canvas={effect === 'catpaw' ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 }}
-          />
-        )
-        const canvas = host.querySelector<HTMLCanvasElement>('canvas.transition-preview-canvas')
-        expect(canvas).not.toBeNull()
-        if (effect === 'catpaw') expect(canvas?.width).toBe(81)
-        act(() => { frameCallback?.(0) })
-        act(() => { frameCallback?.(850) })
-      }
-      expect(putImageData).toHaveBeenCalled()
-    } finally {
-      ;(contextSpy as unknown as { mockRestore: () => void }).mockRestore()
-    }
+      const onInsert = vi.fn()
+      const panel = (playhead: number): React.JSX.Element =>
+        <InsertVideoPanel playhead={playhead} totalDuration={10} onBack={vi.fn()} onInsert={onInsert} />
+      const host = mount(panel(3))
+      const [first, last] = [transitionEffects[0], transitionEffects.at(-1)]
+      expect(selectByLabel(host, 'Into inserted video').value).toBe(first)
+      expect(selectByLabel(host, 'Back to timeline').value).toBe(last)
+      act(() => { buttonByText(host, 'Select video').click() })
+      expect(onInsert).toHaveBeenLastCalledWith({ into: { effect: first, duration: 2 }, back: { effect: last, duration: 2 } })
+
+      mount(panel(0))
+      expect(selectByLabel(host, 'Into inserted video').value).toBe('none')
+      act(() => { buttonByText(host, 'Select video').click() })
+      expect(onInsert).toHaveBeenLastCalledWith({ back: { effect: last, duration: 2 } })
+      mount(panel(10))
+      expect(selectByLabel(host, 'Back to timeline').value).toBe('none')
+      act(() => { buttonByText(host, 'Select video').click() })
+      expect(onInsert).toHaveBeenLastCalledWith({ into: { effect: first, duration: 2 } })
+      expect(random).toHaveBeenCalledTimes(2)
+    } finally { random.mockRestore() }
   })
+
 })

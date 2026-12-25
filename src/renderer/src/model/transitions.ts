@@ -1,10 +1,15 @@
 import type { CSSProperties } from 'react'
 import { smoothstep } from '@shared/focus-zoom'
-import type { EditSession, SourceSegment, TransitionEffect, VideoTransition } from '@shared/types'
+import type { EditSession, LegacyTransitionEffect, SourceSegment, VideoTransition } from '@shared/types'
+import { isRunnerTransition } from '@shared/transitions/registry'
 import { spinTransform } from '@shared/spin-transition'
-import { catClawMaskImage, catEyeClipPath, catHeadMaskImage, catPawMaskImage, catPounceTransform, cyberpunkMaskImage, glitchMaskImage, matrixMaskImage, pullOutScale, strayMaskImage } from '@shared/creative-transitions'
-import { strayProgress, type StrayTransitionEffect } from '@shared/stray-transitions'
+import {
+  catClawMaskImage, catEyeClipPath, catHeadMaskImage, catPawMaskImage, catPounceTransform, cyberpunkMaskImage, glitchMaskImage, codeRainMaskImage,
+  pullOutScale, alleyMaskImage
+} from '@shared/creative-transitions'
+import { alleyProgress, type AlleyTransitionEffect } from '@shared/alley-transitions'
 import { hexShatterMaskImage } from '@shared/shader-transitions'
+import { joinFootage, joinFrames, segmentOutputDuration, timelineDuration } from '@shared/segment-time'
 import { clamp, isFreezeSegment, positionAtOutputTime, sourceForSegment } from './timeline'
 import { videoRangeStyleAtTime } from './video-range-transition'
 
@@ -27,25 +32,52 @@ export interface TransitionPreview {
   previousPath: string
   previousPlaybackRate: number
   styles: TransitionStyles
+  /** Opacity and blur of an Intro or Outro over the join, which export applies to the mixed picture. */
+  range: CSSProperties
 }
 
-/** Returns the transition active during the beginning of the current segment. */
+/**
+ * Source time of the outgoing picture export mixes at `outputTime`: output frame n of the outgoing segment, counted on the
+ * frame plan, up to the last picture of the footage its join keeps (joinFootage) and of the file.
+ */
+function outgoingSourceTime(session: EditSession, index: number, outputTime: number): number {
+  const previous = session.segments[index]
+  const source = previous && sourceForSegment(session, previous)
+  if (!previous || isFreezeSegment(previous) || !source) return 0
+  const { fps } = session.canvas
+  const rate = previous.playbackRate ?? 1
+  const frame = Math.floor(outputTime * fps + 1e-6) - Math.round(timelineDuration(session.segments.slice(0, index)) * fps)
+  const lastPicture = 1 / (source.metadata.fps > 0 ? source.metadata.fps : fps)
+  const footageEnd = previous.sourceEnd + joinFootage(session.segments[index + 1]) * rate
+  return Math.min(previous.sourceStart + frame / fps * rate, footageEnd - lastPicture, source.metadata.duration - lastPicture)
+}
+
+/**
+ * The join on screen at `outputTime`, on the export's frame plan (joinFrames): it covers the same frames as the export,
+ * and `duration` is its snapped length. Its first frame can snap up to half a frame before the cut, so the segment after
+ * the one at `outputTime` is checked too.
+ */
 export function transitionAtOutputTime(
   segments: SourceSegment[],
-  outputTime: number
+  outputTime: number,
+  fps: number
 ): ActiveTransition | null {
   const position = positionAtOutputTime(segments, outputTime)
-  const previous = position ? segments[position.segmentIndex - 1] : undefined
-  if (!position || position.segmentIndex === 0 || isFreezeSegment(position.segment) || !previous) return null
-  const transition = position.segment.transition
-  if (!transition) return null
-  const elapsed = outputTime - position.outputStart
-  if (elapsed < 0 || elapsed >= transition.duration) return null
-  return {
-    ...transition,
-    previousSegmentIndex: position.segmentIndex - 1,
-    progress: clamp(elapsed / transition.duration, 0, 1)
+  if (!position) return null
+  const candidates = [
+    [position.segmentIndex, position.outputStart],
+    [position.segmentIndex + 1, position.outputStart + segmentOutputDuration(position.segment)]
+  ] as const
+  for (const [index, start] of candidates) {
+    const segment = segments[index]
+    const plan = joinFrames(segments, index, start, fps)
+    if (!plan || !segment || isFreezeSegment(segment) || !segment.transition) continue
+    const frame = outputTime * fps - plan.first
+    // Frame f is on screen from f / fps; the epsilon keeps a time exactly on a frame on that frame.
+    if (frame + 1e-6 < 0 || frame + 1e-6 >= plan.frames) continue
+    return { ...segment.transition, duration: plan.frames / fps, previousSegmentIndex: index - 1, progress: clamp(frame / plan.frames, 0, 1) }
   }
+  return null
 }
 
 function spinStyle(progress: number, incoming: boolean, aspectRatio: number): CSSProperties {
@@ -89,12 +121,12 @@ function diagonalSlashClipPath(progress: number): string {
 
 type StyleBuilder = (progress: number, aspectRatio: number) => TransitionStyles
 
-function strayStyle(effect: StrayTransitionEffect): StyleBuilder {
+function alleyStyle(effect: AlleyTransitionEffect): StyleBuilder {
   return (p, aspectRatio) => {
-    const q = strayProgress(p)
+    const q = alleyProgress(p)
     if (q <= 1 / 32) return { current: { opacity: 0 }, previous: {} }
     if (q >= 31 / 32) return { current: { opacity: 1 }, previous: {} }
-    const mask = strayMaskImage(effect, q, aspectRatio)
+    const mask = alleyMaskImage(effect, q, aspectRatio)
     return {
       current: { maskImage: mask, WebkitMaskImage: mask, maskSize: '100% 100%', WebkitMaskSize: '100% 100%' },
       previous: {}
@@ -107,7 +139,7 @@ function strayStyle(effect: StrayTransitionEffect): StyleBuilder {
  * Keeping incoming (`current`) and outgoing (`previous`) styles together avoids
  * drift between the two layers and enforces compile-time coverage of new effects.
  */
-const transitionStyleBuilders: Record<TransitionEffect, StyleBuilder> = {
+const transitionStyleBuilders: Record<LegacyTransitionEffect, StyleBuilder> = {
   fade: (p) => ({ current: { opacity: p * p * (3 - 2 * p) }, previous: {} }),
   dissolve: (p) => {
     const blur = `blur(${10 * p * (1 - p)}px)`
@@ -161,12 +193,12 @@ const transitionStyleBuilders: Record<TransitionEffect, StyleBuilder> = {
       previous: { transform: `scale(${(1 + burst * 0.18).toFixed(4)})`, filter: `blur(${(burst * 4).toFixed(2)}px)` }
     }
   },
-  straydigitize: strayStyle('straydigitize'),
-  straydefluxor: strayStyle('straydefluxor'),
-  strayneon: strayStyle('strayneon'),
-  straysentinel: strayStyle('straysentinel'),
-  matrix: (p, aspectRatio) => {
-    const mask = matrixMaskImage(p, aspectRatio)
+  pixeldigitize: alleyStyle('pixeldigitize'),
+  uvburst: alleyStyle('uvburst'),
+  alleyneon: alleyStyle('alleyneon'),
+  scansweep: alleyStyle('scansweep'),
+  coderain: (p, aspectRatio) => {
+    const mask = codeRainMaskImage(p, aspectRatio)
     return { current: { maskImage: mask, WebkitMaskImage: mask }, previous: {} }
   },
   pullout: (p) => ({
@@ -204,7 +236,7 @@ const transitionStyleBuilders: Record<TransitionEffect, StyleBuilder> = {
     const mask = hexShatterMaskImage(p)
     return { current: { maskImage: mask, WebkitMaskImage: mask }, previous: {} }
   },
-  nyancat: (p) => {
+  rainbowtrail: (p) => {
     const rightInset = clamp(1 - (p * 1.62 - 0.22), 0, 1) * 100
     return { current: { clipPath: `inset(0 ${rightInset.toFixed(2)}% 0 0)` }, previous: {} }
   },
@@ -301,6 +333,8 @@ export function transitionStyles(
 ): TransitionStyles {
   const progress = clamp(transition.progress, 0, 1)
   const aspectRatio = canvas && canvas.height > 0 ? canvas.width / canvas.height : 16 / 9
+  // Runner effects are drawn by the WebGL canvas above both videos; this crossfade shows only without WebGL2.
+  if (isRunnerTransition(transition.effect)) return transitionStyleBuilders.fade(progress, aspectRatio)
   return transitionStyleBuilders[transition.effect](progress, aspectRatio)
 }
 
@@ -309,34 +343,35 @@ export function transitionPreviewAtOutputTime(
   outputTime: number
 ): TransitionPreview | null {
   const position = positionAtOutputTime(session.segments, outputTime)
-  const active = transitionAtOutputTime(session.segments, outputTime)
+  const active = transitionAtOutputTime(session.segments, outputTime, session.canvas.fps)
   if (!active || !position) return null
   const previous = session.segments[active.previousSegmentIndex]
-  if (!previous) return null
+  const incoming = session.segments[active.previousSegmentIndex + 1]
+  if (!previous || !incoming) return null
   const previousSource = sourceForSegment(session, previous)
-  const currentSource = sourceForSegment(session, position.segment)
+  const currentSource = sourceForSegment(session, incoming)
   if (!previousSource || !currentSource) return null
+  // In the half frame before the cut the playhead is still in the outgoing segment: the incoming one shows its first frame.
+  const currentSourceTime = position.segment === incoming ? position.sourceTime : incoming.kind === 'freeze' ? incoming.sourceTime : incoming.sourceStart
   const styles = transitionStyles(active, session.canvas)
-  const rangeStyle = videoRangeStyleAtTime(session.videoTransitions ?? [], outputTime)
+  const rangeStyle = videoRangeStyleAtTime(session.videoTransitions ?? [], outputTime, session.canvas)
+  // Export fades the joined frame, so the range's opacity is one veil above both layers (TransitionOverlayCanvas); each
+  // layer states its own opacity, which also overrides the range style the player spreads under it.
   const merge = (style: CSSProperties): CSSProperties => ({
     ...rangeStyle,
     ...style,
-    opacity: (typeof rangeStyle.opacity === 'number' ? rangeStyle.opacity : 1) *
-      (typeof style.opacity === 'number' ? style.opacity : 1),
+    opacity: style.opacity ?? 1,
     filter: [rangeStyle.filter, style.filter].filter(Boolean).join(' ') || undefined
   })
   return {
     active,
-    currentSourceTime: position.sourceTime,
+    currentSourceTime,
     currentPath: currentSource.playbackPath,
-    currentPlaybackRate: isFreezeSegment(position.segment) ? 0 : (position.segment.playbackRate ?? 1),
+    currentPlaybackRate: isFreezeSegment(incoming) ? 0 : (incoming.playbackRate ?? 1),
     previousPath: previousSource.playbackPath,
     previousPlaybackRate: isFreezeSegment(previous) ? 0 : (previous.playbackRate ?? 1),
-    // Continue past the cut using available source footage; never rewind the tail.
-    previousSourceTime: isFreezeSegment(previous)
-      ? previous.sourceTime
-      : Math.min(previousSource.metadata.duration - 1 / previousSource.metadata.fps,
-        previous.sourceEnd + active.progress * active.duration * (previous.playbackRate ?? 1)),
-    styles: { current: merge(styles.current), previous: merge(styles.previous) }
+    previousSourceTime: isFreezeSegment(previous) ? previous.sourceTime : outgoingSourceTime(session, active.previousSegmentIndex, outputTime),
+    styles: { current: merge(styles.current), previous: merge(styles.previous) },
+    range: rangeStyle
   }
 }

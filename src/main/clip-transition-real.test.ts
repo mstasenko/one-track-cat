@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ExportRequest, SourceSegment, VideoTransition } from '../types'
 import { segmentOutputDuration, timelineDuration } from '../segment-time'
 
@@ -57,12 +57,19 @@ interface TransitionCase {
 
 let directory: string
 let sources: FixtureSource[]
+// The limits of the fixture hook and of each test, and when the running hook's or test's FFmpeg runs are killed.
+const hookLimit = 10_000
+const testLimit = 30_000
+let deadline = 0
 
 function seconds(value: number): string {
   return Math.max(0, value).toFixed(6)
 }
 
 function invokeFfmpeg(args: string[], loglevel = 'error', input?: Buffer): FfmpegResult {
+  // spawnSync blocks this worker, so vitest's limit cannot end a run that never finishes. FFmpeg 7.0.2's scheduler can
+  // deadlock: every thread waits on a futex at no CPU (1 of 1,500 runs of the mixed dissolve graph at load 25, and a
+  // 9-minute stall of the whole unit-test part in two gates). A run gets what is left of its test's limit, then is killed.
   const result = spawnSync(ffmpeg, [
     '-hide_banner', '-loglevel', loglevel, '-nostats', '-y',
     '-threads', '1', '-filter_threads', '1', '-filter_complex_threads', '1',
@@ -71,14 +78,19 @@ function invokeFfmpeg(args: string[], loglevel = 'error', input?: Buffer): Ffmpe
     encoding: 'buffer',
     maxBuffer: 16 * 1024 * 1024,
     ...(input ? { input } : {}),
-    env: { ...process.env, CUDA_VISIBLE_DEVICES: '', otc_CPU_ONLY: '1' }
+    env: { ...process.env, CUDA_VISIBLE_DEVICES: '', otc_CPU_ONLY: '1' },
+    timeout: Math.max(1, deadline - Date.now()),
+    killSignal: 'SIGKILL'
   })
+  const error = result.error && 'code' in result.error && result.error.code === 'ETIMEDOUT'
+    ? new Error('FFmpeg was still running at the end of its test limit and was killed', { cause: result.error })
+    : result.error
   return {
     stdout: result.stdout,
     stderr: result.stderr,
     status: result.status,
     signal: result.signal,
-    ...(result.error ? { error: result.error } : {})
+    ...(error ? { error } : {})
   }
 }
 
@@ -360,6 +372,7 @@ const cases: TransitionCase[] = [
 
 describe('CPU clip transition oracle', () => {
   beforeAll(() => {
+    deadline = Date.now() + hookLimit
     vi.stubEnv('otc_CPU_ONLY', '1')
     if (!existsSync(ffmpeg)) throw new Error(`missing test ffmpeg: ${ffmpeg}`)
     directory = mkdtempSync(join(tmpdir(), 'otc-clip-transition-real-'))
@@ -378,7 +391,9 @@ describe('CPU clip transition oracle', () => {
     createSource(sourceB, "lum='170-X+Y+N':cb='120+mod(X+2*N,40)':cr='70+mod(2*Y+N,80)'")
     createSource(sourceC, "lum='80+2*X+N':cb='180+mod(X+N,60)':cr='90+mod(3*Y+N,60)'")
     createSource(sourceD, "lum='25+X+Y+N':cb='70+mod(X+N,80)':cr='160+mod(2*Y+N,70)'")
-  })
+  }, hookLimit)
+
+  beforeEach(() => { deadline = Date.now() + testLimit })
 
   afterAll(() => {
     vi.unstubAllEnvs()
@@ -447,13 +462,14 @@ describe('CPU clip transition oracle', () => {
     }
     if (testCase.wholeIncoming) {
       expect(current.graph).not.toContain('[vremainder')
-      expect(current.graph).toContain('tpad=stop_mode=clone:stop_duration=0.400000,trim=duration=2.400000')
+      // The handle ends on the planned frame: 60 body frames and 12 of the 0.4 s join.
+      expect(current.graph).toContain('tpad=stop_mode=clone:stop_duration=0.433333,trim=end_frame=72')
     }
 
     // Keep the source-handle and speed cases honest: every rendered case must have
     // more than one frame and a non-zero transition graph when requested.
     expect(actual.raw.length).toBeGreaterThan(frameBytes)
-  }, 30_000)
+  }, testLimit)
 
   it('preserves native source detail at the fade entry', () => {
     const project = request([
@@ -474,5 +490,5 @@ describe('CPU clip transition oracle', () => {
       actual.raw.subarray(fadeFrame * frameBytes, (fadeFrame + 1) * frameBytes),
       expected.subarray(fadeFrame * frameBytes, (fadeFrame + 1) * frameBytes)
     )).toBe(0)
-  }, 30_000)
+  }, testLimit)
 })

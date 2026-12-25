@@ -22,18 +22,18 @@ describe('video end transitions in the editor store', () => {
     useEditorStore.setState({ session: plain, history: [], future: [] })
 
     useEditorStore.getState().applyVideoTransition('start', { effect: 'fade', duration: 1 })
-    useEditorStore.getState().applyVideoTransition('start', { effect: 'matrix', duration: 2 })
+    useEditorStore.getState().applyVideoTransition('start', { effect: 'coderain', duration: 2 })
     useEditorStore.getState().applyVideoTransition('end', { effect: 'hblur', duration: 1.5 })
-    useEditorStore.getState().applyVideoTransition('end', { effect: 'nyancat', duration: 2 })
+    useEditorStore.getState().applyVideoTransition('end', { effect: 'rainbowtrail', duration: 2 })
 
     const effects = useEditorStore.getState().session?.videoTransitions
     expect(effects).toHaveLength(2)
-    expect(effects?.[0]).toMatchObject({ start: 0, duration: 2, into: { effect: 'matrix', duration: 2 } })
-    expect(effects?.[1]).toMatchObject({ start: 8, duration: 2, out: { effect: 'nyancat', duration: 2 } })
+    expect(effects?.[0]).toMatchObject({ start: 0, duration: 2, into: { effect: 'coderain', duration: 2 } })
+    expect(effects?.[1]).toMatchObject({ start: 8, duration: 2, out: { effect: 'rainbowtrail', duration: 2 } })
 
     useEditorStore.getState().applyVideoTransition('end', undefined)
     expect(useEditorStore.getState().session?.videoTransitions).toEqual([
-      expect.objectContaining({ start: 0, duration: 2, into: { effect: 'matrix', duration: 2 } })
+      expect.objectContaining({ start: 0, duration: 2, into: { effect: 'coderain', duration: 2 } })
     ])
   })
 
@@ -91,9 +91,9 @@ describe('video end transitions in the editor store', () => {
     })
     const marked = { ...plain, marks: [3, 6], playhead: 4 }
     useEditorStore.setState({ session: marked, history: [], future: [] })
-    useEditorStore.getState().removeMarked({ effect: 'matrix', duration: 1.5 })
+    useEditorStore.getState().removeMarked({ effect: 'coderain', duration: 1.5 })
     const joined = useEditorStore.getState().session?.segments[1]
-    expect(joined?.kind !== 'freeze' ? joined?.transition : undefined).toEqual({ effect: 'matrix', duration: 1.5 })
+    expect(joined?.kind !== 'freeze' ? joined?.transition : undefined).toEqual({ effect: 'coderain', duration: 1.5 })
 
     useEditorStore.setState({ session: marked, history: [], future: [] })
     useEditorStore.getState().removeMarked(null)
@@ -106,7 +106,7 @@ describe('video end transitions in the editor store', () => {
       ...plain,
       segments: [
         { id: 'a', sourceId, sourceStart: 0, sourceEnd: 5 },
-        { id: 'b', sourceId, sourceStart: 5, sourceEnd: 10, transition: { effect: 'nyancat' as const, duration: 1 } }
+        { id: 'b', sourceId, sourceStart: 5, sourceEnd: 10, transition: { effect: 'rainbowtrail' as const, duration: 1 } }
       ],
       marks: [2],
       playhead: 1
@@ -114,12 +114,12 @@ describe('video end transitions in the editor store', () => {
     useEditorStore.setState({ session: multi, history: [], future: [] })
     useEditorStore.getState().removeMarked({ effect: 'fade', duration: 0.5 })
     const preserved = useEditorStore.getState().session?.segments[1]
-    expect(preserved?.kind !== 'freeze' ? preserved?.transition : undefined).toEqual({ effect: 'nyancat', duration: 1 })
+    expect(preserved?.kind !== 'freeze' ? preserved?.transition : undefined).toEqual({ effect: 'rainbowtrail', duration: 1 })
 
     useEditorStore.setState({ session: multi, history: [], future: [] })
     useEditorStore.getState().removeMarked(null)
     const preservedHard = useEditorStore.getState().session?.segments[1]
-    expect(preservedHard?.kind !== 'freeze' ? preservedHard?.transition : undefined).toEqual({ effect: 'nyancat', duration: 1 })
+    expect(preservedHard?.kind !== 'freeze' ? preservedHard?.transition : undefined).toEqual({ effect: 'rainbowtrail', duration: 1 })
   })
 
   it('keeps explicit None hard cuts across save/restore and scales transitions on speed-up without reload drift', async () => {

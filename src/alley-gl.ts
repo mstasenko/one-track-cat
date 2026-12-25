@@ -1,9 +1,9 @@
-import { strayFrame } from './stray-frame'
-import { isStrayTransition } from './stray-transitions'
+import { alleyFrame } from './alley-frame'
+import { isAlleyTransition } from './alley-transitions'
 
-export const strayUniform = 'uniform highp sampler2D uStray;'
+export const alleyUniform = 'uniform highp sampler2D uAlley;'
 
-export const strayBranch = `
+export const alleyBranch = `
   if (uMode >= 8 && uMode <= 11) {
     if (p <= 0.03125) {
       gl_FragColor = vec4(sampleMapped(uTexA, uRectA, vUv), 1.0);
@@ -14,8 +14,8 @@ export const strayBranch = `
       return;
     }
     vec2 uv = vec2(vUv.x, 0.5 * vUv.y);
-    float coverage = texture2D(uStray, uv).r;
-    vec4 ink = texture2D(uStray, uv + vec2(0.0, 0.5));
+    float coverage = texture2D(uAlley, uv).r;
+    vec4 ink = texture2D(uAlley, uv + vec2(0.0, 0.5));
     vec3 base = mix(sampleMapped(uTexA, uRectA, vUv),
                     sampleMapped(uTexB, uRectB, vUv), coverage);
     base = floor(base * 255.0 + 0.5) / 255.0;
@@ -32,13 +32,13 @@ export function shaderVersion(source: string, vertex: boolean, modern: boolean):
     .replaceAll('texture2D(', 'texture(').replaceAll('gl_FragColor', 'resultColor')
 }
 
-export function strayTexture(gl: WebGLRenderingContext | WebGL2RenderingContext, program: WebGLProgram) {
-  const location = gl.getUniformLocation(program, 'uStray')
+export function alleyTexture(gl: WebGLRenderingContext | WebGL2RenderingContext, program: WebGLProgram) {
+  const location = gl.getUniformLocation(program, 'uAlley')
   let texture: WebGLTexture | null = null
   return {
     update(effect: string, progress: number, aspect: number): boolean {
-      if (!isStrayTransition(effect)) return true
-      const { w, h, atlas } = strayFrame(effect, progress, aspect)
+      if (!isAlleyTransition(effect)) return true
+      const { w, h, atlas } = alleyFrame(effect, progress, aspect)
       gl.activeTexture(gl.TEXTURE2)
       texture ??= gl.createTexture()
       // WebGL1/2 createTexture returns null on context loss (DOM lib types omit null in some versions).

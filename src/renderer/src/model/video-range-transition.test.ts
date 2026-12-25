@@ -14,16 +14,16 @@ describe('video range transitions', () => {
     // Reapplying the identical intro is a no-op (avoids spurious Undo entries).
     expect(replaceVideoEndTransition(withIntro, 10, 'start', { effect: 'fade', duration: 2 })).toBe(withIntro)
 
-    const withBoth = replaceVideoEndTransition(withIntro, 10, 'end', { effect: 'matrix', duration: 1.5 })
+    const withBoth = replaceVideoEndTransition(withIntro, 10, 'end', { effect: 'coderain', duration: 1.5 })
     expect(withBoth).toHaveLength(2)
-    expect(withBoth[1]).toMatchObject({ start: 8.5, duration: 1.5, out: { effect: 'matrix', duration: 1.5 } })
-    expect(findVideoEndTransition(withBoth, 10, 'end')).toEqual({ effect: 'matrix', duration: 1.5 })
+    expect(withBoth[1]).toMatchObject({ start: 8.5, duration: 1.5, out: { effect: 'coderain', duration: 1.5 } })
+    expect(findVideoEndTransition(withBoth, 10, 'end')).toEqual({ effect: 'coderain', duration: 1.5 })
 
     // Replacing intro preserves outro cleanly.
     const updatedIntro = replaceVideoEndTransition(withBoth, 10, 'start', { effect: 'cyberglitch', duration: 1 })
     expect(updatedIntro).toHaveLength(2)
     expect(updatedIntro[0]).toMatchObject({ start: 0, duration: 1, into: { effect: 'cyberglitch', duration: 1 } })
-    expect(updatedIntro[1]).toMatchObject({ start: 8.5, duration: 1.5, out: { effect: 'matrix', duration: 1.5 } })
+    expect(updatedIntro[1]).toMatchObject({ start: 8.5, duration: 1.5, out: { effect: 'coderain', duration: 1.5 } })
 
     // Removing intro leaves outro untouched; removing outro leaves empty list.
     const onlyOutro = replaceVideoEndTransition(updatedIntro, 10, 'start', undefined)
@@ -53,23 +53,23 @@ describe('video range transitions', () => {
   it('re-anchors intro and outro transitions to the whole video start/end and clamps on very short timelines', () => {
     const prev = [
       { id: 'intro', start: 0, duration: 2, into: { effect: 'fade' as const, duration: 2 } },
-      { id: 'outro', start: 8, duration: 2, out: { effect: 'matrix' as const, duration: 2 } }
+      { id: 'outro', start: 8, duration: 2, out: { effect: 'coderain' as const, duration: 2 } }
     ]
     const shifted = [
       { id: 'intro', start: 4, duration: 2, into: { effect: 'fade' as const, duration: 2 } },
-      { id: 'outro', start: 12, duration: 2, out: { effect: 'matrix' as const, duration: 2 } }
+      { id: 'outro', start: 12, duration: 2, out: { effect: 'coderain' as const, duration: 2 } }
     ]
     const anchored = reanchorVideoEndTransitions(prev, 10, shifted, 14)
     expect(anchored).toEqual([
       { id: 'intro', start: 0, duration: 2, into: { effect: 'fade', duration: 2 } },
-      { id: 'outro', start: 12, duration: 2, out: { effect: 'matrix', duration: 2 } }
+      { id: 'outro', start: 12, duration: 2, out: { effect: 'coderain', duration: 2 } }
     ])
 
     // Shortening a 10s video with 2s intro + 2s outro down to 3s fits both cleanly without overlap.
     const tightened = reanchorVideoEndTransitions(prev, 10, [], 3)
     expect(tightened).toEqual([
       { id: 'intro', start: 0, duration: 1.5, into: { effect: 'fade', duration: 1.5 } },
-      { id: 'outro', start: 1.5, duration: 1.5, out: { effect: 'matrix', duration: 1.5 } }
+      { id: 'outro', start: 1.5, duration: 1.5, out: { effect: 'coderain', duration: 1.5 } }
     ])
   })
 

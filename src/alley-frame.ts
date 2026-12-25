@@ -1,7 +1,7 @@
-import { strayGrid, strayProgress, straySampler, type StrayTransitionEffect } from './stray-transitions'
+import { alleyGrid, alleyProgress, alleySampler, type AlleyTransitionEffect } from './alley-transitions'
 
-export interface StrayFrame {
-  effect: StrayTransitionEffect
+export interface AlleyFrame {
+  effect: AlleyTransitionEffect
   w: number
   h: number
   p: number
@@ -9,13 +9,13 @@ export interface StrayFrame {
   mask?: string
 }
 
-let recent: StrayFrame | undefined
+let recent: AlleyFrame | undefined
 
 // Top half is coverage. Bottom half is straight RGBA. Video UVs remain continuous.
-function raster(effect: StrayTransitionEffect, w: number, h: number, p: number): StrayFrame {
+function raster(effect: AlleyTransitionEffect, w: number, h: number, p: number): AlleyFrame {
   const bytes = 4 * w * h
   const atlas = new Uint8Array(bytes * 2)
-  const sample = straySampler(effect, p, w / h)
+  const sample = alleySampler(effect, p, w / h)
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const s = sample(x, y)
@@ -31,15 +31,15 @@ function raster(effect: StrayTransitionEffect, w: number, h: number, p: number):
   return { effect, w, h, p, atlas }
 }
 
-export function strayFrame(effect: StrayTransitionEffect, progress: number, aspect: number): StrayFrame {
-  const [w, h] = strayGrid(aspect)
-  const p = strayProgress(progress)
+export function alleyFrame(effect: AlleyTransitionEffect, progress: number, aspect: number): AlleyFrame {
+  const [w, h] = alleyGrid(aspect)
+  const p = alleyProgress(progress)
   if (recent?.effect === effect && recent.p === p && recent.w === w) return recent
   recent = raster(effect, w, h, p)
   return recent
 }
 
-function maskRow(frame: StrayFrame, y: number, paths: Map<number, string>): void {
+function maskRow(frame: AlleyFrame, y: number, paths: Map<number, string>): void {
   const { w, atlas } = frame
   const mask = (x: number): number => atlas[4 * (w * y + x)] ?? 0
   for (let x = 0; x < w;) {
@@ -51,8 +51,8 @@ function maskRow(frame: StrayFrame, y: number, paths: Map<number, string>): void
   }
 }
 
-export function strayMaskImage(effect: StrayTransitionEffect, progress: number, aspect = 16 / 9): string {
-  const frame = strayFrame(effect, progress, aspect)
+export function alleyMaskImage(effect: AlleyTransitionEffect, progress: number, aspect = 16 / 9): string {
+  const frame = alleyFrame(effect, progress, aspect)
   if (frame.mask) return frame.mask
   const { w, h } = frame
   const paths = new Map<number, string>()
@@ -62,11 +62,4 @@ export function strayMaskImage(effect: StrayTransitionEffect, progress: number, 
     `preserveAspectRatio="none" shape-rendering="crispEdges" fill="white">${content}</svg>`
   frame.mask = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`
   return frame.mask
-}
-
-export function drawStrayLight(context: CanvasRenderingContext2D, frame: StrayFrame): void {
-  const { atlas, w, h } = frame
-  const image = context.createImageData(w, h)
-  image.data.set(atlas.subarray(4 * w * h))
-  context.putImageData(image, 0, 0)
 }

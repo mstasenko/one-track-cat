@@ -7,16 +7,21 @@
 
 import type { ProjectCanvas, TransitionEffect } from '@shared/types'
 import { shortFrameRect } from '@shared/short-frame'
-import { shaderVersion, strayBranch, strayTexture, strayUniform } from '@shared/stray-gl'
-import type { StrayTransitionEffect } from '@shared/stray-transitions'
+import { shaderVersion, alleyBranch, alleyTexture, alleyUniform } from '@shared/alley-gl'
+import type { AlleyTransitionEffect } from '@shared/alley-transitions'
+import { isRunnerTransition, type RunnerTransitionEffect } from '@shared/transitions/registry'
+import { createTransitionRunner, type TransitionRunner } from '@shared/transitions/runner'
+import { glitchTearPixels } from '@shared/cyberpunk-transitions'
+import { shockwavePushPixels } from '@shared/shader-transitions'
 
 export type GpuTransitionEffect =
   | 'vortex' | 'ripple' | 'shockwave'
   | 'cyberglitch' | 'cyberscan' | 'holowipe' | 'datamosh'
   | 'pixelize'
-  | StrayTransitionEffect
+  | AlleyTransitionEffect
+  | RunnerTransitionEffect
 
-const GPU_EFFECT_MODE: Record<GpuTransitionEffect, number> = {
+const GPU_EFFECT_MODE: Record<Exclude<GpuTransitionEffect, RunnerTransitionEffect>, number> = {
   vortex: 0,
   ripple: 1,
   shockwave: 2,
@@ -25,14 +30,14 @@ const GPU_EFFECT_MODE: Record<GpuTransitionEffect, number> = {
   holowipe: 5,
   datamosh: 6,
   pixelize: 7,
-  straydigitize: 8,
-  straydefluxor: 9,
-  strayneon: 10,
-  straysentinel: 11
+  pixeldigitize: 8,
+  uvburst: 9,
+  alleyneon: 10,
+  scansweep: 11
 }
 
 export function isGpuTransitionEffect(effect: TransitionEffect | undefined): effect is GpuTransitionEffect {
-  return effect !== undefined && effect in GPU_EFFECT_MODE
+  return effect !== undefined && (effect in GPU_EFFECT_MODE || isRunnerTransition(effect))
 }
 
 const VERTEX_SHADER = `
@@ -54,7 +59,10 @@ uniform vec4 uRectB;
 uniform float uProgress;
 uniform float uAspect;
 uniform int uMode;
-${strayUniform}
+// Project canvas size and the effect's export displacement in its pixels (Shockwave push, Cyberpunk glitch tear).
+uniform vec2 uCanvas;
+uniform float uDisplacePx;
+${alleyUniform}
 
 float wrapMirror(float v) {
   float m = mod(v, 2.0);
@@ -101,7 +109,8 @@ void main() {
     float ringR = -0.04 + p * 1.12;
     float dist = (r - ringR) / 0.11;
     float ring = exp(-dist * dist) * env;
-    vec2 w = vUv + d * invR * (ring * 0.16);
+    // As export's displace map: push / (|d| + 0.05) along d, in canvas pixels.
+    vec2 w = vUv + d / (length(d) + 0.05) * ring * uDisplacePx / uCanvas;
     float m = clamp((ringR - r + 0.04) / 0.08, 0.0, 1.0);
     vec3 col = mix(sampleMapped(uTexA, uRectA, w), sampleMapped(uTexB, uRectB, w), m) + vec3(ring * 0.34);
     gl_FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
@@ -112,7 +121,7 @@ void main() {
     float band = min(19.0, floor(vUv.y * 20.0));
     float stepT = floor(p * 16.0);
     float h = sin(band * 27.3 + stepT * 11.7);
-    float tear = abs(h) > 0.52 ? sign(h) * 0.085 * env : 0.0;
+    float tear = abs(h) > 0.52 ? sign(h) * uDisplacePx * env / uCanvas.x : 0.0;
     float ca = 0.028 * env;
     float thresh = (mod(band * 7.0 + 3.0, 20.0) / 19.0) * 0.72 + 0.08;
     float m = p > thresh ? 1.0 : clamp((p - 0.82) / 0.18, 0.0, 1.0);
@@ -187,7 +196,7 @@ void main() {
     gl_FragColor = vec4(col, 1.0);
     return;
   }
-${strayBranch}
+${alleyBranch}
   // Mode 6: Neon warp (datamosh) — taper warp near edges so HUD/timestamps never mirror-fold
   float edgeFade = clamp(min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y)) / 0.14, 0.0, 1.0);
   float warp = pow(max(r, 0.0001), 1.35) * 0.22 * env * edgeFade;
@@ -315,7 +324,8 @@ export function createWebGlTransitionRenderer(canvasElement: HTMLCanvasElement):
   const buffer = gl.createBuffer()
   const texA = configureTexture(gl)
   const texB = configureTexture(gl)
-  const stray = strayTexture(gl, program)
+  const alley = alleyTexture(gl, program)
+  let runner: TransitionRunner | undefined
   gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
   const aPos = gl.getAttribLocation(program, 'aPos')
@@ -326,6 +336,8 @@ export function createWebGlTransitionRenderer(canvasElement: HTMLCanvasElement):
   const uProgress = gl.getUniformLocation(program, 'uProgress')
   const uAspect = gl.getUniformLocation(program, 'uAspect')
   const uMode = gl.getUniformLocation(program, 'uMode')
+  const uCanvas = gl.getUniformLocation(program, 'uCanvas')
+  const uDisplacePx = gl.getUniformLocation(program, 'uDisplacePx')
 
   return {
     render({ effect, progress, canvas, fit, shortPosition, outgoing, incoming }) {
@@ -345,25 +357,33 @@ export function createWebGlTransitionRenderer(canvasElement: HTMLCanvasElement):
       }
       const aspect = canvas.height > 0 ? canvas.width / canvas.height : 16 / 9
       gl.viewport(0, 0, targetW, targetH)
+      const rectA = uvRectForVideo(outgoing ?? 'black', canvas, fit, shortPosition)
+      const rectB = uvRectForVideo(incoming ?? 'black', canvas, fit, shortPosition)
+      if (isRunnerTransition(effect)) {
+        if (!gl2) return false
+        runner ??= createTransitionRunner(gl2)
+        return runner.drawPreview(effect, progress, { from: rectA, to: rectB }, aspect, [targetW, targetH])
+      }
       gl.useProgram(program)
-      if (!stray.update(effect, progress, aspect)) return false
+      if (!alley.update(effect, progress, aspect)) return false
       gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
       gl.enableVertexAttribArray(aPos)
       gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
       gl.uniform1i(uTexA, 0)
       gl.uniform1i(uTexB, 1)
-      const rectA = uvRectForVideo(outgoing ?? 'black', canvas, fit, shortPosition)
-      const rectB = uvRectForVideo(incoming ?? 'black', canvas, fit, shortPosition)
       gl.uniform4f(uRectA, rectA[0], rectA[1], rectA[2], rectA[3])
       gl.uniform4f(uRectB, rectB[0], rectB[1], rectB[2], rectB[3])
       gl.uniform1f(uProgress, progress)
       gl.uniform1f(uAspect, aspect)
       gl.uniform1i(uMode, GPU_EFFECT_MODE[effect])
+      gl.uniform2f(uCanvas, canvas.width, canvas.height)
+      gl.uniform1f(uDisplacePx, effect === 'shockwave' ? shockwavePushPixels(canvas.width, canvas.height) : glitchTearPixels(canvas.width, canvas.height))
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
       return true
     },
     dispose() {
-      stray.dispose()
+      runner?.dispose()
+      alley.dispose()
       gl.deleteTexture(texA)
       gl.deleteTexture(texB)
       gl.deleteBuffer(buffer)

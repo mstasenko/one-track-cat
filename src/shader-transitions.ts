@@ -1,3 +1,6 @@
+import { fineMaskGrid, maskedRevealFilters } from './cat-transitions'
+import { clipFadeFilter } from './clip-fade'
+
 export type ShaderTransitionEffect = 'vortex' | 'ripple' | 'shockwave' | 'hexshatter'
 
 const SHADER_EFFECTS = new Set<string>(['vortex', 'ripple', 'shockwave', 'hexshatter'])
@@ -91,16 +94,14 @@ function displacePipeline(
   incomingInput: string,
   outgoing: string,
   incoming: string,
-  mixed: string,
   fps: number,
   duration: number,
   width: number,
   height: number,
   dxDelta: string,
   dyDelta: string,
-  xfadeSpec: string
+  blend: (outWarped: string, inWarped: string) => string[]
 ): string[] {
-  const safeDuration = Math.max(0.05, duration).toFixed(6)
   const streamDuration = (Math.max(0.05, duration) + 1 / Math.max(1, fps)).toFixed(6)
   const { w: mw, h: mh } = mapDimensions(width, height)
   const xm1 = `[${outgoing}xm1]`
@@ -118,12 +119,18 @@ function displacePipeline(
     `color=c=gray:s=${mw}x${mh}:r=${fps}:d=${streamDuration},format=yuv420p,${mapFilter(dyDelta)},scale=${width}:${height},split=2${ym1}${ym2}`,
     `${outgoingInput}${xm1}${ym1}displace=edge=mirror${outWarped}`,
     `${incomingInput}${xm2}${ym2}displace=edge=mirror${inWarped}`,
-    `${outWarped}${inWarped}xfade=transition=${xfadeSpec}:duration=${safeDuration}:offset=0${mixed}`
+    ...blend(outWarped, inWarped)
   ]
 }
 
-const HEX_SHATTER_XFADE_EXPR =
-  'if(gt(1-P,((floor(X/W*12)/12)*0.45+abs(sin(floor(X/W*12)*12.9898+floor(Y/H*7+0.5*mod(floor(X/W*12),2))*78.233))*0.55)*0.92),B,A)'
+function hexShatterMask(p: string): string {
+  return `255*gt(${p},((floor(X/W*12)/12)*0.45+abs(sin(floor(X/W*12)*12.9898+floor(Y/H*7+0.5*mod(floor(X/W*12),2))*78.233))*0.55)*0.92)`
+}
+
+/** Peak ring push of Shockwave in output pixels: export and the main player's shader both use it. */
+export function shockwavePushPixels(width: number, height: number): number {
+  return Math.min(108, Math.max(8, Math.round(Math.min(width, height) * 0.14)))
+}
 
 /** Builds FFmpeg pixel-shader / geometric-warp filter steps (`null` for non-shader effects). */
 export function shaderTransitionFilters(
@@ -139,7 +146,6 @@ export function shaderTransitionFilters(
   height: number
 ): string[] | null {
   const safeDur = Math.max(0.05, duration)
-  const formattedDuration = safeDur.toFixed(6)
   const streamDuration = (safeDur + 1 / Math.max(1, fps)).toFixed(6)
   const ratio = height > 0 ? width / height : 16 / 9
   const shortDim = Math.min(width, height)
@@ -155,38 +161,44 @@ export function shaderTransitionFilters(
   if (effect === 'vortex') {
     const vortexAmp = Math.min(112, Math.max(8, Math.round(shortDim * 0.16)))
     const strength = `${vortexAmp}*${env}*${borderFade}*exp(-3.2*pow(${r},2))`
-    const easeFade = "custom:expr='A*(P*P*(3-2*P))+B*(1-P*P*(3-2*P))'"
     return displacePipeline(
-      outgoingInput, incomingInput, outgoing, incoming, mixed, fps, duration, width, height,
+      outgoingInput, incomingInput, outgoing, incoming, fps, duration, width, height,
       `${strength}*(-${dy}/${diag})`,
       `${strength}*(${dx}/${diag})`,
-      easeFade
+      (a, b) => [`${a}${b}${clipFadeFilter(`${outgoing}vortex`, safeDur, fps)}${mixed}`]
     )
   }
   if (effect === 'ripple') {
     const rippleAmp = Math.min(88, Math.max(6, Math.round(shortDim * 0.10)))
     const amp = `${rippleAmp}*${env}*exp(-2.2*${r})*sin(24*${r}-12*${p})/(${r}*${diag}+0.05)`
     // Start wave reveal behind center so p=0 has zero center spot.
-    const rippleMix = `clip(((1-P)*1.32-${r})/0.28,0,1)`
+    const rippleMix = `255*clip((${p}*1.32-${r})/0.28,0,1)`
     return displacePipeline(
-      outgoingInput, incomingInput, outgoing, incoming, mixed, fps, duration, width, height,
+      outgoingInput, incomingInput, outgoing, incoming, fps, duration, width, height,
       `${amp}*${dx}`,
       `${amp}*${dy}`,
-      `custom:expr='A*(1-${rippleMix})+B*${rippleMix}'`
+      (a, b) => [
+        ...maskedRevealFilters(a, b, `${outgoing}ripple`, `[${outgoing}ripplemix]`, fps, duration, width, height,
+          rippleMix, mapDimensions(width, height), 'bilinear'),
+        `[${outgoing}ripplemix]format=yuv420p${mixed}`
+      ]
     )
   }
   if (effect === 'shockwave') {
-    const shockAmp = Math.min(108, Math.max(8, Math.round(shortDim * 0.14)))
+    const shockAmp = shockwavePushPixels(width, height)
     const ringR = `(-0.04+1.12*${p})`
     const ring = `${shockAmp}*${env}*exp(-pow((${r}-${ringR})/0.11,2))/(${r}*${diag}+0.05)`
     const shockBase = `[${outgoing}shockbase]`
     const shockRim = `[${outgoing}shockrim]`
-    const shockMix = `clip(((-0.04+1.12*(1-P))-${r}+0.04)/0.08,0,1)`
+    // The reveal edge is only 0.08 of the radius wide: twice the map grid keeps it smooth.
+    const shockMix = `255*clip((1.12*${p}-${r})/0.08,0,1)`
+    const grid = mapDimensions(width, height)
     const baseSteps = displacePipeline(
-      outgoingInput, incomingInput, outgoing, incoming, shockBase, fps, duration, width, height,
+      outgoingInput, incomingInput, outgoing, incoming, fps, duration, width, height,
       `${ring}*${dx}`,
       `${ring}*${dy}`,
-      `custom:expr='A*(1-${shockMix})+B*${shockMix}'`
+      (a, b) => maskedRevealFilters(a, b, `${outgoing}shock`, shockBase, fps, duration, width, height,
+        shockMix, { w: grid.w * 2, h: grid.h * 2 }, 'bilinear')
     )
     const { w: mw, h: mh } = mapDimensions(width, height)
     const rimAlpha = `clip(175*${env}*exp(-pow((${r}-${ringR})/0.09,2)),0,255)`
@@ -197,7 +209,11 @@ export function shaderTransitionFilters(
     ]
   }
   if (effect === 'hexshatter') {
-    return [`${outgoingInput}${incomingInput}xfade=transition=custom:expr='${HEX_SHATTER_XFADE_EXPR}':duration=${formattedDuration}:offset=0${mixed}`]
+    return [
+      ...maskedRevealFilters(outgoingInput, incomingInput, `${outgoing}hex`, `[${outgoing}hexmix]`, fps, duration, width, height,
+        hexShatterMask(p), fineMaskGrid(width, height), 'neighbor'),
+      `[${outgoing}hexmix]format=yuv420p${mixed}`
+    ]
   }
   return null
 }

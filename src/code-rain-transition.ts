@@ -1,11 +1,11 @@
 /**
- * Matrix digital rain transition (`matrix`): staggered falling columns of crisp
+ * Code rain transition (`coderain`): staggered falling columns of crisp
  * 3x5 procedural phosphor glyphs with blazing white-mint heads and decaying
  * neon-green code trails, revealing the incoming clip behind each column front.
  * Shared across Canvas 2D live preview, CSS SVG column mask, and FFmpeg export.
  */
 
-export interface MatrixPixelSample {
+export interface CodeRainPixelSample {
   /** 0 = outgoing clip A, 1 = incoming clip B. */
   mix: number
   r: number
@@ -18,7 +18,7 @@ function clamp01(value: number): number {
   return Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0))
 }
 
-function matrixGrid(aspectRatio: number): { cols: number; rows: number } {
+function codeRainGrid(aspectRatio: number): { cols: number; rows: number } {
   const portrait = Number.isFinite(aspectRatio) && aspectRatio > 0 && aspectRatio < 1
   // Matches exact 4x6 pixel glyph cells on 128x72 (landscape) and 72x128 (portrait).
   return portrait ? { cols: 18, rows: 21 } : { cols: 32, rows: 12 }
@@ -30,10 +30,10 @@ function columnHeadV(col: number, p: number): number {
   return -0.06 + (p - delay) * speed
 }
 
-/** Evaluates one pixel of the Matrix digital rain transition for Canvas 2D preview. */
-export function evalMatrixPixel(u: number, v: number, progress: number, aspectRatio = 16 / 9): MatrixPixelSample {
+/** Evaluates one pixel of the code rain transition for Canvas 2D preview. */
+export function evalCodeRainPixel(u: number, v: number, progress: number, aspectRatio = 16 / 9): CodeRainPixelSample {
   const p = clamp01(progress)
-  const { cols, rows } = matrixGrid(aspectRatio)
+  const { cols, rows } = codeRainGrid(aspectRatio)
   const col = Math.min(cols - 1, Math.max(0, Math.floor(u * cols)))
   const row = Math.min(rows - 1, Math.max(0, Math.floor(v * rows)))
   const headV = columnHeadV(col, p)
@@ -81,13 +81,13 @@ export function evalMatrixPixel(u: number, v: number, progress: number, aspectRa
 }
 
 /** Synchronized column-by-column SVG reveal mask for CSS main-player preview. */
-export function matrixMaskImage(progress: number, aspectRatio = 16 / 9): string {
+export function codeRainMaskImage(progress: number, aspectRatio = 16 / 9): string {
   const p = clamp01(progress)
   if (p >= 0.96) {
     const full = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' preserveAspectRatio='none'><rect width='100' height='100' fill='white'/></svg>"
     return `url("data:image/svg+xml,${encodeURIComponent(full)}")`
   }
-  const { cols } = matrixGrid(aspectRatio)
+  const { cols } = codeRainGrid(aspectRatio)
   const colW = 100 / cols
   const rects: string[] = []
   for (let col = 0; col < cols; col += 1) {
@@ -111,18 +111,18 @@ function columnExprs(p: string, cols: number): { col: string; headV: string } {
   return { col, headV }
 }
 
-/** Grayscale reveal mask (0..255) for staggered Matrix column reveal (`alphamerge`). */
-export function matrixMaskLumExpr(p: string, aspectRatio: number): string {
-  const { cols } = matrixGrid(aspectRatio)
+/** Grayscale reveal mask (0..255) for the staggered code rain column reveal (`alphamerge`). */
+export function codeRainMaskLumExpr(p: string, aspectRatio: number): string {
+  const { cols } = codeRainGrid(aspectRatio)
   const { headV } = columnExprs(p, cols)
   const entry = `clip(${p}/0.05,0,1)`
   const tail = `clip((${p}-0.80)/0.20,0,1)`
   return `round(255*if(lt(${VY},${headV}-0.02),${entry},${tail}))`
 }
 
-/** FFmpeg RGBA `geq` expressions for crisp pixel-art Matrix digital rain glyphs. */
-export function matrixOverlayExprs(p: string, aspectRatio: number): { r: string; g: string; b: string; a: string } {
-  const { cols, rows } = matrixGrid(aspectRatio)
+/** FFmpeg RGBA `geq` expressions for crisp pixel-art code rain glyphs. */
+export function codeRainOverlayExprs(p: string, aspectRatio: number): { r: string; g: string; b: string; a: string } {
+  const { cols, rows } = codeRainGrid(aspectRatio)
   const { col, headV } = columnExprs(p, cols)
   const row = `min(${rows - 1},floor(${VY}*${rows}))`
   const gx = `floor((${UX}*${cols}-${col})*4)`
@@ -137,10 +137,13 @@ export function matrixOverlayExprs(p: string, aspectRatio: number): { r: string;
   const inPre = `(lt(${dist},0)*gt(${dist},-0.16))`
   const trail = `pow(clip(1-${dist}/0.58,0,1),1.4)`
   const curtain = `(clip(1-${dist}/0.30,0,1)*0.48)`
+  const headAlpha = `clip(if(${glyph},250,143)*${endFade},0,255)`
+  const trailAlpha = `clip(if(${glyph},clip(${trail}*1.05,0,1)*255,${curtain}*255)*${endFade},0,255)`
+  const preAlpha = `if(${inPre}*${glyph},clip(clip(1+${dist}/0.16,0,1)*72*${entry}*${endFade},0,255),0)`
   return {
     r: `if(${inHead},if(${glyph},228,24),if(${inTrail},if(${glyph},clip(16+${trail}*68,0,255),2),12))`,
     g: `if(${inHead},if(${glyph},255,215),if(${inTrail},if(${glyph},255,24),185))`,
     b: `if(${inHead},if(${glyph},238,86),if(${inTrail},if(${glyph},clip(52+${trail}*58,0,255),10),64))`,
-    a: `if(${inHead},clip(if(${glyph},250,143)*${endFade},0,255),if(${inTrail},clip(if(${glyph},clip(${trail}*1.05,0,1)*255,${curtain}*255)*${endFade},0,255),if(${inPre}*${glyph},clip(clip(1+${dist}/0.16,0,1)*72*${entry}*${endFade},0,255),0)))`
+    a: `if(${inHead},${headAlpha},if(${inTrail},${trailAlpha},${preAlpha}))`
   }
 }

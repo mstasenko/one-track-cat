@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import type { ExportRequest, VideoRangeTransition } from '../types'
+import { catPounceTransform } from '../pounce-transition'
+import { activeComplexRangeTransitionAtTime } from '../renderer/src/model/video-range-transition'
 import { ffmpegPath } from './binaries'
 import { addVideoRangeTransitionFilters } from './video-range-transition'
 
@@ -135,6 +137,15 @@ function meanLuma(frame: Buffer): number {
   return total / Math.max(1, frame.length)
 }
 
+/** Mean of the 4x4 pixels at the centre of a grey frame. */
+function centreLuma(frame: Buffer): number {
+  let total = 0
+  for (let y = height / 2 - 2; y < height / 2 + 2; y += 1) {
+    total += meanLuma(frame.subarray((y * width + width / 2 - 2) * 3, (y * width + width / 2 + 2) * 3))
+  }
+  return total / 4
+}
+
 function maxDifference(left: Buffer, right: Buffer): number {
   let maximum = 0
   for (let index = 0; index < frameBytes; index += 1) {
@@ -211,5 +222,19 @@ describe('CPU video range transition graph', () => {
         throw new Error(`fractional frame ${index} differs by ${difference}: actual=${meanLuma(output)} reference=${meanLuma(expected)}`)
       }
     }
+  }, 30_000)
+
+  it('draws a Cat pounce Outro on the preview clock and ends on one black frame', () => {
+    const config: RenderConfig = { fps: 24, duration: 2, frameCount: 48, source: 'white' }
+    const outro: VideoRangeTransition = { id: 'pounce-outro', start: 1.5, duration: 0.5, out: { effect: 'catpounce', duration: 0.5 } }
+    const actual = frames(render(helperGraph(outro, config), config), config.frameCount)
+    const canvas = { width, height, fps: config.fps }
+    for (let index = 30; index < config.frameCount; index += 1) {
+      // White under a black veil as opaque as the preview draws it at this frame.
+      const active = activeComplexRangeTransitionAtTime([outro], index / config.fps, canvas)
+      const expected = 255 * (1 - (active ? catPounceTransform(active.progress).incomingOpacity : 0))
+      expect(Math.abs(centreLuma(actual[index] ?? Buffer.alloc(frameBytes)) - expected), `frame ${index}`).toBeLessThanOrEqual(3)
+    }
+    expect(Math.max(...(actual[config.frameCount - 1] ?? []))).toBeLessThanOrEqual(2)
   }, 30_000)
 })

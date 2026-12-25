@@ -1,19 +1,21 @@
 import { smoothstep, smoothstepExpression } from './focus-zoom'
-import { richCatOverlayFilters } from './cat-transitions'
+import { maskedRevealFilters, richCatOverlayFilters } from './cat-transitions'
 import { cyberpunkTransitionFilters, envelopeChromaFilters } from './cyberpunk-transitions'
+import { catPounceFilters } from './pounce-transition'
 import { shaderTransitionFilters } from './shader-transitions'
-import { strayTransitionFilters } from './stray-filters'
-import type { StrayTransitionEffect } from './stray-transitions'
+import { alleyTransitionFilters } from './alley-filters'
+import type { AlleyTransitionEffect } from './alley-transitions'
 
 export { catEyeClipPath, catHeadMaskImage, catPawMaskImage } from './cat-shapes'
 export { cyberpunkMaskImage } from './cyberpunk-transitions'
-export { matrixMaskImage } from './matrix-transition'
-export { strayMaskImage } from './stray-frame'
+export { codeRainMaskImage } from './code-rain-transition'
+export { catPounceTransform } from './pounce-transition'
+export { alleyMaskImage } from './alley-frame'
 
 export type CreativeTransitionEffect =
   | 'glitch' | 'cyberglitch' | 'cyberscan' | 'holowipe' | 'datamosh'
-  | StrayTransitionEffect
-  | 'matrix' | 'pullout' | 'nyancat' | 'catlaser' | 'catclaw' | 'cateye' | 'catpaw' | 'cathead' | 'catpounce'
+  | AlleyTransitionEffect
+  | 'coderain' | 'pullout' | 'rainbowtrail' | 'catlaser' | 'catclaw' | 'cateye' | 'catpaw' | 'cathead' | 'catpounce'
 
 const CLAW_CENTERS = [-0.5, 0, 0.5] as const
 const CLAW_STAGGER = [0, 0.13, 0.26] as const
@@ -31,37 +33,6 @@ function svgMask(content: string): string {
 export function pullOutScale(progress: number): number {
   const eased = smoothstep(clamp01(progress))
   return 1 + 0.6 * (1 - eased)
-}
-
-/**
- * Cat pounce motion: brief crouch-wiggle anticipation (0..0.4), then an
- * explosive forward leap into the incoming clip (0.4..1.0).
- */
-export function catPounceTransform(progress: number): {
-  outgoing: string
-  incoming: string
-  incomingOpacity: number
-} {
-  const p = clamp01(progress)
-  if (p < 0.4) {
-    const t = p / 0.4
-    const wiggle = Math.sin(t * Math.PI * 3) * 3.5 * (1 - t * 0.3)
-    const crouchY = 1 - Math.sin(t * Math.PI) * 0.06
-    const crouchX = 1 + Math.sin(t * Math.PI) * 0.04
-    return {
-      outgoing: `scale(${crouchX.toFixed(4)}, ${crouchY.toFixed(4)}) rotate(${wiggle.toFixed(2)}deg)`,
-      incoming: 'scale(1.3500)',
-      incomingOpacity: 0
-    }
-  }
-  const leap = smoothstep((p - 0.4) / 0.6)
-  const outScale = 1 + leap * 0.85
-  const inScale = 1 + (1 - leap) * 0.35
-  return {
-    outgoing: `scale(${outScale.toFixed(4)})`,
-    incoming: `scale(${inScale.toFixed(4)})`,
-    incomingOpacity: leap
-  }
 }
 
 /**
@@ -110,21 +81,26 @@ export function glitchMaskImage(progress: number): string {
   return svgMask(rects.join(''))
 }
 
-// Keep every FFmpeg xfade custom expression strictly stateless (no st()/ld() registers):
-// FFmpeg's slice-threaded xfade shares AVExpr register state across worker threads.
-const TAIL_BLEND_EXPR = 'clip(((1-P)-0.78)/0.22,0,1)'
-
-function clawTerm(delay: number, center: number): string {
-  const prog = `max(0,min(1,(1-P-${delay})*1.35))`
+function clawTerm(p: string, delay: number, center: number): string {
+  const prog = `max(0,min(1,(${p}-${delay})*1.35))`
   return `(gt(${prog},0)*lt((X/W+Y/H)*0.5,${prog}*1.4)*lt(abs(Y/H-X/W-(${center})),0.05+pow(${prog},2)*0.48))`
 }
 
-const CAT_CLAW_XFADE_EXPR = `if(${clawTerm(0, -0.5)}+${clawTerm(0.13, 0)}+${clawTerm(0.26, 0.5)},B,A*(1-${TAIL_BLEND_EXPR})+B*${TAIL_BLEND_EXPR})`
+/** Claws reveal the incoming clip at once; the rest crossfades over the last 22 %. */
+function catClawMask(p: string): string {
+  return `if(${clawTerm(p, 0, -0.5)}+${clawTerm(p, 0.13, 0)}+${clawTerm(p, 0.26, 0.5)},255,255*clip((${p}-0.78)/0.22,0,1))`
+}
 
-const GLITCH_XFADE_EXPR =
-  'if(gt(1-P,abs(sin(floor(Y/H*16)*19.7+floor((1-P)*12)*7.3))*0.85+0.05),B,A)'
+/**
+ * Sixteen bands switch to the incoming clip in a pattern that changes twelve times. Progress is counted in frames, so the
+ * step changes on exact frames rather than wherever rounded timestamps land; each band is one full-height grid row.
+ */
+function glitchMask(fps: number, duration: number): string {
+  const p = `(N/${fps * duration})`
+  return `255*gt(${p},abs(sin(floor(Y/H*16)*19.7+floor(${p}*12+0.000001)*7.3))*0.85+0.05)`
+}
 
-/** Builds FFmpeg filter-graph steps for custom creative transitions (`null` for stock xfade). */
+/** Builds FFmpeg filter-graph steps for custom creative transitions (`null` for stock xfade); `black` names a black input. */
 export function creativeTransitionFilters(
   effect: string,
   outgoingInput: string,
@@ -135,7 +111,8 @@ export function creativeTransitionFilters(
   fps: number,
   duration: number,
   width: number,
-  height: number
+  height: number,
+  black?: 'outgoing' | 'incoming'
 ): string[] | null {
   const shaderSteps = shaderTransitionFilters(
     effect, outgoingInput, incomingInput, outgoing, incoming, mixed, fps, duration, width, height
@@ -145,14 +122,14 @@ export function creativeTransitionFilters(
     effect, outgoingInput, incomingInput, outgoing, incoming, mixed, fps, duration, width, height
   )
   if (cyberSteps) return cyberSteps
-  const straySteps = strayTransitionFilters(
+  const alleySteps = alleyTransitionFilters(
     effect, outgoingInput, incomingInput, outgoing, mixed, fps, duration, width, height
   )
-  if (straySteps) return straySteps
+  if (alleySteps) return alleySteps
   const formattedDuration = Math.max(0, duration).toFixed(6)
   const richCat = richCatOverlayFilters(
     effect, outgoingInput, incomingInput, outgoing, mixed, fps, duration, width, height,
-    effect === 'catclaw' ? CAT_CLAW_XFADE_EXPR : undefined
+    effect === 'catclaw' ? catClawMask : undefined
   )
   if (richCat) return richCat
   if (effect === 'glitch') {
@@ -161,7 +138,8 @@ export function creativeTransitionFilters(
     const shift = Math.max(2, Math.round(Math.min(width, height) / 100))
     const raw = `[${outgoing}glr]`
     return [
-      `${outgoingInput}${incomingInput}xfade=transition=custom:expr='${GLITCH_XFADE_EXPR}':duration=${formattedDuration}:offset=0${raw}`,
+      ...maskedRevealFilters(outgoingInput, incomingInput, `${outgoing}gl`, raw, fps, safeDur, width, height,
+        glitchMask(fps, safeDur), { w: 2, h: height }, 'neighbor'),
       ...envelopeChromaFilters(raw, `${outgoing}gl`, shift, fps, safeDur, streamDur, width, height, mixed)
     ]
   }
@@ -174,19 +152,6 @@ export function creativeTransitionFilters(
       `${outgoingInput}${inLabel}xfade=transition=fade:duration=${formattedDuration}:offset=0${mixed}`
     ]
   }
-  if (effect === 'catpounce') {
-    const frames = Math.max(1, fps * duration)
-    const leap = smoothstepExpression(`max(0,(on/${frames}-0.4)/0.6)`)
-    const outLabel = `[${outgoing}pounce]`
-    const inLabel = `[${incoming}pounce]`
-    const blend = "custom:expr='if(gt(P,0.6),A,A*(P/0.6)+B*(1-P/0.6))'"
-    // Keep zoom >= 1.04 during the crouch (p < 0.4) so zoompan has horizontal slack for the wiggle.
-    const outZoom = `if(lt(on/${frames},0.4),1.04,1.04+0.81*${leap})`
-    return [
-      `${outgoingInput}zoompan=z='${outZoom}':x='iw/2-(iw/zoom/2)+sin(on*0.9)*iw*0.015*lt(on/${frames},0.4)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${fps},settb=AVTB,setpts=N/${fps}/TB,fps=${fps},format=yuv420p${outLabel}`,
-      `${incomingInput}zoompan=z='1+0.35*(1-${leap})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${fps},settb=AVTB,setpts=N/${fps}/TB,fps=${fps},format=yuv420p${inLabel}`,
-      `${outLabel}${inLabel}xfade=transition=${blend}:duration=${formattedDuration}:offset=0${mixed}`
-    ]
-  }
+  if (effect === 'catpounce') return catPounceFilters(outgoingInput, incomingInput, outgoing, incoming, mixed, fps, duration, black)
   return null
 }

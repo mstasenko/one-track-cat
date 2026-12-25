@@ -1,10 +1,10 @@
-export const strayEffects = ['straydigitize', 'straydefluxor', 'strayneon', 'straysentinel'] as const
-export type StrayTransitionEffect = typeof strayEffects[number]
-export function isStrayTransition(effect: string): effect is StrayTransitionEffect {
-  return strayEffects.some(id => id === effect)
+export const alleyEffects = ['pixeldigitize', 'uvburst', 'alleyneon', 'scansweep'] as const
+export type AlleyTransitionEffect = typeof alleyEffects[number]
+export function isAlleyTransition(effect: string): effect is AlleyTransitionEffect {
+  return alleyEffects.some(id => id === effect)
 }
 
-export interface StrayPixelSample {
+export interface AlleyPixelSample {
   mix: number
   r: number
   g: number
@@ -12,7 +12,7 @@ export interface StrayPixelSample {
   a: number
 }
 
-export function strayGrid(aspect: number): [number, number] {
+export function alleyGrid(aspect: number): [number, number] {
   return Number.isFinite(aspect) && aspect > 0 && aspect < 1 ? [90, 160] : [160, 90]
 }
 
@@ -54,7 +54,7 @@ function digitize(x: number, y: number, p: number, w: number, h: number): Light 
 }
 
 // A moving pair of differently colored rims produces the chromatic pulse.
-function defluxor(x: number, y: number, p: number, w: number, h: number): Light {
+function uvBurst(x: number, y: number, p: number, w: number, h: number): Light {
   const r = hypot(x - w / 2, y - h / 16)
   const reach = hypot(w / 2, h * 15 / 16)
   const s = (reach + 24) * (p + 0.375 * p * (1 - p)) - 12
@@ -99,7 +99,7 @@ function neon(x: number, y: number, p: number, w: number, h: number): Light {
 }
 
 // Signed perpendicular distance to a rotating ray. Its width grows with range.
-function sentinel(x: number, y: number, p: number, w: number, h: number): Light {
+function scanSweep(x: number, y: number, p: number, w: number, h: number): Light {
   const xx = x + 6
   const yy = y + 6
   const theta = 1.8107963267948965 * p - 0.12
@@ -117,34 +117,26 @@ function sentinel(x: number, y: number, p: number, w: number, h: number): Light 
   return { m, tint, alpha }
 }
 
-const lights = { straydigitize: digitize, straydefluxor: defluxor, strayneon: neon, straysentinel: sentinel }
+const lights = { pixeldigitize: digitize, uvburst: uvBurst, alleyneon: neon, scansweep: scanSweep }
 
-export function strayProgress(progress: number): number {
+export function alleyProgress(progress: number): number {
   return Number.isFinite(progress) ? floor(min(1, max(0, progress)) * 4096 + 0.50000001) / 4096 : 0
 }
 
-export function straySampler(effect: StrayTransitionEffect, progress: number, aspect: number) {
-  const [w, h] = strayGrid(aspect)
-  const p = strayProgress(progress)
+export function alleySampler(effect: AlleyTransitionEffect, progress: number, aspect: number) {
+  const [w, h] = alleyGrid(aspect)
+  const p = alleyProgress(progress)
   const e = min(1, max(0, (min(p, 1 - p) - 1 / 32) * 8))
   const light = lights[effect]
-  return (x: number, y: number): StrayPixelSample => {
+  return (x: number, y: number): AlleyPixelSample => {
     if (!e) return { mix: Number(p > 0.5), r: 0, g: 0, b: 0, a: 0 }
     const { m, tint, alpha } = light(x + 0.5, y + 0.5, p, w, h)
     return { mix: byte(m) / 255, r: tint >> 16, g: (tint >> 8) & 255, b: tint & 255, a: byte(alpha * e * e) / 255 }
   }
 }
 
-export function evaluateStrayPixel(
-  effect: StrayTransitionEffect, u: number, v: number, progress: number, aspectRatio = 16 / 9
-): StrayPixelSample {
-  const [w, h] = strayGrid(aspectRatio)
-  const index = (s: number, n: number): number => max(0, min(n - 1, floor(s * n)))
-  return straySampler(effect, progress, aspectRatio)(index(u, w), index(v, h))
-}
-
 // Match the two 8-bit source-over stages (masked B over A, then ink).
-export function strayChannel(from: number, to: number, m: number, ink: number, a: number): number {
+export function alleyChannel(from: number, to: number, m: number, ink: number, a: number): number {
   const base = Math.round(from * (1 - m) + to * m)
   return Math.round(base * (1 - a) + ink * a)
 }

@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react'
 import type { ProjectCanvas, TransitionEffect, VideoRangeTransition, VideoTransition } from '@shared/types'
-import { fitVideoRangeTransition } from '@shared/video-range-transition'
+import { smoothstep } from '@shared/focus-zoom'
+import { fitVideoRangeTransition, rangeEdgeFrames, rangeEdgeProgress } from '@shared/video-range-transition'
 import { transitionStyles } from './transitions'
 
 function clamp(value: number, minimum: number, maximum: number): number {
@@ -133,10 +134,6 @@ export function reanchorVideoEndTransitions(
   return result.sort((left, right) => left.start - right.start)
 }
 
-function smoothstep(progress: number): number {
-  return progress * progress * (3 - 2 * progress)
-}
-
 function edgeProgress(effect: VideoTransition | undefined, elapsed: number, fromStart: boolean): number {
   if (!effect) return 1
   const distance = fromStart ? elapsed : -elapsed
@@ -158,25 +155,28 @@ export interface ActiveRangeTransition {
 /**
  * Returns the active black-screen range transition (for non-fade/dissolve/hblur
  * effects) so the main player and hover preview can render wipes, shaders,
- * Matrix rain, and cat overlays transitioning from/to black.
+ * code rain, and cat overlays transitioning from/to black.
  */
 export function activeComplexRangeTransitionAtTime(
   effects: VideoRangeTransition[],
   time: number,
-  canvas?: Pick<ProjectCanvas, 'width' | 'height'>
+  canvas: Pick<ProjectCanvas, 'width' | 'height' | 'fps'>
 ): ActiveRangeTransition | null {
   const found = effects.find((item) => time >= item.start && time <= item.start + item.duration)
   if (!found) return null
   const effect = fitVideoRangeTransition(found)
   const elapsed = time - effect.start
   const remaining = effect.start + effect.duration - time
+  // On the export's frames, so both draw the same picture at every frame.
+  const frame = time * canvas.fps
   if (effect.into && !isSimpleRangeEffect(effect.into.effect) && elapsed >= 0 && elapsed < effect.into.duration) {
-    const progress = clamp(elapsed / effect.into.duration, 0, 1)
+    const progress = rangeEdgeProgress(frame, rangeEdgeFrames(effect.start, effect.into.duration, canvas.fps), 'in')
     const styles = transitionStyles({ effect: effect.into.effect, progress }, canvas)
     return { effect: effect.into.effect, progress, direction: 'in', videoStyle: styles.current }
   }
   if (effect.out && !isSimpleRangeEffect(effect.out.effect) && remaining >= 0 && remaining <= effect.out.duration) {
-    const progress = clamp(1 - remaining / effect.out.duration, 0, 1)
+    const edge = rangeEdgeFrames(effect.start + effect.duration - effect.out.duration, effect.out.duration, canvas.fps)
+    const progress = rangeEdgeProgress(frame, edge, 'out')
     const styles = transitionStyles({ effect: effect.out.effect, progress }, canvas)
     return {
       effect: effect.out.effect,
@@ -189,12 +189,13 @@ export function activeComplexRangeTransitionAtTime(
   return null
 }
 
+/** Without a canvas only the fade, dissolve and blur edges are styled. */
 export function videoRangeStyleAtTime(
   effects: VideoRangeTransition[],
   time: number,
-  canvas?: Pick<ProjectCanvas, 'width' | 'height'>
+  canvas?: Pick<ProjectCanvas, 'width' | 'height' | 'fps'>
 ): CSSProperties {
-  const complex = activeComplexRangeTransitionAtTime(effects, time, canvas)
+  const complex = canvas && activeComplexRangeTransitionAtTime(effects, time, canvas)
   if (complex) return complex.videoStyle
   const found = effects.find((item) => time >= item.start && time <= item.start + item.duration)
   if (!found) return {}

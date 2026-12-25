@@ -8,6 +8,7 @@
  */
 
 import { maskedShapeOverlayPipeline } from './cat-transitions'
+import { clipFadeFilter } from './clip-fade'
 
 export type CyberpunkTransitionEffect = 'cyberglitch' | 'cyberscan' | 'holowipe' | 'datamosh'
 
@@ -175,6 +176,11 @@ export function cyberpunkMaskImage(effect: CyberpunkTransitionEffect, progress: 
   return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`
 }
 
+/** Peak band tear of Cyberpunk glitch in output pixels: export and the main player's shader both use it. */
+export function glitchTearPixels(width: number, height: number): number {
+  return Math.min(64, Math.max(4, Math.round(Math.min(width, height) * 0.08)))
+}
+
 // ---------------------------------------------------------------------------
 // Fast FFmpeg filter-graph pipelines (all stateless, compact grids + native SIMD)
 // ---------------------------------------------------------------------------
@@ -226,7 +232,6 @@ export function cyberpunkTransitionFilters(
 ): string[] | null {
   if (!isCyberpunkTransition(effect)) return null
   const safeDur = Math.max(0.05, duration)
-  const durStr = safeDur.toFixed(6)
   const streamDur = (safeDur + 1 / Math.max(1, fps)).toFixed(6)
   const p = `min(1,T/${safeDur})`
   const env = `sin(PI*${p})`
@@ -235,7 +240,7 @@ export function cyberpunkTransitionFilters(
 
   if (effect === 'cyberglitch') {
     const shift = Math.max(2, Math.round(shortDim / 72))
-    const tearAmp = Math.min(64, Math.max(4, Math.round(shortDim * 0.08)))
+    const tearAmp = glitchTearPixels(width, height)
     const { w: mw, h: mh } = gridSize(width, height, 160, 90)
     const band = `min(19,floor(${VY}*20))`
     const step = `floor(${p}*16)`
@@ -257,7 +262,8 @@ export function cyberpunkTransitionFilters(
       ),
       ...envelopeChromaFilters(preChroma, `${outgoing}cg`, shift, fps, safeDur, streamDur, width, height, postChroma),
       `color=c=gray:s=${mw}x${mh}:r=${fps}:d=${streamDur},format=yuv420p,geq=lum='clip(128+${tearDelta},0,255)':cb='clip(128+${tearDelta}/2,0,255)':cr='clip(128+${tearDelta}/2,0,255)',scale=${width}:${height}:flags=neighbor${tearX}`,
-      `color=c=gray:s=${width}x${height}:r=${fps}:d=${streamDur},format=yuv420p${tearY}`,
+      // displace treats 128 as no shift; limited-range "gray" is 126 and would move the picture 2 rows.
+      `color=c=gray:s=${width}x${height}:r=${fps}:d=${streamDur},format=yuv420p,lutyuv=y=128:u=128:v=128${tearY}`,
       `${postChroma}${tearX}${tearY}displace=edge=mirror,format=yuv420p${mixed}`
     ]
   }
@@ -319,13 +325,12 @@ export function cyberpunkTransitionFilters(
   const ow = `[${outgoing}dw]`, iw = `[${incoming}dw]`
   const base = `[${outgoing}dbase]`, chroma = `[${outgoing}dchr]`, fx = `[${outgoing}dfx]`
   const bloom = `(clip((${r}-0.52)/0.48,0,1)*${env})`
-  const ease = "custom:expr='A*(P*P*(3-2*P))+B*(1-P*P*(3-2*P))'"
   return [
     `color=c=gray:s=${mw}x${mh}:r=${fps}:d=${streamDur},format=yuv420p,${map(`${dx}*${push}`)},scale=${width}:${height},split=2${xm1}${xm2}`,
     `color=c=gray:s=${mw}x${mh}:r=${fps}:d=${streamDur},format=yuv420p,${map(`${dy}*${push}`)},scale=${width}:${height},split=2${ym1}${ym2}`,
     `${outgoingInput}${xm1}${ym1}displace=edge=mirror${ow}`,
     `${incomingInput}${xm2}${ym2}displace=edge=mirror${iw}`,
-    `${ow}${iw}xfade=transition=${ease}:duration=${durStr}:offset=0${base}`,
+    `${ow}${iw}${clipFadeFilter(`${outgoing}dmfade`, safeDur, fps)}${base}`,
     ...envelopeChromaFilters(base, `${outgoing}dm`, shift, fps, safeDur, streamDur, width, height, chroma),
     `color=c=black@0:s=${mw}x${mh}:r=${fps}:d=${streamDur},format=rgba,geq=r='if(lt(X/W,0.5),255,18)':g='if(lt(X/W,0.5),38,238)':b='if(lt(X/W,0.5),208,255)':a='clip(${bloom}*108,0,255)',scale=${width}:${height}:flags=bilinear${fx}`,
     `${chroma}${fx}overlay=shortest=1:format=auto,format=yuv420p${mixed}`

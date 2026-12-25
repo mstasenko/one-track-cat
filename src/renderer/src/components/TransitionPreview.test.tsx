@@ -17,7 +17,7 @@ function preview(previousSourceTime: number): TransitionPreview {
     previousSourceTime,
     previousPath: 'media://previous.mp4',
     previousPlaybackRate: 1,
-    styles: { current: {}, previous: {} }
+    styles: { current: {}, previous: {} }, range: {}
   }
 }
 
@@ -52,6 +52,7 @@ function mediaClock(video: HTMLVideoElement, initialTime: number): {
 interface PreloadProps {
   playing: boolean
   preloadPath: string
+  preloadTime?: number
   preloadRate: number
   showFallback: boolean
   audibleFallback: boolean
@@ -335,10 +336,11 @@ describe('OutgoingTransitionVideo', () => {
     expect(video.style.visibility).toBe('visible')
   })
 
-  it('keeps a preloaded fallback muted until its pending playback starts', async () => {
+  it('fades a fallback in on the audio clock at once, not when its pending play() settles', () => {
     const harness = preparePreloaded()
-    const resolvers: (() => void)[] = []
-    harness.video.play = vi.fn(() => new Promise<void>((resolve) => { resolvers.push(resolve) }))
+    // Its samples can flow long before the promise settles; the mixer's startup gate ramps the first ones after silence.
+    const play = vi.fn(() => new Promise<void>(() => undefined))
+    harness.video.play = play
 
     renderPreload(preloadProps(harness.mixer, {
       playing: true,
@@ -346,12 +348,7 @@ describe('OutgoingTransitionVideo', () => {
       showFallback: true,
       audibleFallback: true
     }))
-    expect(harness.setGain.mock.calls.every((call) => call[1] === 0)).toBe(true)
-    const resolveGain = resolvers.at(-1)
-    if (!resolveGain) throw new Error('fallback play promise missing')
-
-    resolveGain()
-    await flushPlayback()
+    expect(play).toHaveBeenCalled()
     expect(harness.setGain).toHaveBeenLastCalledWith(harness.video, 1)
   })
 
@@ -361,12 +358,12 @@ describe('OutgoingTransitionVideo', () => {
       harness.video.play = vi.fn().mockResolvedValue(undefined)
       const primary = document.createElement('video')
       mediaClock(primary, 2.95)
-      const fallbackClock = mediaClock(harness.video, fallbackTime)
+      mediaClock(harness.video, fallbackTime)
+      // The fallback plays on from its handoff time, so the render does not seek it.
       renderPreload(preloadProps(harness.mixer, {
-        playing: true, preloadRate: 1, showFallback: true, audibleFallback: true,
+        playing: true, preloadTime: fallbackTime, preloadRate: 1, showFallback: true, audibleFallback: true,
         audioCutTime: 3, audioClockRef: { current: primary }
       }))
-      fallbackClock.setTime(fallbackTime)
       await flushPlayback()
       const call = harness.setGain.mock.calls.at(-1)
       expect(call?.[0]).toBe(harness.video)
@@ -375,21 +372,7 @@ describe('OutgoingTransitionVideo', () => {
       expect(call?.[3]).toBe(0.01)
     })
 
-  it('keeps a fallback muted when playback is rejected', async () => {
-    const harness = preparePreloaded()
-    harness.video.play = vi.fn(() => Promise.reject(new Error('autoplay blocked')))
-
-    renderPreload(preloadProps(harness.mixer, {
-      playing: true,
-      preloadRate: 1,
-      showFallback: true,
-      audibleFallback: true
-    }))
-    await flushPlayback()
-    expect(harness.setGain.mock.calls.every((call) => call[1] === 0)).toBe(true)
-  })
-
-  it.each(['audible fallback removed', 'paused', 'source path changed'] as const)(
+  it.each(['audible fallback removed', 'paused'] as const)(
     'does not let a stale play resolution unmute after %s', async (change) => {
       const harness = preparePreloaded()
       const resolvers: (() => void)[] = []
@@ -407,9 +390,7 @@ describe('OutgoingTransitionVideo', () => {
 
       renderPreload({
         ...active,
-        ...(change === 'audible fallback removed' ? { audibleFallback: false } : {}),
-        ...(change === 'paused' ? { playing: false } : {}),
-        ...(change === 'source path changed' ? { preloadPath: 'media://changed.mp4' } : {})
+        ...(change === 'audible fallback removed' ? { audibleFallback: false } : { playing: false })
       })
       resolveStaleGain()
       await flushPlayback()
@@ -418,7 +399,7 @@ describe('OutgoingTransitionVideo', () => {
     }
   )
 
-  it('does not unmute when a pending play resolves after unmount', async () => {
+  it('leaves the gain alone when a pending play resolves after unmount', async () => {
     const harness = preparePreloaded()
     const resolvers: (() => void)[] = []
     harness.video.play = vi.fn(() => new Promise<void>((resolve) => { resolvers.push(resolve) }))
@@ -433,9 +414,10 @@ describe('OutgoingTransitionVideo', () => {
 
     act(() => { root?.unmount() })
     root = undefined
+    const callsAtUnmount = harness.setGain.mock.calls.length
     resolveGain()
     await flushPlayback()
-    expect(harness.setGain.mock.calls.every((call) => call[1] === 0)).toBe(true)
+    expect(harness.setGain.mock.calls).toHaveLength(callsAtUnmount)
   })
 
   it('applies a changed fallback gain after playback has started', async () => {

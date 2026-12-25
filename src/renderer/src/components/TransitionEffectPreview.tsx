@@ -3,8 +3,10 @@ import type { ProjectCanvas, TransitionEffect } from '@shared/types'
 import { evaluateRichCatPixel, isRichCatTransition, type RichCatTransitionEffect } from '@shared/cat-transitions'
 import { evaluateCyberpunkPixel, isCyberpunkTransition, type CyberpunkTransitionEffect } from '@shared/cyberpunk-transitions'
 import { evaluateShaderPixel, isShaderTransition, type ShaderTransitionEffect } from '@shared/shader-transitions'
-import { isStrayTransition, strayChannel, strayGrid, straySampler, type StrayTransitionEffect } from '@shared/stray-transitions'
+import { isAlleyTransition, alleyChannel, alleyGrid, alleySampler, type AlleyTransitionEffect } from '@shared/alley-transitions'
+import { isRunnerTransition, type RunnerTransitionEffect } from '@shared/transitions/registry'
 import { transitionStyles } from '../model/transitions'
+import { drawRunnerCard, runnerCardAvailable, type CardPicture } from './runner-card'
 import { videoRangeStyleAtTime } from '../model/video-range-transition'
 
 export interface TransitionEffectPreviewProps {
@@ -54,15 +56,15 @@ function prefersReducedMotion(): boolean {
 }
 
 type CanvasTransitionEffect =
-  | ShaderTransitionEffect | RichCatTransitionEffect | CyberpunkTransitionEffect | StrayTransitionEffect | 'pixelize'
+  | ShaderTransitionEffect | RichCatTransitionEffect | CyberpunkTransitionEffect | AlleyTransitionEffect | 'pixelize'
 
 function isCanvasTransition(effect: string): effect is CanvasTransitionEffect {
-  return effect === 'pixelize' || isShaderTransition(effect) || isRichCatTransition(effect) || isCyberpunkTransition(effect) || isStrayTransition(effect)
+  return effect === 'pixelize' || isShaderTransition(effect) || isRichCatTransition(effect) || isCyberpunkTransition(effect) || isAlleyTransition(effect)
 }
 
 const BLACK_RGB: readonly [number, number, number] = [0, 0, 0]
 
-/** Real per-pixel Canvas 2D renderer mirroring both UV shaders and rich RGBA cat/matrix overlays. */
+/** Real per-pixel Canvas 2D renderer mirroring both UV shaders and rich RGBA cat/code-rain overlays. */
 function ShaderPreviewCanvas({ effect, progress, portrait, swapScenes, blackSide }: {
   effect: CanvasTransitionEffect
   progress: number
@@ -70,13 +72,13 @@ function ShaderPreviewCanvas({ effect, progress, portrait, swapScenes, blackSide
   swapScenes: boolean
   blackSide?: 'from' | 'to'
 }): React.JSX.Element {
-  const stray = isStrayTransition(effect)
-  const pixelated = effect === 'nyancat' || effect === 'matrix' || stray
-  const [sw, sh] = strayGrid(portrait ? 9 / 16 : 16 / 9)
-  const longEdge = effect === 'nyancat' ? 96 : effect === 'matrix' ? 128 : 144
-  const shortEdge = effect === 'nyancat' ? 54 : effect === 'matrix' ? 72 : 81
-  const width = stray ? sw : portrait ? shortEdge : longEdge
-  const height = stray ? sh : portrait ? longEdge : shortEdge
+  const alley = isAlleyTransition(effect)
+  const pixelated = effect === 'rainbowtrail' || effect === 'coderain' || alley
+  const [sw, sh] = alleyGrid(portrait ? 9 / 16 : 16 / 9)
+  const longEdge = effect === 'rainbowtrail' ? 96 : effect === 'coderain' ? 128 : 144
+  const shortEdge = effect === 'rainbowtrail' ? 54 : effect === 'coderain' ? 72 : 81
+  const width = alley ? sw : portrait ? shortEdge : longEdge
+  const height = alley ? sh : portrait ? longEdge : shortEdge
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const imageRef = useRef<ImageData | null>(null)
   useEffect(() => {
@@ -89,8 +91,9 @@ function ShaderPreviewCanvas({ effect, progress, portrait, swapScenes, blackSide
     const data = image.data
     const richCat = isRichCatTransition(effect)
     const cyber = isCyberpunkTransition(effect)
+    const shader = isShaderTransition(effect)
     const aspect = width / height
-    const straySample = isStrayTransition(effect) ? straySampler(effect, progress, aspect) : null
+    const alleySample = isAlleyTransition(effect) ? alleySampler(effect, progress, aspect) : null
     const sampleFrom = blackSide === 'from' ? () => BLACK_RGB : swapScenes ? sampleSceneB : sampleSceneA
     const sampleTo = blackSide === 'to' ? () => BLACK_RGB : swapScenes ? sampleSceneA : sampleSceneB
     let offset = 0
@@ -98,13 +101,13 @@ function ShaderPreviewCanvas({ effect, progress, portrait, swapScenes, blackSide
       const v = (y + 0.5) / height
       for (let x = 0; x < width; x += 1) {
         const u = (x + 0.5) / width
-        if (isStrayTransition(effect)) {
-          const s = (straySample ?? straySampler(effect, progress, aspect))(x, y)
+        if (alleySample) {
+          const s = alleySample(x, y)
           const a = sampleFrom(u, v)
           const b = sampleTo(u, v)
-          data[offset] = strayChannel(Math.round(a[0]), Math.round(b[0]), s.mix, s.r, s.a)
-          data[offset + 1] = strayChannel(Math.round(a[1]), Math.round(b[1]), s.mix, s.g, s.a)
-          data[offset + 2] = strayChannel(Math.round(a[2]), Math.round(b[2]), s.mix, s.b, s.a)
+          data[offset] = alleyChannel(Math.round(a[0]), Math.round(b[0]), s.mix, s.r, s.a)
+          data[offset + 1] = alleyChannel(Math.round(a[1]), Math.round(b[1]), s.mix, s.g, s.a)
+          data[offset + 2] = alleyChannel(Math.round(a[2]), Math.round(b[2]), s.mix, s.b, s.a)
         } else if (richCat) {
           const sample = evaluateRichCatPixel(effect, u, v, progress, aspect)
           const a = sampleFrom(u, v)
@@ -142,7 +145,7 @@ function ShaderPreviewCanvas({ effect, progress, portrait, swapScenes, blackSide
           data[offset] = Math.min(255, Math.round(a[0] * (1 - m) + b[0] * m))
           data[offset + 1] = Math.min(255, Math.round(a[1] * (1 - m) + b[1] * m))
           data[offset + 2] = Math.min(255, Math.round(a[2] * (1 - m) + b[2] * m))
-        } else {
+        } else if (shader) {
           const { du, dv, mix, flash } = evaluateShaderPixel(effect, u, v, progress, aspect)
           const su = wrapMirror(u + du)
           const sv = wrapMirror(v + dv)
@@ -160,6 +163,44 @@ function ShaderPreviewCanvas({ effect, progress, portrait, swapScenes, blackSide
     context.putImageData(image, 0, 0)
   }, [effect, progress, width, height, swapScenes, blackSide])
   return <canvas ref={canvasRef} className={`transition-preview-canvas${pixelated ? ' pixelated' : ''}`} width={width} height={height} />
+}
+
+const scenePictures = new Map<string, CardPicture>()
+
+/** The two sample scenes as pictures, made once per card size so the card context keeps one texture of each. */
+function scenePicture(scene: 'a' | 'b', width: number, height: number): CardPicture {
+  const key = `${scene}:${width}x${height}`
+  let picture = scenePictures.get(key)
+  if (!picture) {
+    const rgba = new Uint8Array(width * height * 4)
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const color = (scene === 'a' ? sampleSceneA : sampleSceneB)((x + 0.5) / width, (y + 0.5) / height)
+        rgba.set([...color.map((channel) => Math.max(0, Math.min(255, Math.round(channel)))), 255], (y * width + x) * 4)
+      }
+    }
+    picture = { width, height, rgba }
+    scenePictures.set(key, picture)
+  }
+  return picture
+}
+
+/** Runner transitions drawn by the runner itself, as the player and export draw them, between the two sample scenes. */
+function RunnerPreviewCanvas({ effect, progress, portrait, swapScenes, onFail }: {
+  effect: RunnerTransitionEffect
+  progress: number
+  portrait: boolean
+  swapScenes: boolean
+  onFail: (effect: RunnerTransitionEffect) => void
+}): React.JSX.Element {
+  const [width, height] = portrait ? [81, 144] : [144, 81]
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  useEffect(() => {
+    if (!canvasRef.current) return
+    const [from, to] = swapScenes ? ['b', 'a'] as const : ['a', 'b'] as const
+    if (!drawRunnerCard(canvasRef.current, effect, progress, scenePicture(from, width, height), scenePicture(to, width, height))) onFail(effect)
+  }, [effect, progress, width, height, swapScenes, onFail])
+  return <canvas ref={canvasRef} className="transition-preview-canvas" data-runner-card={effect} width={width} height={height} />
 }
 
 function SceneCard({ variant, badge }: { variant: 'a' | 'b' | 'black'; badge: string }): React.JSX.Element {
@@ -181,21 +222,28 @@ function rangeCaption(effect: TransitionEffect, direction: 'in' | 'out'): string
   return direction === 'out' ? 'Clip → Black' : 'Black → Clip'
 }
 
+type SceneVariant = 'a' | 'b' | 'black'
+
+/** The two cards and the caption: a range preview puts the clip against black, a clip preview shows both scenes. */
+function sceneCards(
+  effect: TransitionEffect,
+  { mode, direction = 'in', fromLabel = 'Timeline', toLabel = 'Inserted', swapScenes = false }: TransitionEffectPreviewProps
+): { caption: string; blackSide?: 'from' | 'to'; fromVariant: SceneVariant; toVariant: SceneVariant; fromText: string; toText: string } {
+  const caption = mode === 'range' ? rangeCaption(effect, direction) : `${fromLabel} → ${toLabel}`
+  const blackSide: 'from' | 'to' | undefined = mode === 'range' ? (direction === 'in' ? 'from' : 'to') : undefined
+  const fromVariant: SceneVariant = blackSide === 'from' ? 'black' : swapScenes ? 'b' : 'a'
+  const toVariant: SceneVariant = blackSide === 'to' ? 'black' : swapScenes ? 'a' : 'b'
+  const fromText = blackSide === 'from' ? 'Black' : mode === 'range' ? 'Clip' : fromLabel
+  const toText = blackSide === 'to' ? 'Black' : mode === 'range' ? 'Clip' : toLabel
+  return { caption, blackSide, fromVariant, toVariant, fromText, toText }
+}
+
 /**
  * Floating live preview of the currently selected transition effect, reusing the
  * exact CSS / pixel-shader math used in the main player and FFmpeg export.
  */
-export function TransitionEffectPreview({
-  effect,
-  label,
-  mode,
-  direction = 'in',
-  fromLabel = 'Timeline',
-  toLabel = 'Inserted',
-  swapScenes = false,
-  duration = 1,
-  canvas
-}: TransitionEffectPreviewProps): React.JSX.Element | null {
+export function TransitionEffectPreview(props: TransitionEffectPreviewProps): React.JSX.Element | null {
+  const { effect, label, mode, direction = 'in', swapScenes = false, duration = 1, canvas } = props
   const reducedMotion = prefersReducedMotion()
   const [animatedProgress, setAnimatedProgress] = useState(0)
   const progress = reducedMotion ? 0.5 : animatedProgress
@@ -203,6 +251,10 @@ export function TransitionEffectPreview({
   const activeMs = Math.round(Math.min(Math.max(rawDuration, 0.55), 1.6) * 1000)
   const portrait = Boolean(canvas && canvas.height > canvas.width)
   const stageCanvas = portrait ? { width: 9, height: 16 } : LANDSCAPE_CANVAS
+  // The card context is made when the picker opens (this preview mounts with it), never on a hover; an effect that fails
+  // to draw falls back to the crossfade.
+  const [runnerCards] = useState(runnerCardAvailable)
+  const [failedCard, setFailedCard] = useState<RunnerTransitionEffect | null>(null)
 
   useEffect(() => {
     if (effect === 'none' || reducedMotion) return
@@ -221,7 +273,8 @@ export function TransitionEffectPreview({
 
   const simpleRange = mode === 'range' && (effect === 'fade' || effect === 'dissolve' || effect === 'hblur')
   const usePixelShader = !simpleRange && isCanvasTransition(effect)
-  const clipStyles = !simpleRange && !usePixelShader ? transitionStyles({ effect, progress }, stageCanvas) : null
+  const runnerCard = mode === 'clip' && isRunnerTransition(effect) && runnerCards && failedCard !== effect
+  const clipStyles = !simpleRange && !usePixelShader && !runnerCard ? transitionStyles({ effect, progress }, stageCanvas) : null
   const rangeStyle = simpleRange
     ? videoRangeStyleAtTime([{
       id: 'transition-preview',
@@ -232,12 +285,7 @@ export function TransitionEffectPreview({
         : { into: { effect, duration: 1 } })
     }], progress)
     : undefined
-  const caption = mode === 'range' ? rangeCaption(effect, direction) : `${fromLabel} → ${toLabel}`
-  const blackSide: 'from' | 'to' | undefined = mode === 'range' ? (direction === 'in' ? 'from' : 'to') : undefined
-  const fromVariant: 'a' | 'b' | 'black' = blackSide === 'from' ? 'black' : swapScenes ? 'b' : 'a'
-  const toVariant: 'a' | 'b' | 'black' = blackSide === 'to' ? 'black' : swapScenes ? 'a' : 'b'
-  const fromText = blackSide === 'from' ? 'Black' : mode === 'range' ? 'Clip' : fromLabel
-  const toText = blackSide === 'to' ? 'Black' : mode === 'range' ? 'Clip' : toLabel
+  const { caption, blackSide, fromVariant, toVariant, fromText, toText } = sceneCards(effect, props)
 
   return (
     <aside className="asset-hover-card transition-effect-card" aria-label={`Preview of ${label}`}>
@@ -245,6 +293,8 @@ export function TransitionEffectPreview({
       <div className={`transition-preview-stage${portrait ? ' portrait' : ''}`}>
         {usePixelShader ? (
           <ShaderPreviewCanvas effect={effect} progress={progress} portrait={portrait} swapScenes={swapScenes} blackSide={blackSide} />
+        ) : runnerCard && isRunnerTransition(effect) ? (
+          <RunnerPreviewCanvas effect={effect} progress={progress} portrait={portrait} swapScenes={swapScenes} onFail={setFailedCard} />
         ) : clipStyles ? (
           <>
             <div className="transition-preview-layer" style={clipStyles.previous}>
