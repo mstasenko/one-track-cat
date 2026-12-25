@@ -1,9 +1,10 @@
 import { app } from 'electron'
 import { createReadStream } from 'node:fs'
-import { access, link, lstat, open, readFile, statfs, unlink } from 'node:fs/promises'
+import { access, link, lstat, open, readFile, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
-import { downloadModelManifest, isModelArtifactComplete, missingModelArtifactBytes, modelManifestArtifacts,
+import { isModelArtifactComplete, modelManifestArtifacts,
   parseModelManifest, type ModelArtifact, type ModelArtifactDownloader, type ModelManifest } from './model-download'
+import { installModelManifest } from './model-install'
 import { isObject } from './model-download-schema'
 import type { NarrationProgress } from '../narration-api'
 import { ensurePrivateModelDirectory } from './model-directory'
@@ -151,14 +152,18 @@ export async function ensureNarrationModels(pack: string, signal: AbortSignal,
   const required = { ...manifest, artifacts: manifest.artifacts.filter((item) => !completeParts.has(join(root, item.path))) }
   const artifacts = required.artifacts.length ? modelManifestArtifacts(required, root) : []
   if (!developmentModels) await retireSupersededArtifacts(artifacts, signal, options.retiredMap)
-  const missing = await missingModelArtifactBytes(artifacts, signal)
-  const reserve = missing + pending.reduce((sum, item) => sum + item.target.bytes, 0) + 512 * 1024 ** 2
-  const disk = await statfs(root, { bigint: true })
-  if (disk.bavail * disk.bsize < BigInt(reserve)) throw new Error(`Not enough free space for voice models. ${Math.ceil(reserve / 1024 ** 3)} GiB required.`)
-  if (required.artifacts.length) await downloadModelManifest(required, root, signal, (value) => progress({
-    stage: `${value.phase === 'verifying' ? 'Verifying' : 'Downloading'} voice models: ${Math.floor(value.percent)}%`,
-    fraction: value.percent / 100, etaSeconds: value.etaSeconds ?? undefined
-  }), options.downloader)
+  await installModelManifest(required, root, signal, {
+    extraBytes: pending.reduce((sum, item) => sum + item.target.bytes, 0),
+    reserveBytes: 512 * 1024 ** 2,
+    spaceError: (bytes) => `Not enough free space for voice models. ${Math.ceil(bytes / 1024 ** 3)} GiB required.`,
+    onProgress: (value) => {
+      progress({
+        stage: `${value.phase === 'verifying' ? 'Verifying' : 'Downloading'} voice models: ${Math.floor(value.percent)}%`,
+        fraction: value.percent / 100, etaSeconds: value.etaSeconds ?? undefined
+      })
+    },
+    downloader: options.downloader
+  })
   for (const assembly of pending) await assembleModel(assembly, signal, progress)
   return root
 }

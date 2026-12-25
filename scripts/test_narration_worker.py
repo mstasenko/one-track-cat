@@ -506,23 +506,24 @@ class NarrationWorkerTests(unittest.TestCase):
         rate = 48000
         tone = (0.1 * np.sin(np.arange(rate // 4) * 2 * np.pi * 440 / rate)).astype(np.float32)
         audio = np.concatenate([np.zeros(int(rate * 0.3)), tone, np.zeros(int(rate * 0.3)), tone, np.zeros(int(rate * 0.4))])
+        args = SimpleNamespace(ffmpeg=str(Path(__file__).resolve().parent.parent / "node_modules/ffmpeg-static/ffmpeg"),
+                               uid=worker.os.getuid(), gid=worker.os.getgid())
         with tempfile.TemporaryDirectory(prefix="otc-voice-padding-") as directory:
-            path = Path(directory) / "speech.wav"
-            sf.write(path, audio, rate, subtype="FLOAT")
-            args = SimpleNamespace(ffmpeg=str(Path(__file__).resolve().parent.parent / "node_modules/ffmpeg-static/ffmpeg"),
-                                   uid=worker.os.getuid(), gid=worker.os.getgid())
-            frames = worker.trim_generated_voice(path, args)
-            result, actual_rate = sf.read(path)
+            def streamed(name, samples):
+                path = Path(directory) / name
+                # Chunks of the streaming generator's size: the trim must not depend on chunk joins.
+                with worker.AudioWriter(str(path), 1, args, trim=True) as sink:
+                    for offset in range(0, len(samples), 3840):
+                        sink.write(samples[offset:offset + 3840])
+                return sf.read(path)
+
+            result, actual_rate = streamed("speech.wav", audio)
             self.assertEqual(actual_rate, rate)
-            self.assertEqual(len(result), frames)
-            self.assertGreater(frames / rate, 0.8)
-            self.assertLess(frames / rate, 1.02)
+            self.assertGreater(len(result) / rate, 0.8)
+            self.assertLess(len(result) / rate, 1.02)
             active = np.flatnonzero(np.abs(result) > 0.001)
             self.assertGreater(float(np.max(np.diff(active))) / rate, 0.29)
-            self.assertEqual(list(Path(directory).glob("*.trim.wav")), [])
-            sf.write(path, np.zeros(rate), rate, subtype="FLOAT")
-            with self.assertRaisesRegex(ValueError, "only silence"):
-                worker.trim_generated_voice(path, args)
+            self.assertEqual(len(streamed("silence.wav", np.zeros(rate, np.float32))[0]), 0)
 
     def test_cached_utterances_do_not_even_load_the_voice_model(self):
         with tempfile.TemporaryDirectory(prefix="otc-narration-reuse-") as directory:
@@ -765,25 +766,6 @@ class NarrationWorkerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker._compile_with_fallback(fail_value, "GPU.0", "/tmp/cache")
         self.assertEqual(non_retry, [("GPU.0", "/tmp/cache")])
-
-    def test_streaming_trim_matches_two_process_trim_bit_for_bit(self):
-        rate = 48000
-        tone = (0.12 * np.sin(np.arange(rate // 4) * 2 * np.pi * 440 / rate)).astype(np.float32)
-        audio = np.concatenate([np.zeros(int(rate * 0.25), np.float32), tone,
-                                np.zeros(int(rate * 0.2), np.float32), tone,
-                                np.zeros(int(rate * 0.3), np.float32)])
-        ffmpeg = str(Path(__file__).resolve().parent.parent / "node_modules/ffmpeg-static/ffmpeg")
-        args = SimpleNamespace(ffmpeg=ffmpeg, uid=worker.os.getuid(), gid=worker.os.getgid())
-        with tempfile.TemporaryDirectory(prefix="otc-voice-stream-trim-") as directory:
-            ref_path = Path(directory) / "ref.wav"
-            stream_path = Path(directory) / "stream.wav"
-            sf.write(ref_path, audio, rate, subtype="FLOAT")
-            worker.trim_generated_voice(ref_path, args)
-            with worker.AudioWriter(str(stream_path), 1, args, trim=True) as sink:
-                for offset in range(0, len(audio), 3840):
-                    sink.write(audio[offset:offset + 3840])
-            np.testing.assert_array_equal(sf.read(stream_path, dtype="float32")[0],
-                                          sf.read(ref_path, dtype="float32")[0])
 
     def test_design_voice_sanitizes_prompt_reuses_model_and_caches_output(self):
         calls = []

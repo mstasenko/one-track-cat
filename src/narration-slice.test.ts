@@ -48,6 +48,13 @@ describe('sliceNarrationReview', () => {
     expect(left.phrases[0]?.id).not.toBe(right.phrases[0]?.id)
   })
 
+  it('moves main-speaker spans to piece time and keeps an empty result distinct from no detection', () => {
+    const interview = { ...draft, mainSpeakerSpans: [[0, 3], [5, 8]] as [number, number][] }
+    expect(sliceNarrationReview(interview, [0, 4], 4).mainSpeakerSpans).toEqual([[1, 4]])
+    expect(sliceNarrationReview(interview, [0, 1], 3.5).mainSpeakerSpans).toEqual([])
+    expect(sliceNarrationReview(draft, [0, 4], 4)).not.toHaveProperty('mainSpeakerSpans')
+  })
+
   it('keeps the whole text for every positively overlapping acoustic piece', () => {
     const result = sliceNarrationReview(draft, [0, 4], 2)
     expect(result.range).toEqual([0, 4])

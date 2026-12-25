@@ -254,4 +254,20 @@ describe('narration subtitles', () => {
   ])('rejects %s with a clear alignment error', (_name, phrases, raw, duration) => {
     expect(() => narrationSubtitleLines(phrases, raw, duration)).toThrow('Narration subtitle alignment error')
   })
+
+  const many = Array.from({ length: 51 }, (_, index) => phrase(index * 0.1, index * 0.1 + 0.05, 'a '.repeat(2000)))
+  it.each([
+    ['no phrases', [], 'phrases must be a bounded non-empty array'],
+    ['a phrase that is no object', [null], 'phrase 0 is invalid'],
+    ['a phrase ending before it starts', [phrase(1, 0.5, 'Late.')], 'phrase 0 has invalid timing or reviewed text'],
+    ['a negative start', [phrase(-1, 1, 'Early.')], 'phrase 0 has invalid timing or reviewed text'],
+    ['overlapping phrases', [phrase(0, 1, 'One.'), phrase(0.5, 2, 'Two.')], 'phrase 0 has an invalid following timing anchor'],
+    ['an overlong phrase', [phrase(0, 1, 'a'.repeat(4001))], 'phrase 0 has invalid timing or reviewed text'],
+    ['text without words', [phrase(0, 1, '!!!')], 'phrase 0 has no subtitle words'],
+    ['too many words in total', many, 'reviewed subtitle text is too large'],
+    ['a following phrase past the end', [phrase(0, 1, 'One.'), phrase(20, 21, 'Two.')], 'phrase 0 has an invalid following timing anchor'],
+    ['recognized words that are no array', [phrase(0, 1, 'One.')], 'recognized words must be a bounded array', {}]
+  ])('rejects %s', (_name, phrases, message, recognized: unknown = []) => {
+    expect(() => narrationSubtitleLines(phrases as NarrationPhrase[], recognized, 10)).toThrow(message)
+  })
 })

@@ -18,7 +18,8 @@ it('cleans a verified model tail before requiring shorter text and retains the f
       '-i', 'aevalsrc=0.02:s=48000:d=2', '-c:a', 'pcm_f32le', path])
     const phrase = { id: 'p', start: 0, end: 2, text: 'The tool works.', revisedText: 'The tool works.', needsTimingReview: false }
     const draft: NarrationDraft = { contentKey: 'test', range: [0, 2], language: 'en', strength: 'balanced',
-      originalPath: speechPath, speechPath, backgroundPath, phrases: [phrase], approved: true }
+      originalPath: speechPath, speechPath, backgroundPath, phrases: [phrase], approved: true,
+      voiceReference: { path: speechPath, start: 0, end: 2, text: phrase.text } }
     const request = vi.fn((value: Record<string, unknown>): Promise<unknown> => {
       if (value.action === 'transcribe') return Promise.resolve([
         { start: 0.1, end: 0.3, text: 'The' }, { start: 0.3, end: 0.5, text: 'tool' },

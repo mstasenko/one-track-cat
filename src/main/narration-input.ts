@@ -59,10 +59,12 @@ function audioPart(request: ExportRequest, part: AudioPart, order: number, build
     '-t', ((part.end - start) * rate).toFixed(9), '-vn', '-sn', '-dn', '-threads', '2', '-i', source.metadata.path)
   const fadeOut = part.index < request.segments.length - 1 && part.end > part.duration - segmentDeClick(part.duration)
   const envelope = segmentAudioEnvelope(part.duration, part.index > 0, fadeOut, start)
-  return `[${input}:a:0]asetpts=PTS-STARTPTS,${audioTempoFilter(rate)},aresample=${narrationSampleRate},` +
+  // Timestamps after -ss count from the seek point: a track that starts late keeps its place (padded with silence), and
+  // padding of a part without any audio gets sample-count timestamps, which concat needs.
+  return `[${input}:a:0]aresample=async=1:first_pts=0,${audioTempoFilter(rate)},aresample=${narrationSampleRate},` +
     `aformat=sample_fmts=fltp:channel_layouts=stereo${envelope},` +
     `atrim=start=${(part.start - start).toFixed(9)},asetpts=PTS-STARTPTS,` +
-    `apad=whole_len=${samples},atrim=end_sample=${samples}[${output}]`
+    `apad=whole_len=${samples},atrim=end_sample=${samples},asetpts=N/SR/TB[${output}]`
 }
 
 /** Render the edited base audio only; no video decode, AI, or added meme layers. */

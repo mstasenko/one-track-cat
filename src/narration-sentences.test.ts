@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { fallbackNarrationSentenceBoundaries, narrationPhrasesFromSentenceBoundaries, narrationSentenceBatches, narrationSentenceMessages, parseNarrationSentenceBoundaries,
-  type NarrationSentenceBatch } from './narration-sentences'
+import {
+  fallbackNarrationSentenceBoundaries, narrationPhrasesFromSentenceBoundaries, narrationSentenceBatches, narrationSentenceMessages,
+  parseNarrationSentenceBoundaries, type NarrationSentenceBatch
+} from './narration-sentences'
+
+/** ASR words 0.3 s apart, 0.2 s long. */
+function spoken(texts: readonly string[] | string) {
+  return (typeof texts === 'string' ? texts.split(' ') : texts).map((text, index) => ({ start: index * 0.3, end: index * 0.3 + 0.2, text }))
+}
 
 function words(count: number, punctuation = true) {
-  return Array.from({ length: count }, (_, index) => ({ start: index * 0.3, end: index * 0.3 + 0.2,
-    text: punctuation && (index + 1) % 10 === 0 ? `word${index}.` : `word${index}` }))
+  return spoken(Array.from({ length: count }, (_, index) => punctuation && (index + 1) % 10 === 0 ? `word${index}.` : `word${index}`))
 }
 
 function batch(coreStart = 5, coreEnd = 10): NarrationSentenceBatch {
@@ -163,18 +169,13 @@ describe('Narration sentence segmentation', () => {
   })
 
   it('tolerates omitted Cyrillic hesitation words only during matching', () => {
-    const input = [
-      { start: 0, end: 0.2, text: 'похоже' }, { start: 0.3, end: 0.5, text: 'а' },
-      { start: 0.6, end: 0.8, text: 'дело' }, { start: 0.9, end: 1.1, text: 'закончено' }
-    ]
+    const input = spoken('похоже а дело закончено')
     const current = sourceBatch(input)
     const boundaries = parseNarrationSentenceBoundaries(JSON.stringify({ sentences: ['похоже дело закончено.'] }), current)
     expect(boundaries).toEqual([{ startWord: 0, endWord: 4 }])
     expect(narrationPhrasesFromSentenceBoundaries(input, boundaries)[0]?.text).toBe('похоже а дело закончено')
     expect(() => parseNarrationSentenceBoundaries(JSON.stringify({ sentences: ['похоже закончено.'] }), current)).toThrow(/дело/)
-    const englishA = sourceBatch([
-      { start: 0, end: 0.2, text: 'This' }, { start: 0.3, end: 0.5, text: 'a' }, { start: 0.6, end: 0.8, text: 'test' }
-    ])
+    const englishA = sourceBatch(spoken('This a test'))
     expect(() => parseNarrationSentenceBoundaries(JSON.stringify({ sentences: ['This test.'] }), englishA)).toThrow(/a/)
   })
 
@@ -186,14 +187,7 @@ describe('Narration sentence segmentation', () => {
   })
 
   it('splits several lowercase sentences restored inside one array entry', () => {
-    const input = [
-      { start: 0, end: 0.2, text: 'отсоединили' }, { start: 0.3, end: 0.5, text: 'батарею' },
-      { start: 0.6, end: 0.8, text: 'теперь' }, { start: 0.9, end: 1.1, text: 'откручиваем' },
-      { start: 1.2, end: 1.4, text: 'болт' }, { start: 1.5, end: 1.7, text: 'честно' },
-      { start: 1.8, end: 2, text: 'говоря' }, { start: 2.1, end: 2.3, text: 'снимаем' },
-      { start: 2.4, end: 2.6, text: 'крышку' }
-    ]
-    const current = narrationSentenceBatches(input)[0]
+    const current = narrationSentenceBatches(spoken('отсоединили батарею теперь откручиваем болт честно говоря снимаем крышку'))[0]
     if (!current) throw new Error('Missing sentence batch')
     expect(parseNarrationSentenceBoundaries(JSON.stringify({ sentences: [
       'отсоединили батарею. теперь откручиваем болт. честно говоря снимаем крышку.'
@@ -203,13 +197,7 @@ describe('Narration sentence segmentation', () => {
   })
 
   it('does not split decimal numbers or abbreviations while restoring sentences', () => {
-    const input = [
-      { start: 0, end: 0.2, text: 'Проверили' }, { start: 0.3, end: 0.5, text: 'т.д.' },
-      { start: 0.6, end: 0.8, text: 'значение' }, { start: 0.9, end: 1.1, text: '3.5' },
-      { start: 1.2, end: 1.4, text: 'готово' }, { start: 1.5, end: 1.7, text: 'теперь' },
-      { start: 1.8, end: 2, text: 'стоп' }
-    ]
-    const current = narrationSentenceBatches(input)[0]
+    const current = narrationSentenceBatches(spoken('Проверили т.д. значение 3.5 готово теперь стоп'))[0]
     if (!current) throw new Error('Missing sentence batch')
     expect(parseNarrationSentenceBoundaries(JSON.stringify({ sentences: [
       'Проверили т.д. значение 3.5 готово. теперь стоп.'
@@ -235,11 +223,7 @@ describe('Narration sentence segmentation', () => {
   })
 
   it('keeps common English abbreviations inside the restored sentence', () => {
-    const current = sourceBatch([
-      { start: 0, end: 0.2, text: 'We' }, { start: 0.3, end: 0.5, text: 'met' },
-      { start: 0.6, end: 0.8, text: 'Dr' }, { start: 0.9, end: 1.1, text: 'Smith' },
-      { start: 1.2, end: 1.4, text: 'Then' }, { start: 1.5, end: 1.7, text: 'left' }
-    ])
+    const current = sourceBatch(spoken('We met Dr Smith Then left'))
     expect(parseNarrationSentenceBoundaries(JSON.stringify({ sentences: ['We met Dr. Smith. Then left.'] }), current)).toEqual([
       { startWord: 0, endWord: 4 }, { startWord: 4, endWord: 6 }
     ])

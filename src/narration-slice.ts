@@ -75,6 +75,12 @@ export function sliceNarrationReview(
   const overruns = draft.overruns?.filter((issue) =>
     // The wording is preserved, but old fit estimates no longer describe a cut window.
     !partialIds.has(issue.id) && phrases.some((phrase) => phrase.id === issue.id))
+  // Spans move with the phrases. An empty list (no main speaker in this piece) stays distinct from no detection.
+  const mainSpeakerSpans = draft.mainSpeakerSpans?.flatMap(([from, to]): [number, number][] => {
+    const start = Math.max(sourceStart, from)
+    const end = Math.min(sourceEnd, to)
+    return end - start < sampleTolerance ? [] : [[start - sourceStart, end - sourceStart]]
+  })
   const slicedRange: [number, number] = [range[0], range[1]]
-  return { ...draft, range: slicedRange, phrases, ...(overruns ? { overruns } : {}) }
+  return { ...draft, range: slicedRange, phrases, ...(overruns ? { overruns } : {}), ...(mainSpeakerSpans ? { mainSpeakerSpans } : {}) }
 }

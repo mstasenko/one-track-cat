@@ -4,12 +4,18 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { click, dismissHardwareWarningIfNeeded, e2eEnvironment, main, seekTimeline, syntheticVideo } from './support'
 
+// Each test replaces main's narration handlers once main has created its window, never earlier. An evaluate runs as soon
+// as it reaches main, even in the middle of main's startup, and one that registered a handler before main's own made
+// main's registration throw, so the app quit without a window (1 launch in 20 under load). Main registers every handler
+// before it creates the window, and the page asks for the voice pack status only after it loads.
+
 test('Narration: open the transcript near the playhead without jumping while editing', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'otc-transcript-scroll-'))
   const input = syntheticVideo(directory)
   const app = await electron.launch({ args: [main, input], env: e2eEnvironment({ otc_E2E_COMPACT: '1', otc_E2E_GPU_OFF: '1' }) })
   try {
-    await app.evaluate(({ ipcMain }, path) => {
+    await app.evaluate(async ({ app: electronApp, BrowserWindow, ipcMain }, path) => {
+      if (!BrowserWindow.getAllWindows().length) await new Promise<void>((resolve) => electronApp.once('browser-window-created', () => resolve()))
       const draft = { id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', stage: 'cleaned', approved: false, contentKey: 'test', range: [0, 6],
         language: 'en', strength: 'balanced', originalPath: path, speechPath: path, backgroundPath: path,
         phrases: Array.from({ length: 30 }, (_, index) => ({ id: `p${index}`, start: index / 5, end: index / 5 + 0.18,
@@ -49,7 +55,8 @@ test('Narration: edit cleaned text, generate, and switch timeline audio', async 
   const input = syntheticVideo(directory)
   const app = await electron.launch({ args: [main, input], env: e2eEnvironment({ otc_E2E_COMPACT: '1', otc_E2E_GPU_OFF: '1' }) })
   try {
-    await app.evaluate(({ ipcMain }, path) => {
+    await app.evaluate(async ({ app: electronApp, BrowserWindow, ipcMain }, path) => {
+      if (!BrowserWindow.getAllWindows().length) await new Promise<void>((resolve) => electronApp.once('browser-window-created', () => resolve()))
       const draft = { id: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', stage: 'cleaned', approved: false, contentKey: 'test', range: [0, 6],
         language: 'en', strength: 'balanced', originalPath: path, speechPath: path, backgroundPath: path,
         phrases: [{ id: 'phrase-0', start: 1, end: 5, text: 'Um, please wait here.', revisedText: 'Please wait here.', needsTimingReview: false }] }
@@ -116,7 +123,7 @@ test('Narration: edit cleaned text, generate, and switch timeline audio', async 
     // The ring must fit inside the control, even against an overflow-clipped panel edge.
     expect(focusRing.width).toBeGreaterThan(0)
     expect(focusRing.offset + focusRing.width).toBeLessThanOrEqual(0)
-    await page.getByRole('checkbox', { name: 'Subtitles', exact: true }).check({ force: true })
+    await page.getByRole('checkbox', { name: 'Subtitles', exact: true }).check()
     await click(page.getByRole('button', { name: 'Generate', exact: true }))
     await expect(page.getByLabel('Active audio')).toHaveValue('ai')
     await seekTimeline(page, 0.25)

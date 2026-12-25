@@ -41,6 +41,18 @@ describe('Narration history', () => {
     expect(restored.session.overlays).toEqual(state.session.overlays)
   })
 
+  it('installs a result although the waveform arrived during processing', () => {
+    const startedWith = useEditorStore.getState().session
+    if (!startedWith) throw new Error('Missing fixture session')
+    const sources = startedWith.sources.map((source) => ({ ...source, waveform: [0.1, 0.5] }))
+    useEditorStore.setState({ session: { ...startedWith, sources } })
+    const change = installNarrationResult(useEditorStore.getState(), startedWith, generated)
+    expect(change.session?.overlays.some((overlay) => overlay.id === 'worker-result')).toBe(true)
+    const moved = startedWith.sources.map((source) => ({ ...source, metadata: { ...source.metadata, path: '/other.mp4' } }))
+    useEditorStore.setState({ session: { ...startedWith, sources: moved } })
+    expect(() => installNarrationResult(useEditorStore.getState(), startedWith, generated)).toThrow('recognize again')
+  })
+
   it('replaces only its own captions while retaining other narration sections and user text', () => {
     install(draft)
     install({ ...generated, id: 'first-result', start: 0, duration: 2, subtitleLines: [{ start: 0.2, end: 0.8, text: 'Old line' }] }, 'voice', '/original.wav')

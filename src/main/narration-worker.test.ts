@@ -52,6 +52,11 @@ describe('Narration worker', () => {
     await Promise.resolve()
     process.stdout.write('{"error":"Invalid cleanup JSON"}\n')
     await expect(rewrite).rejects.toThrow('Invalid cleanup JSON')
+    // An exception without text, such as MemoryError(), still ends the request.
+    const empty = worker.request({ action: 'rewrite' })
+    await Promise.resolve()
+    process.stdout.write('{"error":""}\n')
+    await expect(empty).rejects.toThrow('Narration worker failed')
     worker.close()
     await worker.stopped()
   })
@@ -81,12 +86,12 @@ describe('Narration worker', () => {
     await worker.stopped()
   })
 
-  it('falls back once to CPU when GPU authorization is declined', async () => {
+  it.each([126, 127])('falls back once to CPU when pkexec exits %i', async (code) => {
     mocks.restricted.mockResolvedValue('/dev/dri/restricted')
     const denied = child()
     const cpu = child()
     mocks.spawn.mockImplementationOnce(() => {
-      queueMicrotask(() => { denied.exitCode = 126; denied.emit('close', 126) })
+      queueMicrotask(() => { denied.exitCode = code; denied.emit('close', code) })
       return denied
     }).mockImplementationOnce(() => {
       queueMicrotask(() => cpu.stdout.write('{"ready":true,"hardware":"CPU"}\n'))

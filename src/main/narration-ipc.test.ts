@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile, rm, readdir } from 'node:fs/promises'
+import { copyFile, mkdtemp, writeFile, rm, readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
@@ -89,6 +89,17 @@ describe('Narration IPC', () => {
     expect(generated).toMatchObject({ start: 0, duration: 10, narration: { enabled: true } })
     await expect(invoke('generate', project, generated.narration?.draftId, review, 'original'))
       .resolves.toMatchObject({ duration: 10 })
+  })
+
+  it('prepares no voice sample, custom voice, model or worker when the reviewed text holds only pauses', async () => {
+    const saved = await invoke('analyze', project, [0, 10], 'auto') as NarrationReview
+    const phrases = [{ id: 'phrase-0', text: 'Original.', revisedText: '[1s]', start: 1, end: 3, needsTimingReview: false }]
+    await writeFile(join(mock.directory, 'narration', saved.id, 'draft.json'), JSON.stringify({ ...saved, phrases }))
+    vi.clearAllMocks()
+    const review = JSON.stringify({ segments: [{ id: 'phrase-0', text: '[1s]', originalText: 'Original.' }] })
+    await invoke('generate', project, saved.id, review, 'original', { customVoicePrompt: 'Calm narrator', customVoiceSeed: 7 })
+    expect(mock.generate).toHaveBeenCalledOnce()
+    for (const unused of [mock.models, mock.start, mock.request]) expect(unused).not.toHaveBeenCalled()
   })
 
   it('recognizes automatically and persists validated mix settings with the generated revision', async () => {
@@ -325,10 +336,14 @@ describe('Narration IPC', () => {
   })
 
   it.each([true, false])('checks selected audio before migrating a legacy draft: identical=%s', async (identical) => {
+    // Selection renders write whole float32 frames; trims and raw conversions pass their input through.
+    const render = (content: string) => (args: string[]) => args.includes('-filter_complex')
+      ? writeFile(args.at(-1) ?? '', content) : copyFile(args[args.indexOf('-i') + 1] ?? '', args.at(-1) ?? '')
+    mock.render.mockImplementation(render('saved...'))
     const draft = await invoke('analyze', project, [0, 10], 'auto') as NarrationReview
     await writeFile(join(mock.directory, 'narration', draft.id, 'draft.json'),
       JSON.stringify({ ...draft, contentKey: 'a'.repeat(64) }))
-    if (!identical) mock.render.mockImplementation((args: string[]) => writeFile(args.at(-1) ?? '', 'changed audio'))
+    if (!identical) mock.render.mockImplementation(render('changed!'))
     const generate = invoke('generate', project, draft.id,
       JSON.stringify({ segments: [{ id: 'phrase-0', text: 'Please wait.' }] }))
     if (identical) {
@@ -338,7 +353,9 @@ describe('Narration IPC', () => {
       await expect(generate).rejects.toThrow('changed')
       expect(mock.generate).not.toHaveBeenCalled()
     }
-    expect((await readdir(join(mock.directory, 'narration'))).some((name) => name.endsWith('-verify.wav'))).toBe(false)
+    const entries = await readdir(join(mock.directory, 'narration'), { withFileTypes: true, recursive: true })
+    expect(entries.filter((entry) => entry.isFile()).map((entry) => entry.name).sort())
+      .toEqual(identical ? ['draft.json', 'draft.json', 'original.wav'] : ['draft.json', 'original.wav'])
   })
 
   it.each([{ style: 'calm', levelVoice: true }, { style: 'conversational', levelVoice: false }])(

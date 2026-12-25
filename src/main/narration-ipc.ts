@@ -21,6 +21,7 @@ import { decodeBundledPresetWav, ensureVoiceAnchor, listVoicePresets, readBundle
 import { normalizeNarrationTiming, skipUnalignedNarrationWords } from '../narration-transcript'
 import { prepareNarrationSlice, upgradeLegacyDraft } from './narration-slice'
 import { prepareNarrationVoiceReference } from './narration-reference'
+import { parseNarrationPauses } from '../narration-pauses'
 
 const models = 'whisper-large-v3-turbo-int8;qwen3.5-4b-int8;voxcpm2-fp16;mossformer2-fp32;v1'
 const root = (): string => join(app.getPath('userData'), 'narration')
@@ -123,7 +124,7 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
     return trusted({ ...(value as object), outputPath }, paths)
   }
   const run = async <T>(kind: 'preview' | 'job', send: (value: NarrationProgress) => void, pack: string,
-    action: (worker: NarrationWorker, signal: AbortSignal, modelDirectory: string) => Promise<T>,
+    action: (worker: NarrationWorker, signal: AbortSignal, modelDirectory: () => Promise<string>) => Promise<T>,
     options: { supersedeCheck?: () => void; families?: readonly VoiceModelFamily[] } = {}): Promise<T> => {
     await releaseSupersededActive(kind)
     options.supersedeCheck?.()
@@ -138,10 +139,10 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
       send({ ...value, etaSeconds })
     })
     active = { kind, controller, worker, finished }
+    // Each action ensures the models once, when it needs them: a Re-voice edit of only pauses downloads and loads none.
+    const modelDirectory = (): Promise<string> => ensureNarrationModels(pack, controller.signal, send,
+      options.families ? { families: options.families } : undefined).then((directory) => { options.supersedeCheck?.(); return directory })
     try {
-      const modelDirectory = await ensureNarrationModels(pack, controller.signal, send,
-        options.families ? { families: options.families } : undefined)
-      options.supersedeCheck?.()
       return await action(worker, controller.signal, modelDirectory)
     }
     finally {
@@ -169,7 +170,7 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
     const pack = await requireVoicePack()
     checkCurrent()
     return run('preview', (progress) => event.sender.send('narration:progress', progress), pack, async (worker, signal, modelDirectory) => {
-      await worker.start(pack, false, modelDirectory)
+      await worker.start(pack, false, await modelDirectory())
       checkCurrent()
       const anchor = await ensureVoiceAnchor(worker, root(), spec, signal)
       checkCurrent()
@@ -188,7 +189,8 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
     const pack = await requireVoicePack()
     let createdDirectory: string | undefined
     try {
-      return await run('job', (progress) => event.sender.send('narration:progress', progress), pack, async (worker, signal, modelDirectory) => {
+      return await run('job', (progress) => event.sender.send('narration:progress', progress), pack, async (worker, signal, ensureModels) => {
+        const modelDirectory = await ensureModels()
         const id = randomUUID()
         const directory = join(root(), id)
         await mkdir(directory, { mode: 0o700 })
@@ -251,13 +253,13 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
       const draft = { ...approveNarrationDraft(selected, reviewed), voiceStyle, ...settings }
       await upgradeLegacyDraft(draft, current, models, root(), signal)
       requireCurrentNarration(draft, current, models)
-      const voiceAnchor = await prepareGenerateVoiceAnchor(
-        settings, dirname(draft.originalPath), root(), worker, signal,
-        () => worker.start(pack, false, modelDirectory)
-      )
+      // Same test as generation: a phrase of only pause markers synthesizes nothing and needs no voice or model.
+      const speaks = draft.phrases.some((phrase) => parseNarrationPauses(phrase.revisedText).text.trim())
+      const voiceAnchor = speaks ? await prepareGenerateVoiceAnchor(settings, dirname(draft.originalPath), root(), worker, signal,
+        async () => { await worker.start(pack, false, await modelDirectory()) }) : undefined
       if (!voiceAnchor) {
         draft.voiceReference = await projectReference(current, saved)
-        if (draft.phrases.some((phrase) => phrase.revisedText.trim()) && !draft.voiceReference) {
+        if (speaks && !draft.voiceReference) {
           event.sender.send('narration:progress', { stage: 'Preparing shared voice sample', fraction: 0 })
           draft.voiceReference = await prepareNarrationVoiceReference(current, draft, worker, signal)
         }

@@ -2,7 +2,7 @@
 
 The local desktop effect uses Recognize → optional Edit transcript → Generate.
 Recognition always reads original base audio, not a previous generated overlay.
-Recognize applies balanced wording cleanup. The large editor shows only the
+With **Improve transcript** (off by default) Recognize applies balanced wording cleanup. The large editor shows only the
 resulting editable transcript; Apply saves edits only. Panel Generate recreates
 the voice without running text cleanup again.
 Cleanup requests conservative Russian stress marks and ё where appropriate.
@@ -25,7 +25,7 @@ before opening output files. The editor itself stays unprivileged.
 | --- | --- | --- |
 | Speech separation | MossFormer2 SE 48K, 55M, FP16 weights | **FP32 execution required**: B580 FP16 execution had ~60.5% mask error; FP32 ~0.0602% relative L2 vs the source reference. |
 | Speech detection | Silero VAD, FP32 | One CPU thread; bounded 30-second input blocks. |
-| Word alignment / ASR | Full Whisper large-v3, 1.55B, FP16 | Speech-directed crops up to 30 seconds; original word anchors, no LLM timestamps. |
+| Word alignment / ASR | Whisper large-v3-turbo, INT8 | Speech-directed crops up to 30 seconds; original word anchors, no LLM timestamps. |
 | Text cleanup | Qwen3.5-4B, INT8 | Official OpenVINO VLM loader, text only, thinking disabled; optional human review. |
 | Voice recreation | VoxCPM2, ~2B, FP16 | Pinned upstream OpenVINO adapter; 10 inference steps, bounded utterances. |
 
@@ -111,8 +111,3 @@ privilege dropping and cancellation in the voice runtime.
 `scripts/smoke-narration-worker.py` is an explicit finite
 B580 smoke, not part of automatic tests. Raw development measurements remain in
 the ignored model cache; never treat process RSS as GPU memory usage.
-
-The 12-second English worker smoke completed all four stages: separation
-4.71 s, full Whisper 8.66 s, cleanup 6.03 s, and one 3.36-second synthesized
-utterance 10.85 s. These include model setup, are not hour-long throughput
-estimates, and are not compared with an NVIDIA run.

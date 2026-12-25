@@ -1,12 +1,15 @@
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('electron', () => ({ app: { isPackaged: false, getPath: () => '/tmp' } }))
 vi.mock('./narration-audio', () => ({
+  // Like FFmpeg with -n: an existing output is kept and the run still exits 0.
   narrationFfmpeg: vi.fn(async (args: string[]) => {
-    await writeFile(args.at(-1) ?? '', Buffer.alloc(128, 7))
+    const output = args.at(-1) ?? ''
+    if (await access(output).then(() => true, () => false)) return
+    await writeFile(output, Buffer.alloc(128, 7))
   })
 }))
 
@@ -54,6 +57,20 @@ describe('narration voice catalog and hybrid anchors', () => {
     await expect(resolveVoiceSpec({ voiceId: 'does-not-exist' })).rejects.toThrow('Unknown narration voice preset')
   })
 
+  it('lists only well-formed catalog entries', async () => {
+    const valid = { id: 'atlas', name: ' Atlas ', category: 'Narration', tagline: 'Deep', prompt: 'Deep (calm)\n voice', sampleText: 'Hi.', seed: 1 }
+    const invalid = [
+      null, [], 'atlas', { ...valid, id: 'Bad Id' }, { ...valid }, { ...valid, id: 'b', name: ' ' }, { ...valid, id: 'c', category: '' },
+      { ...valid, id: 'd', tagline: 1 }, { ...valid, id: 'e', seed: 1.5 }, { ...valid, id: 'f', seed: -1 },
+      { ...valid, id: 'g', seed: 2 ** 32 }, { ...valid, id: 'h', prompt: '()' }, { ...valid, id: 'i', prompt: 'x'.repeat(241) }
+    ]
+    await (await import('node:fs/promises')).mkdir(fixturePresetsDir, { recursive: true })
+    await writeFile(join(fixturePresetsDir, 'catalog.json'), JSON.stringify([valid, ...invalid]))
+    expect(await listVoicePresets(fixturePresetsDir)).toEqual([{
+      id: 'atlas', name: 'Atlas', category: 'Narration', tagline: 'Deep', sampleText: 'Hi.', seed: 1, pregenerated: false, prompt: 'Deep calm voice'
+    }])
+  })
+
   it('reads and decodes bundled .ogg presets and falls back to null when .ogg is absent', async () => {
     const fs = await import('node:fs/promises')
     await fs.mkdir(fixturePresetsDir, { recursive: true })
@@ -90,6 +107,22 @@ describe('narration voice catalog and hybrid anchors', () => {
     expect(rerolled.pregenerated).toBe(false)
     expect(await readBundledPresetPreview(rerolled, fixturePresetsDir)).toBeNull()
     expect(voiceAnchorKey(rerolled)).not.toBe(voiceAnchorKey(spec))
+  })
+
+  it('decodes a preset again when a crashed run left its temporary file', async () => {
+    await mkdir(fixturePresetsDir, { recursive: true })
+    await writeFile(join(fixturePresetsDir, 'catalog.json'), JSON.stringify([
+      { id: 'instant-one', name: 'Instant One', category: 'Cat', tagline: 'Tag', prompt: 'Warm voice', sampleText: 'Hello.', seed: 100, pregenerated: true }
+    ]))
+    await writeFile(join(fixturePresetsDir, 'instant-one.ogg'), Buffer.from('OggS'))
+    const spec = await resolveVoiceSpec({ voiceId: 'instant-one' }, fixturePresetsDir)
+    if (!spec) throw new Error('Missing preset')
+    const first = await decodeBundledPresetWav(spec, directory, new AbortController().signal, fixturePresetsDir)
+    if (!first) throw new Error('Missing decoded preset')
+    await rm(first.path)
+    await writeFile(`${first.path}.${process.pid}.tmp.wav`, Buffer.alloc(64, 1))
+    await decodeBundledPresetWav(spec, directory, new AbortController().signal, fixturePresetsDir)
+    expect(await readFile(first.path)).toEqual(Buffer.alloc(128, 7))
   })
 
   it('gives edited custom voice prompt precedence, caches on-the-fly anchors, and caps disk count', async () => {

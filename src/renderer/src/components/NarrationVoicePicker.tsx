@@ -257,7 +257,7 @@ export function NarrationVoicePicker({
               aria-controls={open ? listboxId : undefined}
               disabled={disabled}
               className="narration-voice-trigger"
-              style={{ opacity: customOverridesPreset ? 0.55 : 1 }}
+              style={customOverridesPreset ? { opacity: 0.55 } : undefined}
               onClick={() => {
                 if (open) closePopover()
                 else { setHighlightedId(voiceId); setOpen(true) }
@@ -280,7 +280,7 @@ export function NarrationVoicePicker({
         <NarrationVoiceList
           listboxId={listboxId}
           voiceId={voiceId}
-          hasCustom={hasCustom}
+          hasCustom={customOverridesPreset}
           highlightedId={highlightedId}
           categoryGroups={categoryGroups}
           canPreview={canPreview}
@@ -322,7 +322,6 @@ export function NarrationVoicePicker({
         placeholder="Optional: describe a voice…"
         disabled={disabled}
         value={customVoicePrompt}
-        style={{ width: '100%', minHeight: '6.8em', lineHeight: 1.35, resize: 'vertical', boxSizing: 'border-box' }}
         onChange={(event) => {
           stopPreview()
           onChange({ customVoicePrompt: event.target.value })

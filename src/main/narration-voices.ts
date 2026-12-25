@@ -201,6 +201,8 @@ export async function decodeBundledPresetWav(
   if (await isValidRegularFile(path, 44, MAX_PREVIEW_WAV_BYTES)) return { path, text: spec.sampleText, key }
   const temporary = `${path}.${process.pid}.tmp.wav`
   try {
+    // A run that died before its cleanup leaves this name behind; FFmpeg's -n would keep it and still exit 0.
+    await unlink(temporary).catch(() => undefined)
     await narrationFfmpeg(['-i', oggPath, '-ac', '1', '-ar', '48000', '-c:a', 'pcm_f32le', '-n', temporary], signal)
     await rename(temporary, path)
     return { path, text: spec.sampleText, key }

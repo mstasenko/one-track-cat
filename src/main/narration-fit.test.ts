@@ -58,7 +58,8 @@ describe('narration overrun fitting', { timeout: 15_000 }, () => {
     expect(result.output).not.toBe(output)
     expect(result.generatedDuration).toBeGreaterThan(1.2)
     expect(result.generatedDuration).toBeLessThan(2)
-    expect(await readFile(output)).toEqual(original)
+    // Byte equality without toEqual, which walks the 700 KB file index by index (seconds under coverage).
+    expect((await readFile(output)).equals(original)).toBe(true)
     expect((await stat(result.output)).size).toBeGreaterThan(44)
     expect((await readdir(directory)).filter((name) => name.endsWith('.f32le') || name.endsWith('.tmp.wav'))).toEqual([])
   })
@@ -69,7 +70,7 @@ describe('narration overrun fitting', { timeout: 15_000 }, () => {
     const original = await readFile(output)
     const result = await fitNarrationTail({ ...phrase, output }, directory, worker(words), new AbortController().signal)
     expect(result).toBeUndefined()
-    expect(await readFile(output)).toEqual(original)
+    expect((await readFile(output)).equals(original)).toBe(true)
     expect((await readdir(directory)).filter((name) => name.includes('checked') || name.endsWith('.f32le'))).toEqual([])
   })
 

@@ -1,11 +1,11 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { createInterface } from 'node:readline'
+import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access } from 'node:fs/promises'
 import { join } from 'node:path'
 import { ffmpegPath } from './binaries'
 import { restrictedIntelRenderNode } from './intel-device'
 import { optionalPackDirectory } from './optional-pack'
+import { authorizationUnavailable, readJsonLines, spawnPackPython } from './pack-python'
 
 export function voicePackDirectory(): string {
   return optionalPackDirectory('voice')
@@ -28,7 +28,6 @@ export interface NarrationWorkerProgress { stage: string; fraction: number }
 export class NarrationWorker {
   private child: ChildProcessWithoutNullStreams | undefined
   private pending: { resolve: (value: unknown) => void; reject: (error: Error) => void } | undefined
-  private diagnostic = ''
   private cancelled = false
   private hardware = 'CPU'
   private ready: Promise<void> = Promise.resolve()
@@ -43,41 +42,33 @@ export class NarrationWorker {
     const elevated = cpuFallback ? undefined : await restrictedIntelRenderNode()
     this.checkCancellation()
     const python = join(pack, 'runtime', 'bin', 'python')
-    const child = spawn(elevated ? '/usr/bin/pkexec' : python,
-      elevated ? ['--disable-internal-agent', python, ...args] : args,
-      { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } })
+    const child = spawnPackPython(python, args, Boolean(elevated))
     this.child = child
     this.finished = new Promise((resolve) => { child.once('close', () => resolve()) })
+    let ready = false
     this.ready = new Promise<void>((resolve, reject) => {
-      const lines = createInterface({ input: child.stdout })
-      lines.on('line', (line) => {
-        if (line.length > 4_000_000) {
-          const error = new Error('Narration response is too large')
-          reject(error); this.fail(error); child.stdin.end(); return
-        }
-        try {
-          const value = JSON.parse(line) as { ready?: boolean; hardware?: string; progress?: NarrationWorkerProgress; result?: unknown; error?: string }
-          if (value.ready) { this.hardware = value.hardware === 'dGPU' ? 'dGPU' : 'CPU'; resolve() }
-          else if (value.progress) this.onProgress({ ...value.progress, stage: `${value.progress.stage} using ${this.hardware}` })
-          else if (value.error) this.fail(new Error(value.error))
-          else if ('result' in value) { this.pending?.resolve(value.result); this.pending = undefined }
-        } catch {
-          const error = new Error('Invalid narration worker response')
-          reject(error); this.fail(error); child.stdin.end()
-        }
+      const diagnostic = readJsonLines(child, 4_000_000, (message) => {
+        const value = message as { ready?: boolean; hardware?: string; progress?: NarrationWorkerProgress; result?: unknown; error?: string }
+        if (value.ready) { this.hardware = value.hardware === 'dGPU' ? 'dGPU' : 'CPU'; ready = true; resolve() }
+        else if (value.progress) this.onProgress({ ...value.progress, stage: `${value.progress.stage} using ${this.hardware}` })
+        // An exception without text (MemoryError()) arrives as an empty error and must still end the request.
+        else if (typeof value.error === 'string') this.fail(new Error(value.error || 'Narration worker failed'))
+        else if ('result' in value) { this.pending?.resolve(value.result); this.pending = undefined }
+      }, (tooLarge) => {
+        const error = new Error(tooLarge ? 'Narration response is too large' : 'Invalid narration worker response')
+        reject(error); this.fail(error); child.stdin.end()
       })
-      child.stderr.on('data', (chunk: Buffer) => { this.diagnostic = (this.diagnostic + chunk.toString()).slice(-8192) })
       child.stdin.on('error', (error) => { reject(error); this.fail(error) })
       child.once('error', (error) => { reject(error); this.fail(error) })
       child.once('close', (code) => {
-        const error = new Error(this.cancelled ? 'Narration cancelled' : `Narration worker exited (${code}): ${this.diagnostic}`)
+        const error = new Error(this.cancelled ? 'Narration cancelled' : `Narration worker exited (${code}): ${diagnostic()}`)
         reject(error)
         this.fail(error)
       })
     })
     try { await this.ready } catch (error) {
       await this.finished
-      if (!elevated || this.cancelled || ![126, 127].includes(child.exitCode ?? -1)) throw error
+      if (this.cancelled || !authorizationUnavailable(Boolean(elevated), ready, child.exitCode)) throw error
       this.onProgress({ stage: 'GPU authorization unavailable; continuing using CPU', fraction: 0 })
       await this.start(pack, true, models)
     }

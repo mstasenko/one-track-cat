@@ -150,6 +150,19 @@ describe('Narration input', () => {
     expect(() => narrationInputArgs(request(), [start, end], '/new.wav')).toThrow('outside the timeline')
   })
 
+  it('keeps a late-starting audio track at its place in the source', () => {
+    // Video from 0 s, audio from 0.8 s with a tone from its own 1.0 s, so at source time 1.8 s.
+    const late = join(directory, 'late.mkv')
+    run(['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=64x36:r=30:d=4', '-itsoffset', '0.8', '-f', 'lavfi',
+      '-i', "aevalsrc='0.5*sin(2*PI*440*t)*gte(t,1)':s=48000:d=3.2", '-map', '0:v', '-map', '1:a', '-c:v', 'ffv1', '-c:a', 'pcm_s16le', late])
+    const project = request()
+    const metadata = { ...project.sources[0]?.metadata, path: late, name: 'late.mkv', duration: 4 } as ExportRequest['sources'][number]['metadata']
+    const pcm = render({ ...project, sources: [{ id: 'source', metadata }],
+      segments: [{ id: 'a', sourceId: 'source', sourceStart: 0, sourceEnd: 0.5 }, { id: 'b', sourceId: 'source', sourceStart: 0.5, sourceEnd: 4 }] }, [0, 4])
+    // Stereo frames: the first sample above 0.1 marks the tone.
+    expect(pcm.findIndex((value) => Math.abs(value) > 0.1) / 2 / 48000).toBeCloseTo(1.8, 1)
+  })
+
   it('shares the ordinary export tempo and join rules without changing defaults', () => {
     expect(audioTempoFilter(0.25)).toBe('atempo=0.5,atempo=0.5')
     expect(audioTempoFilter(4)).toBe('atempo=2,atempo=2')

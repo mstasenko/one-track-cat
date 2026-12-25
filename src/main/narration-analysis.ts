@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { ExportRequest } from '../types'
 import { timelineDuration } from '../segment-time'
-import { narrationMaxReferenceSeconds, narrationMaxVoiceReferenceSeconds } from '../narration'
+import { narrationMaxVoiceReferenceSeconds } from '../narration'
 import { narrationInputArgs } from './narration-input'
 import { narrationCleanupMessages, narrationCleanupStrengths, narrationHasOnlyFillers, parseNarrationRevisions, parseNarrationReview,
   type NarrationCleanupStrength, type NarrationLanguage, type NarrationRevision } from '../narration-cleanup'
@@ -32,12 +32,6 @@ export interface NarrationDraft extends NarrationMixSettings {
   approved: boolean
 }
 
-interface PhraseReference { reference: NarrationVoiceReference; extendable: boolean }
-
-const referenceTargetSeconds = 30
-const referenceMaxGapSeconds = 2
-const referenceMinLongWords = 3
-
 function validVoiceReference(value: unknown, maximumSeconds = narrationMaxVoiceReferenceSeconds): value is NarrationVoiceReference {
   if (!value || typeof value !== 'object') return false
   const reference = value as Partial<NarrationVoiceReference>
@@ -47,66 +41,10 @@ function validVoiceReference(value: unknown, maximumSeconds = narrationMaxVoiceR
     end > start && end - start <= maximumSeconds
 }
 
-function phraseReference(draft: NarrationDraft, phrase: NarrationPhrase): PhraseReference | undefined {
-  const selectionDuration = draft.range[1] - draft.range[0]
-  const validTiming = !phrase.needsTimingReview && Number.isFinite(selectionDuration) && selectionDuration > 0 &&
-    typeof phrase.start === 'number' && typeof phrase.end === 'number' && Number.isFinite(phrase.start) &&
-    Number.isFinite(phrase.end) && phrase.start >= 0 && phrase.end > phrase.start && phrase.end <= selectionDuration
-  if (!validTiming || typeof draft.speechPath !== 'string' || !draft.speechPath.trim()) return undefined
-  const text = typeof phrase.text === 'string' ? phrase.text.trim() : ''
-  const wordCount = text ? text.split(/\s+/u).length : 0
-  const duration = phrase.end - phrase.start
-  // A long uncertain slot can contain a single ASR fragment (for example a
-  // one-word translation). It is not a stable speaker sample without the
-  // application's short, trusted anchor.
-  if (text && duration <= narrationMaxVoiceReferenceSeconds &&
-      (duration <= narrationMaxReferenceSeconds || wordCount >= referenceMinLongWords)) {
-    return { reference: { path: draft.speechPath, start: phrase.start, end: phrase.end, text }, extendable: true }
-  }
-  const anchorEnd = phrase.referenceEnd
-  const anchorText = typeof phrase.referenceText === 'string' ? phrase.referenceText.trim() : ''
-  if (anchorText && typeof anchorEnd === 'number' && Number.isFinite(anchorEnd) && anchorEnd > phrase.start &&
-      anchorEnd <= phrase.end && anchorEnd - phrase.start <= narrationMaxReferenceSeconds) {
-    return { reference: { path: draft.speechPath, start: phrase.start, end: anchorEnd, text: anchorText }, extendable: false }
-  }
-  return undefined
-}
-
 export function storedNarrationVoiceReference(draft: NarrationDraft): NarrationVoiceReference | undefined {
-  // Persisted references are application-owned anchors. Return a copy so a
-  // caller cannot mutate the stored draft while still accepting old short
-  // references alongside the new bounded long form.
+  // Persisted references are application-owned anchors: Re-voice stores one (or the project's) before it generates.
+  // Return a copy so a caller cannot mutate the stored draft; old short references are still accepted.
   return validVoiceReference(draft.voiceReference) ? { ...draft.voiceReference } : undefined
-}
-
-export function narrationVoiceReference(draft: NarrationDraft): NarrationVoiceReference | undefined {
-  const stored = storedNarrationVoiceReference(draft)
-  if (stored) return stored
-  for (let index = 0; index < draft.phrases.length; index++) {
-    const firstPhrase = draft.phrases[index]
-    if (!firstPhrase) continue
-    const first = phraseReference(draft, firstPhrase)
-    if (!first) continue
-    if (!first.extendable || first.reference.end - first.reference.start >= referenceTargetSeconds) {
-      return first.reference
-    }
-    const parts = [first.reference.text]
-    let end = first.reference.end
-    for (let nextIndex = index + 1; nextIndex < draft.phrases.length; nextIndex++) {
-      const phrase = draft.phrases[nextIndex]
-      if (!phrase) break
-      const next = phraseReference(draft, phrase)
-      if (!next?.extendable || phrase.start < end || phrase.start - end > referenceMaxGapSeconds ||
-          next.reference.end - first.reference.start > narrationMaxVoiceReferenceSeconds) break
-      parts.push(next.reference.text)
-      end = next.reference.end
-      if (end - first.reference.start >= referenceTargetSeconds) break
-    }
-    return parts.length > 1
-      ? { ...first.reference, end, text: parts.join(' ') }
-      : first.reference
-  }
-  return undefined
 }
 
 /** Each stage owns a worker lifetime; it must release its GPU model before resolving. */
@@ -197,7 +135,8 @@ export function narrationContentKey(request: ExportRequest, range: readonly [num
   const sources = request.sources.filter((source) => inputs.has(source.metadata.path)).map(({ metadata }) => ({
     path: metadata.path, size: metadata.size, modifiedAt: metadata.modifiedAt, hasAudio: metadata.hasAudio
   })).sort((a, b) => a.path.localeCompare(b.path))
-  return 'audio-v2:' + createHash('sha256').update(JSON.stringify({ models, range, sources, args })).digest('hex')
+  // audio-v3: a late-starting track keeps its place (2e3b3f8). upgradeLegacyDraft verifies older keys against the audio.
+  return 'audio-v3:' + createHash('sha256').update(JSON.stringify({ models, range, sources, args })).digest('hex')
 }
 
 /** Selection-relative words and text are returned for review; this never mutates the project. */

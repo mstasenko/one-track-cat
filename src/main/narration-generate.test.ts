@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -15,7 +15,7 @@ const directories: string[] = []
 afterEach(async () => { await Promise.all(directories.splice(0).map((path) => rm(path, { recursive: true, force: true }))) })
 
 function tone(path: string, duration: number, volume = 0.1): void {
-  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', `aevalsrc=${volume}:s=48000:d=${duration}`,
+  execFileSync(ffmpeg, ['-y', '-v', 'error', '-f', 'lavfi', '-i', `aevalsrc=${volume}:s=48000:d=${duration}`,
     '-c:a', 'pcm_f32le', path])
 }
 
@@ -27,7 +27,7 @@ async function fixture() {
   tone(speechPath, 4, 0.3)
   tone(backgroundPath, 4, 0.02)
   const draft: NarrationDraft = { approved: true, contentKey: 'original-audio', range: [10, 14], language: 'en', strength: 'balanced',
-    originalPath: speechPath, speechPath, backgroundPath,
+    originalPath: speechPath, speechPath, backgroundPath, voiceReference: { path: speechPath, start: 1, end: 3, text: 'Original reference.' },
     phrases: [{ id: 'p1', text: 'Original reference.', revisedText: 'Clear narration.', start: 1, end: 3, needsTimingReview: false }] }
   const subtitleInputs: string[] = []
   const subtitleSnapshots: { format: number; channels: number; sampleRate: number; leadingRms: number; voiceRms: number; trailingRms: number }[] = []
@@ -57,6 +57,15 @@ async function fixture() {
 }
 
 describe('Narration assembly', () => {
+  it('writes a test tone over an earlier one', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'otc-narration-tone-'))
+    directories.push(directory)
+    const path = join(directory, 'tone.wav')
+    tone(path, 1)
+    tone(path, 2)
+    expect((await stat(path)).size).toBeGreaterThan(2 * 48000 * 4)
+  })
+
   it('transcribes the assembled speech-only PCM before background mixing', async () => {
     const { directory, draft, worker, request, subtitleInputs, subtitleSnapshots } = await fixture()
     const stages: string[] = []
@@ -136,24 +145,6 @@ describe('Narration assembly', () => {
     }
     expect(maxAbs(1.52, 2.45)).toBeLessThan(0.001)
     expect(maxAbs(2.6, 3.3)).toBeGreaterThan(0.03)
-  })
-
-  it('uses the first suitable reference for edited words in an uncertain long ASR slot', async () => {
-    const { directory, draft, worker, request } = await fixture()
-    draft.range = [0, 24]
-    draft.phrases = [
-      { id: 'first', start: 0, end: 1, text: 'First reference.', revisedText: '', needsTimingReview: false },
-      { id: 'stretched', start: 3, end: 21, text: 'так', revisedText: "It's loose now.", needsTimingReview: false },
-      { id: 'last', start: 21, end: 23, text: 'Later reference.', revisedText: '', needsTimingReview: false }
-    ]
-    await generateNarrationAudio(draft, directory, worker, new AbortController().signal)
-    const phrases = request.mock.calls[0]?.[0].phrases as { text: string; referenceText: string }[]
-    expect(phrases).toMatchObject([{ text: "It's loose now.", referenceText: 'First reference.' }])
-    expect(draft.phrases[1]).toMatchObject({ start: 3, end: 21 })
-    const stretched = draft.phrases[1]
-    if (!stretched) throw new Error('Missing stretched phrase')
-    draft.phrases = [stretched]
-    await expect(generateNarrationAudio(draft, directory, worker, new AbortController().signal)).rejects.toThrow('Review phrase timing')
   })
 
   it('does not request a voice reference for an omitted stretched word', async () => {
@@ -340,7 +331,8 @@ describe('Narration assembly', () => {
     draft.range = [10, 35]
     const phrase = draft.phrases[0]
     if (!phrase) throw new Error('Missing phrase fixture')
-    draft.phrases = [{ ...phrase, start: 0, end: 25, referenceEnd: 2, referenceText: 'Short original reference.' }]
+    draft.phrases = [{ ...phrase, start: 0, end: 25 }]
+    draft.voiceReference = { path: draft.speechPath, start: 0, end: 2, text: 'Short original reference.' }
     const output = await generateNarrationAudio(draft, directory, worker, new AbortController().signal)
     const generated = request.mock.calls.find(([value]) => value.action === 'synthesize')?.[0].phrases as { reference: string; referenceText: string }[]
     expect(generated[0]?.referenceText).toBe('Short original reference.')
@@ -415,12 +407,15 @@ describe('Narration assembly', () => {
     expect(error.overruns[1]?.extraSeconds).toBeCloseTo(4 / 1.15 - 2, 8)
   })
 
-  it('rejects invalid model results and uncertain reference timing', async () => {
+  it('rejects invalid model results, uncertain timing and a missing voice sample', async () => {
     const { directory, draft, worker, request } = await fixture()
     request.mockImplementation((value: Record<string, unknown>) => value.action === 'transcribe' ? Promise.resolve([]) : Promise.resolve([NaN]))
     await expect(generateNarrationAudio(draft, directory, worker, new AbortController().signal)).rejects.toThrow('invalid phrase')
     draft.phrases = draft.phrases.map((phrase) => ({ ...phrase, needsTimingReview: true }))
     await expect(generateNarrationAudio(draft, directory, worker, new AbortController().signal)).rejects.toThrow('Review phrase timing')
+    draft.phrases = draft.phrases.map((phrase) => ({ ...phrase, needsTimingReview: false }))
+    delete draft.voiceReference
+    await expect(generateNarrationAudio(draft, directory, worker, new AbortController().signal)).rejects.toThrow('no original voice sample')
   })
 
   it('shares one original reference across phrases and keeps unchanged cached speech', async () => {
@@ -429,6 +424,7 @@ describe('Narration assembly', () => {
       { id: 'p1', text: 'Excited original!', revisedText: 'Exciting!', start: 1, end: 2, needsTimingReview: false },
       { id: 'p2', text: 'Quiet original.', revisedText: 'Quiet.', start: 2, end: 3, needsTimingReview: false }
     ]
+    draft.voiceReference = { path: draft.speechPath, start: 1, end: 3, text: 'Excited original! Quiet original.' }
     await generateNarrationAudio(draft, directory, worker, new AbortController().signal)
     interface Phrase { reference: string; referenceText: string; output: string }
     const first = request.mock.calls.find(([value]) => value.action === 'synthesize')?.[0].phrases as Phrase[]
@@ -449,9 +445,10 @@ describe('Narration assembly', () => {
     expect(second[1]?.output).toBe(first[1]?.output)
   })
 
-  it('uses an exact short original reference without unrelated speech', async () => {
+  it('cuts exactly the stored original reference, without unrelated speech', async () => {
     const { directory, draft, worker, request } = await fixture()
     draft.phrases = draft.phrases.map((phrase) => ({ ...phrase, start: 1, end: 1.2, text: 'Wow!', revisedText: 'Wow!' }))
+    draft.voiceReference = { path: draft.speechPath, start: 1, end: 1.2, text: 'Wow!' }
     await generateNarrationAudio(draft, directory, worker, new AbortController().signal)
     const phrases = request.mock.calls.find(([value]) => value.action === 'synthesize')?.[0].phrases as { reference: string; referenceText: string }[]
     const phrase = phrases[0]

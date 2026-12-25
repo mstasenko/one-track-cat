@@ -64,11 +64,11 @@ describe('Narration replacement', () => {
     ], { maxBuffer: 2 * 1024 ** 2, timeout: 10000 })
     expect(result.status, result.stderr.toString()).toBe(0)
     const samples = new Float32Array(Uint8Array.from(result.stdout).buffer)
-    // Existing final limiter has a fixed lookahead delay; compare away from edges.
+    // The final limiter only limits peaks: levels below it pass unchanged.
     expect(samples.length / 2).toBeGreaterThanOrEqual(3 * 48000)
-    expect(samples[48000]).toBeCloseTo(0.1 / 0.95, 4)
-    expect(samples[144000]).toBeCloseTo(0.2 / 0.95, 4)
-    expect(samples[240000]).toBeCloseTo(0.1 / 0.95, 4)
+    expect(samples[48000]).toBeCloseTo(0.1, 4)
+    expect(samples[144000]).toBeCloseTo(0.2, 4)
+    expect(samples[240000]).toBeCloseTo(0.1, 4)
     let largestStep = 0
     for (let index = 9600; index < samples.length - 9600; index += 2) largestStep = Math.max(largestStep, Math.abs((samples[index] ?? 0) - (samples[index - 2] ?? 0)))
     expect(largestStep).toBeLessThan(0.001)

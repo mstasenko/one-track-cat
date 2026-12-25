@@ -794,24 +794,6 @@ def rewrite(request, args, device, *, reuse_cache=False):
     return results
 
 
-def trim_generated_voice(path, args):
-    """Remove only outer model padding, retaining quiet consonants and all internal pauses."""
-    trimmed = path.with_name(path.name + ".trim.wav")
-    credentials = dict(user=args.uid, group=args.gid, extra_groups=[]) if os.geteuid() == 0 else {}
-    edge = "silenceremove=start_periods=1:start_duration=0.01:start_threshold=-50dB:start_silence=0.04"
-    try:
-        subprocess.run([args.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(path),
-                        "-af", f"{edge},areverse,{edge},areverse", "-c:a", "pcm_f32le", "-n", str(trimmed)],
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **credentials)
-        frames = sf.info(trimmed).frames
-        if not frames:
-            raise ValueError("Voice model returned only silence")
-        os.replace(trimmed, path)
-        return frames
-    finally:
-        trimmed.unlink(missing_ok=True)
-
-
 def design_voice(request, args, device):
     prompt = _sanitize_voice_prompt(request.get("prompt"))
     seed = request.get("seed", 42)
@@ -1025,7 +1007,7 @@ def main():
                 _clear_rewrite_cache()
                 _clear_voice_cache()
                 gc.collect()
-                emit(dict(error=str(error)))
+                emit(dict(error=str(error) or type(error).__name__))
     finally:
         _clear_whisper_cache()
         _clear_vad_probs_cache()

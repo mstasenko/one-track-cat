@@ -43,7 +43,7 @@ export function NarrationTranscript({ open, draft, playhead, fps, error, onEdit,
       if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true })
     }
   }, [open])
-  return <dialog ref={dialog} className="confirmation-dialog transcript-dialog" aria-labelledby="narration-transcript-title"
+  return <dialog ref={dialog} className="hud-dialog confirmation-dialog transcript-dialog" aria-labelledby="narration-transcript-title"
     onKeyDown={(event) => event.stopPropagation()} onCancel={(event) => { event.preventDefault(); onClose() }}>
     <header className="transcript-heading"><h2 id="narration-transcript-title">Edit narration transcript</h2></header>
     {error && <p role="alert">{error}</p>}
@@ -70,9 +70,9 @@ export function NarrationTranscript({ open, draft, playhead, fps, error, onEdit,
         </label>
       })}
     </div>
-    <footer className="transcript-footer">
-      {onRetry ? <button disabled={retryDisabled} onClick={onRetry}>Retry generation</button>
-        : <button onClick={onClose}>Apply</button>}
+    <footer className="dialog-actions transcript-footer">
+      {onRetry ? <button className="btn-primary" disabled={retryDisabled} onClick={onRetry}>Retry generation</button>
+        : <button className="btn-primary" onClick={onClose}>Apply</button>}
     </footer>
   </dialog>
 }

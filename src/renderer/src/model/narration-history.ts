@@ -43,8 +43,10 @@ export function installNarrationResult(state: EditorState, startedWith: EditSess
   result: NarrationGeneratedAudio, replacedId?: string, originalPath?: string, replaceOverlaps = false): Partial<EditorState> {
   const id = replacedId ?? result.id
   const { subtitleLines, ...audio } = result
+  // A waveform arriving later replaces the sources array; only a different source file invalidates the result.
+  const sourceFiles = (session: EditSession): string => JSON.stringify(session.sources.map(({ id, metadata }) => [id, metadata.path]))
   const change = mutation(state, (current) => {
-    if (JSON.stringify(current.segments) !== JSON.stringify(startedWith.segments) || current.sources !== startedWith.sources ||
+    if (JSON.stringify(current.segments) !== JSON.stringify(startedWith.segments) || sourceFiles(current) !== sourceFiles(startedWith) ||
         (replacedId && !current.overlays.some((item) => item.id === replacedId))) {
       throw new Error('The project changed during narration processing; recognize again')
     }

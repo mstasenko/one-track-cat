@@ -17,22 +17,13 @@ async function audioHash(path: string, signal: AbortSignal): Promise<string> {
   return hash.digest('hex')
 }
 
-/** Old drafts hashed unrelated timeline edits. Verify their retained recording before reuse. */
-export async function upgradeLegacyDraft(draft: NarrationDraft, current: ExportRequest,
-  models: string, root: string, signal: AbortSignal): Promise<void> {
-  if (!/^[a-f0-9]{64}$/.test(draft.contentKey)) return
-  const temporary = join(root, `${randomUUID()}-verify.wav`)
-  try {
-    await narrationFfmpeg(narrationInputArgs(current, draft.range, temporary), signal)
-    if (await audioHash(temporary, signal) === await audioHash(draft.originalPath, signal)) {
-      draft.contentKey = narrationContentKey(current, draft.range, models)
-    }
-  } finally { await rm(temporary, { force: true }) }
+// atrim=start_sample, not an input -ss: a seek in seconds is not sample-exact for every offset.
+function trimArgs(input: string, start: number, samples: number): string[] {
+  return ['-i', input, '-af', `atrim=start_sample=${start},asetpts=PTS-STARTPTS,apad=whole_len=${samples},atrim=end_sample=${samples}`]
 }
 
 async function trimAudio(input: string, output: string, start: number, samples: number, signal: AbortSignal): Promise<void> {
-  await narrationFfmpeg(['-i', input, '-af', `atrim=start_sample=${start},asetpts=PTS-STARTPTS,` +
-    `apad=whole_len=${samples},atrim=end_sample=${samples}`, '-c:a', 'pcm_f32le', '-n', output], signal)
+  await narrationFfmpeg([...trimArgs(input, start, samples), '-c:a', 'pcm_f32le', '-n', output], signal)
 }
 
 async function* rawChunks(path: string, signal: AbortSignal): AsyncGenerator<Buffer> {
@@ -74,40 +65,38 @@ async function sameRawAudio(leftPath: string, rightPath: string, frames: number,
 
 async function renderRawPart(input: string, start: number, samples: number,
   directory: string, name: string, signal: AbortSignal): Promise<string> {
-  const wav = join(directory, `${name}.wav`)
   const raw = join(directory, `${name}.f32le`)
-  try {
-    await trimAudio(input, wav, start, samples, signal)
-    await narrationFfmpeg(['-i', wav, '-f', 'f32le', '-ar', String(narrationSampleRate), '-ac', '2', '-n', raw], signal)
-    return raw
-  } finally { await rm(wav, { force: true }) }
+  await narrationFfmpeg([...trimArgs(input, start, samples), '-f', 'f32le', '-ar', String(narrationSampleRate), '-ac', '2', '-n', raw], signal)
+  return raw
 }
 
-async function matchingOffset(saved: NarrationReview, current: ExportRequest, overlay: AudioOverlay, original: string,
-  directory: string, signal: AbortSignal): Promise<number> {
-  const samples = narrationDurationSamples(overlay.duration)
-  // Cuts add 10 ms join envelopes. Compare all retained samples between those
-  // edges; allow one sample of rounding between independent AAC seeks and cuts.
-  const guard = Math.min(480, Math.floor(samples / 4))
+// Cuts add 10 ms join envelopes. Compare all retained samples between those
+// edges; allow one sample of rounding between independent AAC seeks and cuts.
+const joinEnvelope = 480
+
+async function matchingOffset(savedOriginal: string, current: ExportRequest, range: readonly [number, number], sourceIn: number,
+  original: string, directory: string, signal: AbortSignal, joinGuard = joinEnvelope): Promise<number> {
+  const samples = narrationDurationSamples(range[1] - range[0])
+  const guard = Math.min(joinGuard, Math.floor(samples / 4))
   const count = samples - guard * 2
   const actual = join(directory, 'check-current.wav')
   const expected = join(directory, 'check-cached.wav')
   await trimAudio(original, actual, guard, count, signal)
   const hash = await audioHash(actual, signal)
-  const offset = Math.round(overlay.sourceIn * narrationSampleRate)
+  const offset = Math.round(sourceIn * narrationSampleRate)
   for (const shift of [0, -1, 1]) {
     if (offset + shift < 0) continue
     await rm(expected, { force: true })
-    await trimAudio(saved.originalPath, expected, offset + shift + guard, count, signal)
+    await trimAudio(savedOriginal, expected, offset + shift + guard, count, signal)
     if (await audioHash(expected, signal) === hash) return offset + shift
   }
   // Independent source seeks can round in opposite directions at a join.
   // Check each rendered part at ±1 sample, allowing only float32 rounding.
-  const parts = narrationInputPartSamples(current, [overlay.start, overlay.start + overlay.duration])
+  const parts = narrationInputPartSamples(current, range)
   if (!parts.length) throw new Error('The audio in this Re-voice section changed; click Recognize again')
   let position = 0
   for (const [index, samplesForPart] of parts.entries()) {
-    const guardForPart = Math.min(480, Math.floor(samplesForPart / 4))
+    const guardForPart = Math.min(joinGuard, Math.floor(samplesForPart / 4))
     const retained = samplesForPart - guardForPart * 2
     const actualRaw = join(directory, `check-part-current-${index}.f32le`)
     try {
@@ -118,7 +107,7 @@ async function matchingOffset(saved: NarrationReview, current: ExportRequest, ov
         if (savedStart < 0) continue
         const expectedRaw = join(directory, `check-part-saved-${index}-${shift}.f32le`)
         try {
-          await renderRawPart(saved.originalPath, savedStart, retained, directory, `check-part-saved-${index}-${shift}`, signal)
+          await renderRawPart(savedOriginal, savedStart, retained, directory, `check-part-saved-${index}-${shift}`, signal)
           matched = await sameRawAudio(actualRaw, expectedRaw, retained, signal)
         } finally { await rm(expectedRaw, { force: true }) }
         if (matched) break
@@ -128,6 +117,25 @@ async function matchingOffset(saved: NarrationReview, current: ExportRequest, ov
     position += samplesForPart
   }
   return offset
+}
+
+/**
+ * Keys of older selected-audio recipes: unprefixed ones hashed unrelated timeline edits, and audio-v2 ones predate
+ * late-start tracks keeping their place. That recipe placed join envelopes by packet timestamps, which on a source
+ * with uneven AAC packets sit up to one 1024-sample frame away from the current ones. Re-key such a draft when its
+ * recording still matches the selection outside those wider edges, as a cut piece is checked; otherwise it fails.
+ */
+export async function upgradeLegacyDraft(draft: NarrationDraft, current: ExportRequest,
+  models: string, root: string, signal: AbortSignal): Promise<void> {
+  if (!/^(audio-v2:)?[a-f0-9]{64}$/.test(draft.contentKey)) return
+  const directory = join(root, randomUUID())
+  await mkdir(directory, { mode: 0o700 })
+  try {
+    const original = join(directory, 'current.wav')
+    await narrationFfmpeg(narrationInputArgs(current, draft.range, original), signal)
+    await matchingOffset(draft.originalPath, current, draft.range, 0, original, directory, signal, joinEnvelope + 1024)
+    draft.contentKey = narrationContentKey(current, draft.range, models)
+  } finally { await rm(directory, { recursive: true, force: true }) }
 }
 
 /** Fork only the selected piece. Sibling pieces and their immutable drafts stay untouched. */
@@ -148,14 +156,18 @@ export async function prepareNarrationSlice(saved: NarrationReview, current: Exp
     const samples = narrationDurationSamples(overlay.duration)
     // A narration-only split leaves the original recording valid. Reuse it:
     // independent AAC seeks need not decode to bit-identical float samples.
-    const unchanged = Math.abs(range[0] - saved.range[0] - overlay.sourceIn) < 1 / narrationSampleRate &&
-      saved.range[1] <= timelineDuration(current.segments) &&
-      saved.contentKey === narrationContentKey(current, saved.range, models)
+    const aligned = Math.abs(range[0] - saved.range[0] - overlay.sourceIn) < 1 / narrationSampleRate &&
+      saved.range[1] <= timelineDuration(current.segments)
+    // A parent saved by an older recipe is checked whole, as an unsplit draft is; one that no longer
+    // matches falls through to the piece check below.
+    const parent = { ...saved }
+    if (aligned) await upgradeLegacyDraft(parent, current, models, root, signal).catch(() => undefined)
+    const unchanged = aligned && parent.contentKey === narrationContentKey(current, saved.range, models)
     let offset = Math.round(overlay.sourceIn * narrationSampleRate)
     if (unchanged) await trimAudio(saved.originalPath, originalPath, offset, samples, signal)
     else {
       await narrationFfmpeg(narrationInputArgs(current, range, originalPath), signal)
-      offset = await matchingOffset(saved, current, overlay, originalPath, directory, signal)
+      offset = await matchingOffset(saved.originalPath, current, range, overlay.sourceIn, originalPath, directory, signal)
     }
     await trimAudio(saved.speechPath, speechPath, offset, samples, signal)
     await trimAudio(saved.backgroundPath, backgroundPath, offset, samples, signal)

@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { open, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { narrationVoiceReference, type NarrationDraft } from './narration-analysis'
+import { storedNarrationVoiceReference, type NarrationDraft } from './narration-analysis'
 import type { NarrationWorker } from './narration-worker'
 import { ffmpegPath } from './binaries'
 import { narrationFfmpeg, narrationMixGraph, narrationWindowFilter, silenceNarrationTails } from './narration-audio'
@@ -190,6 +190,25 @@ function narrationMixRequest(
   }
 }
 
+// narration_worker.py reads one JSON line of at most 4,000,000 bytes and takes a longer one for the end of its input. Every
+// phrase repeats the reference path and transcript, so a selection of hours is sent in slices; the model stays loaded.
+const synthesisRequestBytes = 1_000_000
+
+async function synthesizeInSlices(worker: NarrationWorker, voiceStyle: string, synthesis: SynthesisPhrase[]): Promise<unknown> {
+  const durations: unknown[] = []
+  for (let first = 0; first < synthesis.length;) {
+    let end = first
+    for (let bytes = 0; end < synthesis.length && (end === first || bytes < synthesisRequestBytes); end++) {
+      bytes += Buffer.byteLength(JSON.stringify(synthesis[end]))
+    }
+    const result = await worker.request({ action: 'synthesize', voiceStyle, phrases: synthesis.slice(first, end) })
+    if (!Array.isArray(result)) return result
+    durations.push(...(result as unknown[]))
+    first = end
+  }
+  return durations
+}
+
 /** Stream short synthesized windows into one PCM file; never allocate clip-length PCM. */
 export async function generateNarrationAudio(draft: NarrationDraft, directory: string,
   worker: NarrationWorker, signal: AbortSignal,
@@ -199,7 +218,7 @@ export async function generateNarrationAudio(draft: NarrationDraft, directory: s
   voiceAnchor?: NarrationVoiceAnchor): Promise<string> {
   const version = randomUUID()
   const parsed = draft.phrases.map((phrase) => parseNarrationPauses(phrase.revisedText))
-  const voice = !voiceAnchor && parsed.some((value) => value.text.trim()) ? narrationVoiceReference(draft) : undefined
+  const voice = !voiceAnchor && parsed.some((value) => value.text.trim()) ? storedNarrationVoiceReference(draft) : undefined
   const phrases: GeneratedPhrase[] = []
   progress('Preparing phrase voice references', 0)
   for (const [index, phrase] of draft.phrases.entries()) {
@@ -220,7 +239,7 @@ export async function generateNarrationAudio(draft: NarrationDraft, directory: s
       referenceText = voiceAnchor.text
       referenceKey = voiceAnchor.key
     } else {
-      if (!voice) throw new Error('Review phrase timing before recreating its voice')
+      if (!voice) throw new Error('Re-voice has no original voice sample')
       // All phrases and sections use one immutable, bounded speaker prompt. Only
       // the generated wording and placement change; the reference never follows cuts.
       const { start, end, text } = voice
@@ -261,8 +280,7 @@ export async function generateNarrationAudio(draft: NarrationDraft, directory: s
   const synthesis: SynthesisPhrase[] = phrases.flatMap((phrase) => phrase.parts?.map((part) => ({
     text: part.text, reference: phrase.reference, referenceText: phrase.referenceTextForVoice, output: part.output
   })) ?? [{ text: phrase.revisedText, reference: phrase.reference, referenceText: phrase.referenceTextForVoice, output: phrase.output }])
-  const rawDurations = synthesis.length ? await worker.request({ action: 'synthesize', voiceStyle: draft.voiceStyle ?? 'original',
-    phrases: synthesis }) : []
+  const rawDurations = await synthesizeInSlices(worker, draft.voiceStyle ?? 'original', synthesis)
   if (!Array.isArray(rawDurations) || rawDurations.length !== synthesis.length ||
     rawDurations.some((value) => typeof value !== 'number' || !Number.isFinite(value) || value <= 0)) {
     throw new Error('Voice model returned invalid phrase durations')

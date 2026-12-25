@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { narrationPhrases, sentenceNarrationPhrases, reviseNarrationPhrases, normalizeNarrationTiming, skipUnalignedNarrationWords } from './narration-transcript'
+import {
+  narrationPhrases, normalizeNarrationTiming, reviseNarrationPhrases, sentenceNarrationPhrases, skipUnalignedNarrationWords, type NarrationPhrase
+} from './narration-transcript'
+
+// A phrase for the timing repair, which reads only the window, the flag and the reference.
+const timed = (id: string, start: number, end: number, needsTimingReview = false): NarrationPhrase =>
+  ({ id, start, end, text: id, revisedText: id, needsTimingReview })
+const windows = (phrases: NarrationPhrase[]): [number, number, boolean][] =>
+  phrases.map(({ start, end, needsTimingReview }) => [start, end, needsTimingReview])
 
 describe('Narration transcript', () => {
   it('keeps measured speed for unchanged wording and clears it after an edit', () => {
@@ -173,94 +181,39 @@ describe('Narration transcript', () => {
   })
 
   it('repairs exactly the overlap threshold but leaves larger overlaps blocked', () => {
-    const atThreshold = [
-      { id: 'a', start: 0, end: 3, text: 'A', revisedText: 'A', needsTimingReview: false },
-      { id: 'b', start: 2.8, end: 5, text: 'B', revisedText: 'B', needsTimingReview: true }
-    ]
-    const larger = [
-      { id: 'a', start: 0, end: 3, text: 'A', revisedText: 'A', needsTimingReview: false },
-      { id: 'b', start: 2.799999, end: 5, text: 'B', revisedText: 'B', needsTimingReview: true }
-    ]
-    const repaired = normalizeNarrationTiming(atThreshold)
-    expect(repaired.map(({ start, end }) => [start, end])).toEqual([[0, 2.8], [2.8, 5]])
-    expect(repaired[1]?.needsTimingReview).toBe(false)
-    const unchanged = normalizeNarrationTiming(larger)
-    expect(unchanged.map(({ start, end }) => [start, end])).toEqual([[0, 3], [2.799999, 5]])
-    expect(unchanged[1]?.needsTimingReview).toBe(true)
+    const repaired = normalizeNarrationTiming([timed('a', 0, 3), timed('b', 2.8, 5, true)])
+    expect(windows(repaired)).toEqual([[0, 2.8, false], [2.8, 5, false]])
+    expect(windows(normalizeNarrationTiming([timed('a', 0, 3), timed('b', 2.799999, 5, true)])))
+      .toEqual([[0, 3, false], [2.799999, 5, true]])
   })
 
   it('repairs a chain without moving its broad outer anchors', () => {
-    const phrases = [
-      { id: 'a', start: 0, end: 1, text: 'A', revisedText: 'A', needsTimingReview: false },
-      { id: 'b', start: 0.9, end: 2, text: 'B', revisedText: 'B', needsTimingReview: true },
-      { id: 'c', start: 1.9, end: 3, text: 'C', revisedText: 'C', needsTimingReview: true }
-    ]
-    const normalized = normalizeNarrationTiming(phrases)
-    expect(normalized.map(({ start, end }) => [start, end])).toEqual([[0, 0.9], [0.9, 1.9], [1.9, 3]])
-    expect(normalized.every((phrase) => !phrase.needsTimingReview)).toBe(true)
+    const normalized = normalizeNarrationTiming([timed('a', 0, 1), timed('b', 0.9, 2, true), timed('c', 1.9, 3, true)])
+    expect(windows(normalized)).toEqual([[0, 0.9, false], [0.9, 1.9, false], [1.9, 3, false]])
     expect(normalized.map(({ id }) => id)).toEqual(['a', 'b', 'c'])
   })
 
   it('clears a long phrase flag when the repaired boundary explains it', () => {
-    const normalized = normalizeNarrationTiming([
-      { id: 'a', start: 0, end: 13, text: 'A', revisedText: 'A', needsTimingReview: false },
-      { id: 'b', start: 12.9, end: 26, text: 'B', revisedText: 'B', needsTimingReview: true }
-    ])
-    expect(normalized.map(({ start, end, needsTimingReview }) => [start, end, needsTimingReview]))
+    expect(windows(normalizeNarrationTiming([timed('a', 0, 13), timed('b', 12.9, 26, true)])))
       .toEqual([[0, 12.9, false], [12.9, 26, false]])
   })
 
-  it('does not repair malformed, reversed, nonfinite, overlong, or short-invalid windows', () => {
-    const cases = [
-      [
-        { id: 'bad', start: 2, end: 1.95, text: 'Bad', revisedText: 'Bad', needsTimingReview: false },
-        { id: 'next', start: 1.9, end: 3, text: 'Next', revisedText: 'Next', needsTimingReview: true }
-      ],
-      [
-        { id: 'bad', start: 0, end: Number.NaN, text: 'Bad', revisedText: 'Bad', needsTimingReview: false },
-        { id: 'next', start: 0.1, end: 1, text: 'Next', revisedText: 'Next', needsTimingReview: true }
-      ],
-      [
-        { id: 'bad', start: 0, end: 61, text: 'Bad', revisedText: 'Bad', needsTimingReview: false },
-        { id: 'next', start: 60.9, end: 62, text: 'Next', revisedText: 'Next', needsTimingReview: true }
-      ],
-      [
-        { id: 'bad', start: 2, end: 2.1, text: 'Bad', revisedText: 'Bad', needsTimingReview: false },
-        { id: 'next', start: 1.95, end: 2.2, text: 'Next', revisedText: 'Next', needsTimingReview: true }
-      ],
-      [
-        { id: 'bad', start: 0, end: 0.1, text: 'Bad', revisedText: 'Bad', needsTimingReview: false },
-        { id: 'next', start: 0.05, end: 0.05, text: 'Next', revisedText: 'Next', needsTimingReview: true }
-      ],
-      [
-        { id: 'bad', start: 0, end: 0.1, text: 'Bad', revisedText: 'Bad', needsTimingReview: false },
-        { id: 'next', start: 0.05, end: 0.051, text: 'Next', revisedText: 'Next', needsTimingReview: true }
-      ]
-    ]
-    for (const phrases of cases) {
-      const original = structuredClone(phrases)
-      const normalized = normalizeNarrationTiming(phrases)
-      expect(normalized.map(({ start, end }) => [start, end]))
-        .toEqual(original.map(({ start, end }) => [start, end]))
-      expect(phrases).toEqual(original)
-    }
+  it.each([
+    ['reversed', 2, 1.95, 1.9, 3], ['nonfinite', 0, Number.NaN, 0.1, 1], ['overlong', 0, 61, 60.9, 62],
+    ['overlap over 10 %', 2, 2.1, 1.95, 2.2], ['zero-length next', 0, 0.1, 0.05, 0.05], ['short next', 0, 0.1, 0.05, 0.051]
+  ])('does not repair a %s window pair', (_name, start, end, nextStart, nextEnd) => {
+    const phrases = [timed('bad', start, end), timed('next', nextStart, nextEnd, true)]
+    const original = structuredClone(phrases)
+    const normalized = normalizeNarrationTiming(phrases)
+    expect(normalized.map(({ start, end }) => [start, end])).toEqual(original.map(({ start, end }) => [start, end]))
+    expect(phrases).toEqual(original)
   })
 
   it('preserves reference bounds while repairing only when safe', () => {
-    const clamped = normalizeNarrationTiming([
-      { id: 'a', start: 0, end: 1, referenceEnd: 0.85,
-        text: 'A', revisedText: 'A', needsTimingReview: false },
-      { id: 'b', start: 0.9, end: 2, text: 'B', revisedText: 'B', needsTimingReview: true }
-    ])
-    expect(clamped.map(({ start, end, referenceEnd }) => [start, end, referenceEnd]))
-      .toEqual([[0, 0.9, 0.85], [0.9, 2, undefined]])
-    const unsafe = normalizeNarrationTiming([
-      { id: 'a', start: 0, end: 1, referenceEnd: 0.95, text: 'A', revisedText: 'A', needsTimingReview: false },
-      { id: 'b', start: 0.9, end: 2, referenceEnd: 0.92,
-        text: 'B', revisedText: 'B', needsTimingReview: true }
-    ])
-    expect(unsafe.map(({ start, end, referenceEnd }) => [start, end, referenceEnd]))
-      .toEqual([[0, 1, 0.95], [0.9, 2, 0.92]])
+    const clamped = normalizeNarrationTiming([{ ...timed('a', 0, 1), referenceEnd: 0.85 }, timed('b', 0.9, 2, true)])
+    expect(clamped.map(({ start, end, referenceEnd }) => [start, end, referenceEnd])).toEqual([[0, 0.9, 0.85], [0.9, 2, undefined]])
+    const unsafe = normalizeNarrationTiming([{ ...timed('a', 0, 1), referenceEnd: 0.95 }, { ...timed('b', 0.9, 2, true), referenceEnd: 0.92 }])
+    expect(unsafe.map(({ start, end, referenceEnd }) => [start, end, referenceEnd])).toEqual([[0, 1, 0.95], [0.9, 2, 0.92]])
     expect(unsafe[1]?.needsTimingReview).toBe(true)
   })
 

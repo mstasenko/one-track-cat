@@ -11,6 +11,9 @@ import { silenceNarrationTails } from './narration-audio'
 import { narrationSampleRate } from '../narration'
 import { narrationSpeechTailRanges } from '../narration-subtitles'
 
+// Real FFmpeg runs: the limit catches hangs, not speed (a busy host takes over 5 s).
+vi.setConfig({ testTimeout: 30_000 })
+
 vi.mock('./binaries', () => ({ ffmpegPath: () => join(process.cwd(), 'node_modules/ffmpeg-static/ffmpeg') }))
 const ffmpeg = join(process.cwd(), 'node_modules/ffmpeg-static/ffmpeg')
 const directories: string[] = []
@@ -150,6 +153,7 @@ describe('Narration speech-tail cleanup', () => {
     const phraseText = 'The passage is private cleaning'
     const draft: NarrationDraft = { approved: true, contentKey: 'speech-tail-test', range: [0, 4], language: 'en', strength: 'balanced',
       originalPath: speechPath, speechPath, backgroundPath,
+      voiceReference: { path: speechPath, start: seconds(24_000), end: seconds(96_000), text: phraseText },
       phrases: [{ id: 'p1', text: phraseText, revisedText: phraseText, start: seconds(24_000), end: seconds(96_000), needsTimingReview: false }] }
     const request = vi.fn((value: Record<string, unknown>): Promise<unknown> => {
       if (value.action === 'transcribe') return Promise.resolve(recognized ? targetWords : targetWords.slice(0, 5))
