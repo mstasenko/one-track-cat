@@ -156,7 +156,7 @@ export function Inspector({ overlay, maxDuration, framesPerSecond, onBack, onCha
   if (!overlay) return <section className="inspector"><p className="empty-note">Select text, a picture, or a clip to edit it.</p></section>
   return (
     <section className="inspector">
-      <div className="panel-heading"><button onClick={onBack}>← Back</button><strong>{overlay.name}</strong></div>
+      <div className="panel-heading"><button className="btn-quiet" onClick={onBack}>← Back</button><strong>{overlay.name}</strong></div>
       <OverlayTimingControls overlay={overlay} maxDuration={maxDuration} framesPerSecond={framesPerSecond} onChange={onChange} />
       <TextControls overlay={overlay} onChange={onChange} onAnimation={onAnimation} onPreviewAnimation={onPreviewAnimation} />
       {overlay.type === 'avatar' && <AvatarInspector overlay={overlay} session={session} onPause={onPause} onChange={onChange} />}
@@ -164,7 +164,7 @@ export function Inspector({ overlay, maxDuration, framesPerSecond, onBack, onCha
       <VisualControls overlay={overlay} onChange={onChange} />
       {overlay.type === 'audio' && <AudioSettingsControls overlay={overlay} onChange={onChange} />}
       <VideoControls overlay={overlay} onChange={onChange} />
-      <button className="wide-button danger" onClick={onRemove}>Remove from video</button>
+      <button className="wide-button btn-danger" onClick={onRemove}>Remove from video</button>
     </section>
   )
 }

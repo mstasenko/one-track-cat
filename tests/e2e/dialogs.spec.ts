@@ -1,5 +1,6 @@
 import { expect, test, _electron as electron } from '@playwright/test'
 import type { ElectronApplication } from '@playwright/test'
+import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -130,6 +131,49 @@ test('Restore saved state; Reset forgets it', async () => {
   const emptyWindow = await empty.firstWindow()
   await dismissHardwareWarningIfNeeded(emptyWindow)
   await expect(emptyWindow.getByRole('heading', { name: 'Drop a video' })).toBeVisible()
+})
+
+test('A launch with a video restores the saved project and asks before replacing it', async () => {
+  const directory = temporaryDirectory('otc-cold-open-')
+  const first = await launch(syntheticVideo(directory, true))
+  const firstWindow = await first.firstWindow()
+  await click(firstWindow.getByRole('button', { name: 'Text', exact: true }))
+  await firstWindow.getByRole('textbox', { name: 'Text' }).fill('KEPT')
+  await first.close()
+
+  const second = await electron.launch({ args: [main, syntheticVideo(directory)], env: e2eEnvironment({ otc_CPU_ONLY: '1' }) })
+  applications.push(second)
+  const window = await second.firstWindow()
+  // The ask opens over a hardware warning of a CPU-only run, so answer it before the warning.
+  const dialog = window.getByRole('dialog', { name: 'Open another video?' })
+  await expect(dialog).toContainText('game.mp4')
+  await expect(window.locator('.source-name')).toHaveText('black.mp4')
+  await click(dialog.getByRole('button', { name: 'Cancel', exact: true }))
+  await dismissHardwareWarningIfNeeded(window)
+  await expect(window.getByRole('textbox', { name: 'Text' })).toHaveValue('KEPT')
+})
+
+test('A second launch hands its video to the running window, which asks before replacing the project', async () => {
+  const directory = temporaryDirectory('otc-second-launch-')
+  const app = await launch(syntheticVideo(directory, true))
+  const window = await app.firstWindow()
+  await expect(window.locator('.source-name')).toHaveText('black.mp4')
+
+  const electronBinary = createRequire(import.meta.url)('electron') as string
+  // Playwright starts the first instance with --no-sandbox; without it a direct launch aborts on an unconfigured
+  // chrome-sandbox helper (SIGTRAP) before the app runs.
+  const second = spawn(electronBinary, ['--no-sandbox', main, syntheticVideo(directory)], { env: e2eEnvironment(), stdio: 'ignore' })
+  // A launch that keeps running (no lock) must not outlive the test.
+  const guard = setTimeout(() => second.kill(), 20_000)
+  const exitCode = await new Promise<number | null>((resolveExit) => second.once('exit', resolveExit))
+  clearTimeout(guard)
+  expect(exitCode).toBe(0)
+  // Opening replaces the project and deletes its Re-voice audio, so the open project stays until the user agrees.
+  const dialog = window.getByRole('dialog', { name: 'Open another video?' })
+  await expect(dialog).toContainText('game.mp4')
+  await expect(window.locator('.source-name')).toHaveText('black.mp4')
+  await click(dialog.getByRole('button', { name: 'Open video', exact: true }))
+  await expect(window.locator('.source-name')).toHaveText('game.mp4')
 })
 
 test('Cancel a failed close save', async () => {

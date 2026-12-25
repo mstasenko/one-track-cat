@@ -93,7 +93,8 @@ describe('Preview', () => {
     act(() => {
       root?.render(<Preview {...props({ session: { ...session, playhead: 4.325 }, playing: true, onPlayhead })} />)
     })
-    expect(parseFloat(incomingTransitionVideo(app).style.clipPath.split(' ')[3] ?? '')).toBeCloseTo(50)
+    // On the export frame plan 0.65 s snaps to 20 frames from frame 120: 4.325 s is 9.75 frames into the wipe.
+    expect(parseFloat(incomingTransitionVideo(app).style.clipPath.split(' ')[3] ?? '')).toBeCloseTo(100 * (1 - 9.75 / 20))
   })
 
   it('offers side-aware non-destructive mark clearing', () => {

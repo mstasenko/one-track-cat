@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { VideoDirectory, VideoDirectoryEntry } from '@shared/video-picker'
 import { finishVideoChoice, useVideoPickerStore } from '../model/video-picker'
+import { errorMessage, restoreFocus } from './dialog-helpers'
 
 const previewDebounceMs = 150
 const previewDurationSeconds = 5
@@ -10,19 +11,6 @@ function stopVideo(video: HTMLVideoElement | null): void {
   video.pause()
   video.removeAttribute('src')
   video.load()
-}
-
-function restoreFocus(target: HTMLElement | null): void {
-  if (!target?.isConnected) return
-  try {
-    target.focus({ preventScroll: true })
-  } catch {
-    target.focus()
-  }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 export function VideoPicker(): React.JSX.Element {
@@ -291,7 +279,7 @@ export function VideoPicker(): React.JSX.Element {
   return (
     <dialog
       ref={dialogRef}
-      className="video-picker-dialog"
+      className="hud-dialog video-picker-dialog"
       data-video-picker
       role="dialog"
       aria-modal="true"
@@ -318,7 +306,7 @@ export function VideoPicker(): React.JSX.Element {
             disabled={loading || fallbackBusy}
             onChange={(event) => setEnteredPath(event.currentTarget.value)}
           />
-          <button type="submit" disabled={loading || fallbackBusy || !enteredPath.trim()}>
+          <button type="submit" className="btn-primary" disabled={loading || fallbackBusy || !enteredPath.trim()}>
             {fallbackBusy ? 'Opening…' : 'Open'}
           </button>
         </form>
@@ -373,7 +361,7 @@ export function VideoPicker(): React.JSX.Element {
             }}
           />
         </aside>
-        <div className="video-picker-actions">
+        <div className="dialog-actions video-picker-actions">
           <button type="button" onClick={() => void browseVideo()} disabled={fallbackBusy}>
             {fallbackBusy ? 'Opening…' : 'Browse…'}
           </button>

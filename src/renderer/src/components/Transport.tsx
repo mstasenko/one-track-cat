@@ -19,7 +19,7 @@ interface TransportProps {
 
 function PlayButton({ playing, onChange }: { playing: boolean; onChange: (playing: boolean) => void }): React.JSX.Element {
   const label = playing ? 'Pause' : 'Play'
-  return <button className="play-button" onClick={() => onChange(!playing)} aria-label={label}><span aria-hidden="true">{playing ? 'Ⅱ' : '▶'}</span> {label}</button>
+  return <button className="play-button btn-primary" onClick={() => onChange(!playing)} aria-label={label}><span aria-hidden="true">{playing ? 'Ⅱ' : '▶'}</span> {label}</button>
 }
 
 export function Transport(props: TransportProps): React.JSX.Element {

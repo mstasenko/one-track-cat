@@ -3,8 +3,10 @@ import type { OnlineTemplate, TemplateCategory, TemplateSource } from '@shared/o
 import { maxOnlineTemplates, mergeOnlineTemplates, templateSourceNames, templateSources } from '@shared/online-templates'
 import type { AssetItem } from '@shared/types'
 import './online-templates.css'
+import { errorMessage } from './dialog-helpers'
 
 const searchDebounceMs = 350
+const audioLeaveDelayMs = 200
 
 type ProviderResults = Record<TemplateSource, OnlineTemplate[]>
 type ProviderFlags = Record<TemplateSource, boolean>
@@ -29,10 +31,6 @@ function emptyFlags(): ProviderFlags {
 
 function emptyErrors(): ProviderErrors {
   return { memefact: null, imgflip: null, imkg: null, wikimedia: null }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 function templateKey(template: OnlineTemplate): string {
@@ -87,6 +85,13 @@ export function OnlineTemplates({ category, query, projectId, onAsset, onError, 
   const activePreviewKeyRef = useRef<string | null>(null)
   const hoveredTemplateRef = useRef<OnlineTemplate | null>(null)
   const focusedTemplateRef = useRef<OnlineTemplate | null>(null)
+  const previewRef = useRef<OnlineTemplate | null>(null)
+  const cardHoveredRef = useRef(false)
+  const cardFocusedRef = useRef(false)
+  const audioLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const returnTargetRef = useRef<{ key: string; element: HTMLElement | null } | null>(null)
+  const pendingFocusAudioKeyRef = useRef<string | null>(null)
+  const suppressFocusPreviewRef = useRef(false)
   const searchKey = JSON.stringify([category, query, projectId, retryGeneration])
   const [previousSearchKey, setPreviousSearchKey] = useState('')
   if (previousSearchKey !== searchKey) {
@@ -111,6 +116,10 @@ export function OnlineTemplates({ category, query, projectId, onAsset, onError, 
       return
     }
     previewMediaRef.current = element
+    if (element instanceof HTMLAudioElement && pendingFocusAudioKeyRef.current === activePreviewKeyRef.current) {
+      pendingFocusAudioKeyRef.current = null
+      element.focus()
+    }
   }, [releaseMedia])
 
   const showPreview = useCallback((template: OnlineTemplate): void => {
@@ -118,20 +127,79 @@ export function OnlineTemplates({ category, query, projectId, onAsset, onError, 
     if (activePreviewKeyRef.current === key) return
     releaseMedia()
     activePreviewKeyRef.current = key
+    previewRef.current = template
     setPreview(template)
   }, [releaseMedia])
 
+  const clearAudioLeaveTimer = useCallback((): void => {
+    if (audioLeaveTimerRef.current === null) return
+    clearTimeout(audioLeaveTimerRef.current)
+    audioLeaveTimerRef.current = null
+  }, [])
+
   const clearPreview = useCallback((): void => {
+    clearAudioLeaveTimer()
+    cardHoveredRef.current = false
+    cardFocusedRef.current = false
+    pendingFocusAudioKeyRef.current = null
+    returnTargetRef.current = null
     releaseMedia()
     activePreviewKeyRef.current = null
+    previewRef.current = null
     setPreview(null)
-  }, [releaseMedia])
+  }, [clearAudioLeaveTimer, releaseMedia])
 
   const applyPreviewIntent = useCallback((): void => {
-    const next = hoveredTemplateRef.current ?? focusedTemplateRef.current
-    if (next) showPreview(next)
-    else clearPreview()
-  }, [clearPreview, showPreview])
+    const current = previewRef.current
+    const focused = focusedTemplateRef.current
+    const audioCardLocked = current?.type === 'audio' && cardFocusedRef.current
+    const audioRowLocked = focused?.type === 'audio'
+    const next = audioCardLocked ? current : (audioRowLocked ? focused : (hoveredTemplateRef.current ?? focused))
+    if (next) {
+      clearAudioLeaveTimer()
+      showPreview(next)
+    } else if (!cardHoveredRef.current && !cardFocusedRef.current) {
+      clearPreview()
+    }
+  }, [clearAudioLeaveTimer, clearPreview, showPreview])
+
+  const dismissAudioPreview = useCallback((): void => {
+    const activeKey = activePreviewKeyRef.current
+    const restore = cardFocusedRef.current && returnTargetRef.current?.key === activeKey
+      ? returnTargetRef.current.element : null
+    hoveredTemplateRef.current = null
+    focusedTemplateRef.current = null
+    clearPreview()
+    if (restore?.isConnected) {
+      suppressFocusPreviewRef.current = true
+      restore.focus()
+      suppressFocusPreviewRef.current = false
+    }
+  }, [clearPreview])
+
+  const focusAudioPreview = useCallback((template: OnlineTemplate, trigger: HTMLElement): void => {
+    const key = previewKey(template)
+    clearAudioLeaveTimer()
+    returnTargetRef.current = { key, element: trigger }
+    focusedTemplateRef.current = template
+    if (activePreviewKeyRef.current === key && previewMediaRef.current instanceof HTMLAudioElement) {
+      previewMediaRef.current.focus()
+      return
+    }
+    pendingFocusAudioKeyRef.current = key
+    showPreview(template)
+  }, [clearAudioLeaveTimer, showPreview])
+
+  useEffect(() => {
+    if (preview?.type !== 'audio') return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      dismissAudioPreview()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [dismissAudioPreview, preview?.type])
 
   useEffect(() => {
     const generation = ++requestGenerationRef.current
@@ -140,8 +208,12 @@ export function OnlineTemplates({ category, query, projectId, onAsset, onError, 
     addingKeyRef.current = null
     hoveredTemplateRef.current = null
     focusedTemplateRef.current = null
+    cardHoveredRef.current = false
+    cardFocusedRef.current = false
+    clearAudioLeaveTimer()
     releaseMedia()
     activePreviewKeyRef.current = null
+    previewRef.current = null
 
     if (trimmedQuery.length < 2) {
       return () => { requestGenerationRef.current += 1 }
@@ -176,13 +248,14 @@ export function OnlineTemplates({ category, query, projectId, onAsset, onError, 
       clearTimeout(timer)
       requestGenerationRef.current += 1
     }
-  }, [category, releaseMedia, projectId, query, retryGeneration])
+  }, [category, clearAudioLeaveTimer, releaseMedia, projectId, query, retryGeneration])
 
   useEffect(() => () => {
     requestGenerationRef.current += 1
     addingKeyRef.current = null
+    clearAudioLeaveTimer()
     releaseMedia()
-  }, [releaseMedia])
+  }, [clearAudioLeaveTimer, releaseMedia])
 
   const visibleTemplates = useMemo(() => mergeOnlineTemplates(results), [results])
   const trimmedQuery = query.trim()
@@ -238,33 +311,66 @@ export function OnlineTemplates({ category, query, projectId, onAsset, onError, 
     })
   }, [onError])
 
+  const scheduleAudioLeave = useCallback((): void => {
+    clearAudioLeaveTimer()
+    audioLeaveTimerRef.current = setTimeout(() => {
+      audioLeaveTimerRef.current = null
+      applyPreviewIntent()
+    }, audioLeaveDelayMs)
+  }, [applyPreviewIntent, clearAudioLeaveTimer])
+
+  const handleRowLeave = useCallback((template: OnlineTemplate): void => {
+    if (hoveredTemplateRef.current && previewKey(hoveredTemplateRef.current) === previewKey(template)) {
+      hoveredTemplateRef.current = null
+      if (template.type === 'audio') scheduleAudioLeave()
+      else applyPreviewIntent()
+    }
+  }, [applyPreviewIntent, scheduleAudioLeave])
+
+  const handleRowBlur = useCallback((template: OnlineTemplate): void => {
+    if (focusedTemplateRef.current && previewKey(focusedTemplateRef.current) === previewKey(template)) {
+      focusedTemplateRef.current = null
+      if (template.type === 'audio') scheduleAudioLeave()
+      else applyPreviewIntent()
+    }
+  }, [applyPreviewIntent, scheduleAudioLeave])
+
   return (
     <section className="online-templates" aria-label="Online templates">
+      {/* The template catalogues grant no rights to the images themselves (THIRD_PARTY_NOTICES.md), so the picker
+          says so once, quietly, instead of blocking an insert with a dialog. Audio comes from Wikimedia Commons only. */}
+      {category !== 'audio' && <p className="online-template-notice">Meme images may be copyrighted. Make sure you may publish them.</p>}
       {trimmedQuery.length >= 2 && (providerLoading || providerFailed) && <div className="online-template-provider-status" aria-live="polite">
         {activeProviders.map((source) => loading[source] && <span key={`${source}-loading`}>{templateSourceNames[source]} searching…</span>)}
         {activeProviders.map((source) => providerErrors[source] && <span className="online-template-provider-error" role="status" key={`${source}-error`}>{providerErrors[source]}</span>)}
-        {providerFailed && !providerLoading && <button type="button" className="online-template-retry" disabled={addingKey !== null} onClick={retrySearch}>Retry online search</button>}
+        {providerFailed && !providerLoading && <button type="button" className="btn-quiet online-template-retry" disabled={addingKey !== null} onClick={retrySearch}>Retry online search</button>}
       </div>}
       <div className="asset-list">
         {children}
         {visibleTemplates.map((template) => {
           const key = `${template.source}:${templateKey(template)}`
           const adding = addingKey === key
+          const isAudio = template.type === 'audio'
           return (
             <div
-              className="online-template-row"
+              className={`online-template-row${isAudio ? ' online-template-row-audio' : ''}`}
               key={key}
               onMouseOver={(event: MouseEvent<HTMLDivElement>) => {
                 if (!isInside(event.currentTarget, event.relatedTarget)) setHover(template)
               }}
               onMouseOut={(event: MouseEvent<HTMLDivElement>) => {
-                if (!isInside(event.currentTarget, event.relatedTarget) && hoveredTemplateRef.current && previewKey(hoveredTemplateRef.current) === previewKey(template)) setHover(null)
+                if (!isInside(event.currentTarget, event.relatedTarget)) handleRowLeave(template)
               }}
               onFocus={(event: FocusEvent<HTMLDivElement>) => {
-                if (!isInside(event.currentTarget, event.relatedTarget)) setFocus(template)
+                if (!isInside(event.currentTarget, event.relatedTarget) && !suppressFocusPreviewRef.current) {
+                  if (isAudio && !cardFocusedRef.current) {
+                    returnTargetRef.current = { key: previewKey(template), element: event.target instanceof HTMLElement ? event.target : null }
+                  }
+                  setFocus(template)
+                }
               }}
               onBlur={(event: FocusEvent<HTMLDivElement>) => {
-                if (!isInside(event.currentTarget, event.relatedTarget) && focusedTemplateRef.current && previewKey(focusedTemplateRef.current) === previewKey(template)) setFocus(null)
+                if (!isInside(event.currentTarget, event.relatedTarget)) handleRowBlur(template)
               }}
             >
               <button
@@ -279,9 +385,23 @@ export function OnlineTemplates({ category, query, projectId, onAsset, onError, 
               >
                 {adding ? `Adding… ${template.name}` : template.name}
               </button>
+              {isAudio && (
+                <button
+                  type="button"
+                  className="btn-quiet online-template-audio-preview"
+                  aria-label={`Preview ${template.name}`}
+                  title={`Preview ${template.name}`}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    focusAudioPreview(template, event.currentTarget)
+                  }}
+                >
+                  ▶
+                </button>
+              )}
               <button
                 type="button"
-                className="online-template-link"
+                className="btn-quiet online-template-link"
                 onClick={(event) => {
                   event.stopPropagation()
                   openTemplatePage(template)
@@ -299,7 +419,34 @@ export function OnlineTemplates({ category, query, projectId, onAsset, onError, 
           )
         })}
       </div>
-      {preview && <aside className="asset-hover-card online-template-preview" aria-label={`Preview of ${preview.name}`}>
+      {preview && <aside
+        className={`asset-hover-card online-template-preview${preview.type === 'audio' ? ' online-template-preview-audio' : ''}`}
+        aria-label={`Preview of ${preview.name}`}
+        onMouseOver={(event) => {
+          if (preview.type === 'audio' && !isInside(event.currentTarget, event.relatedTarget)) {
+            cardHoveredRef.current = true
+            clearAudioLeaveTimer()
+          }
+        }}
+        onMouseOut={(event) => {
+          if (preview.type === 'audio' && !isInside(event.currentTarget, event.relatedTarget)) {
+            cardHoveredRef.current = false
+            scheduleAudioLeave()
+          }
+        }}
+        onFocus={(event) => {
+          if (preview.type === 'audio' && !isInside(event.currentTarget, event.relatedTarget)) {
+            cardFocusedRef.current = true
+            clearAudioLeaveTimer()
+          }
+        }}
+        onBlur={(event) => {
+          if (preview.type === 'audio' && !isInside(event.currentTarget, event.relatedTarget)) {
+            cardFocusedRef.current = false
+            scheduleAudioLeave()
+          }
+        }}
+      >
         <strong title={`Online · ${templateSourceNames[preview.source]}: ${preview.name}`}>
           Online · {templateSourceNames[preview.source]}: {preview.name}
         </strong>
@@ -318,10 +465,12 @@ export function OnlineTemplates({ category, query, projectId, onAsset, onError, 
           key={previewKey(preview)}
           ref={setPreviewMedia}
           src={previewUrl}
+          tabIndex={0}
           autoPlay
           loop
           controls
           preload="metadata"
+          onKeyDown={(event) => { if (event.key !== 'Escape') event.stopPropagation() }}
         />}
         {previewUrl && preview.type !== 'video' && preview.type !== 'audio' && <img src={previewUrl} alt="" />}
       </aside>}

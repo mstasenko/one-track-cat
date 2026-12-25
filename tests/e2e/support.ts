@@ -1,13 +1,22 @@
-import { expect, type Locator, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import { execFileSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { e2eEnvironment as baseEnvironment } from './environment'
 
 const projectRoot = resolve(import.meta.dirname, '../..')
 export const ffmpeg = join(projectRoot, 'node_modules', 'ffmpeg-static', 'ffmpeg')
 export const ffprobe = join(projectRoot, 'node_modules', 'ffprobe-static', 'bin', 'linux', 'x64', 'ffprobe')
 export const main = join(projectRoot, 'out', 'main', 'index.js')
 
-export { e2eEnvironment } from './environment'
+/**
+ * Each test gets its own settings folder, the same for all its launches: a launch restores only a project its own test
+ * saved, so a video passed at launch opens directly unless that test kept a project open before.
+ */
+export function e2eEnvironment(overrides: NodeJS.ProcessEnv = {}): Record<string, string> {
+  const config = join(process.env.XDG_CONFIG_HOME ?? tmpdir(), 'otc-e2e', test.info().testId)
+  return baseEnvironment({ XDG_CONFIG_HOME: config, ...overrides })
+}
 
 export function syntheticVideo(directory: string, black = false): string {
   const path = join(directory, black ? 'black.mp4' : 'game.mp4')
@@ -66,13 +75,9 @@ export async function moveMouse(page: Page, x: number, y: number): Promise<void>
   await slowPointerRoundTrip()
 }
 
+/** Playwright's own checks first: visible, stable, enabled and hit by the pointer. */
 export async function click(locator: Locator, options: ClickOptions = {}): Promise<void> {
-  await locator.waitFor({ state: 'visible' })
-  await expect(locator).toBeEnabled()
-  // Ubuntu's headless GNOME does not always send the two frame callbacks that
-  // Playwright's stability check expects. Force skips that check after explicit
-  // visibility/enabled assertions while retaining a real pointer interaction.
-  await locator.click({ ...options, force: true })
+  await locator.click(options)
 }
 
 export async function startExport(page: Page, upscale: boolean | 'turbo' | 'base' = false): Promise<void> {
@@ -90,7 +95,7 @@ export async function startExport(page: Page, upscale: boolean | 'turbo' | 'base
   }
   const start = dialog.getByRole('button', { name: 'Start', exact: true })
   await expect(start).toBeEnabled()
-  // The asynchronous pack status can move this button after a forced pointer hit-test.
+  // The asynchronous pack status can move this button after the pointer's hit test.
   await start.press('Enter')
 }
 
@@ -102,8 +107,7 @@ export async function completeVideoPicker(page: Page): Promise<void> {
 }
 
 export async function hover(locator: Locator, options: HoverOptions = {}): Promise<void> {
-  await locator.waitFor({ state: 'visible' })
-  await locator.hover({ ...options, force: true })
+  await locator.hover(options)
   await slowPointerRoundTrip()
 }
 

@@ -151,9 +151,15 @@ test('Open Short: native picker and framing guide', async () => {
     await expect(page.locator('.preview-source-video:not(.preview-transition-previous)')).toHaveCSS('object-fit', 'contain')
     const guide = page.locator('.short-frame-guide').first()
     await expect(guide).toBeVisible()
-    const guideBox = await guide.boundingBox()
-    if (!guideBox) throw new Error('Portrait Short framing guide is not visible')
-    expect(guideBox.width / guideBox.height).toBeCloseTo(9 / 16, 2)
+    // The guide must stay 9:16 whether the preview is limited by its width or by its height.
+    for (const size of [undefined, { width: 1600, height: 700 }, { width: 900, height: 1000 }]) {
+      if (size) await page.setViewportSize(size)
+      await expect.poll(async () => {
+        const guideBox = await guide.boundingBox()
+        if (!guideBox) throw new Error('Portrait Short framing guide is not visible')
+        return guideBox.width / guideBox.height
+      }).toBeCloseTo(9 / 16, 2)
+    }
     await expect(page.locator('.source-segment').first()).toHaveAttribute('title', 'first.mp4')
   } finally {
     await close(app)

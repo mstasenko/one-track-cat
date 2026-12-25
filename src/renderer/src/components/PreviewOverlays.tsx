@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useSyncExternalStore } from 'react'
 import type { EditSession, Overlay, ProjectCanvas, VisualOverlayBase } from '@shared/types'
 import { overlayFit } from '@shared/overlay-fit'
 import { overlayAtTime, overlaySourceTime } from '../model/timeline'
@@ -8,6 +8,7 @@ import type { PreviewAudioMixer } from './usePreviewAudioMixer'
 import { useMediaUrl } from './useMediaUrl'
 import { overlayAnimationStyle } from './overlay-animation'
 import { isNarrationSubtitle, narrationSubtitleVisible } from '../model/narration-subtitles'
+import { avatarItemPreviewOverlay, subscribeAvatarItemPreview } from '../model/avatar-item-preview'
 import { AvatarCanvas } from './AvatarCanvas'
 import { SoloDroneOverlay } from './SoloDroneOverlay'
 
@@ -199,7 +200,9 @@ function VisualItem({ overlay, children, selected, props, interactive = true }: 
 }
 
 export function PreviewOverlays(props: PreviewOverlaysProps): React.JSX.Element {
-  const overlays = props.session.overlays.filter((overlay) => overlayAtTime(overlay, props.outputTime) &&
+  // The avatar the wardrobe points an item at stays at its place wherever the playhead is, so the item can be seen.
+  const picking = useSyncExternalStore(subscribeAvatarItemPreview, avatarItemPreviewOverlay, () => null)
+  const overlays = props.session.overlays.filter((overlay) => (overlay.id === picking || overlayAtTime(overlay, props.outputTime)) &&
     narrationSubtitleVisible(overlay, props.session.overlays))
   return <>
     {overlays.map((overlay) => overlay.type === 'audio'

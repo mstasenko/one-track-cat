@@ -3,8 +3,9 @@ import type { AssetItem, EditSession, FaceBlurEffect, FaceBlurSettings, FocusZoo
 import { focusZoomAmounts, freezeDurations, videoSpeeds } from '@shared/types'
 import { focusZoomDefaultTransitionDuration, focusZoomMaxTransitionDuration, focusZoomMinTransitionDuration } from '@shared/focus-zoom'
 import { deletionRange, isFreezeSegment, positionAtOutputTime, segmentPlaybackRate, timelineDuration } from '../model/timeline'
-import { transitionAtOutputTime } from '../model/transitions'
+import { freezeBlockedAt } from '../model/freeze'
 import { replayEligibility } from '../model/replay'
+import { findOverlappingAvatar } from '../model/avatar-overlay'
 import { segmentsForOutputRange } from '../model/segment-ranges'
 import { useMediaUrl } from './useMediaUrl'
 import { FaceBlurPanel } from './FaceBlurPanel'
@@ -41,6 +42,8 @@ interface AssetPanelProps {
   onSelectFaceBlur: (id: string | null) => void
   onApplyFaceBlur: (settings: FaceBlurSettings) => void
   onRemoveFaceBlur: (id: string) => void
+  requestedEffect?: { view: 'speed' | 'zoom'; nonce: number } | null
+  onClearRequestedEffect?: () => void
 }
 
 type EffectView = 'speed' | 'zoom' | 'freeze' | 'face-blur' | 'transition' | 'narration' | 'remove'
@@ -103,6 +106,7 @@ function AddMenu({ onCategory, onText, onAvatar, onNew, onInsert, onEffect, sess
 }): React.JSX.Element {
   const replay = replayEligibility(session)
   const selection = deletionRange(session)
+  const avatarBlocked = Boolean(findOverlappingAvatar(session))
   const [voiceAvailable, setVoiceAvailable] = useState(false)
   useEffect(() => {
     let current = true
@@ -125,7 +129,15 @@ function AddMenu({ onCategory, onText, onAvatar, onNew, onInsert, onEffect, sess
         <button onClick={() => onCategory('video')}>Videos</button>
         <button onClick={() => onCategory('audio')}>Audio</button>
         <button onClick={onNew}>New</button>
-        {onAvatar && <button title="Add 3D Cat Avatar" onClick={onAvatar}>Avatar</button>}
+        {onAvatar && (
+          <button
+            disabled={avatarBlocked}
+            title={avatarBlocked ? 'A Cat Avatar already covers this section' : 'Add 3D Cat Avatar'}
+            onClick={onAvatar}
+          >
+            Avatar
+          </button>
+        )}
       </div>
       <div className="panel-heading add-heading"><strong>Effects</strong></div>
       <div className="effect-add">
@@ -171,7 +183,7 @@ function currentSpeed(session: EditSession): VideoSpeed | null {
 }
 
 function EffectHeading({ title, onBack }: { title: string; onBack: () => void }): React.JSX.Element {
-  return <div className="panel-heading"><button onClick={onBack}>← Back</button><strong>{title}</strong></div>
+  return <div className="panel-heading"><button className="btn-quiet" onClick={onBack}>← Back</button><strong>{title}</strong></div>
 }
 
 function SpeedOptions({ session, onBack, onSpeed }: Pick<AssetPanelProps, 'session' | 'onSpeed'> & { onBack: () => void }): React.JSX.Element {
@@ -180,7 +192,7 @@ function SpeedOptions({ session, onBack, onSpeed }: Pick<AssetPanelProps, 'sessi
   const current = currentSpeed(session)
   return <section className="asset-panel effect-menu"><EffectHeading title="Speed" onBack={onBack} />
     <p className="empty-note">Changes the highlighted video moment.</p>
-    <div className="effect-options">{videoSpeeds.map((rate) => <button className={rate === current ? 'selected-effect' : undefined} disabled={disabled} key={rate} onClick={() => onSpeed(rate)}>{speedLabel(rate)}</button>)}</div>
+    <div className="effect-options">{videoSpeeds.map((rate) => <button className={rate === current ? 'selected-effect' : undefined} aria-pressed={rate === current} disabled={disabled} key={rate} onClick={() => onSpeed(rate)}>{speedLabel(rate)}</button>)}</div>
     {disabled && <p className="empty-note">Speed does not change a freeze frame.</p>}
   </section>
 }
@@ -197,17 +209,17 @@ function ZoomOptions(props: Pick<AssetPanelProps, 'session' | 'onFocusPick' | 'o
     </select></label>
     <NumberControl label={mode === 'circle' ? 'Draw circle (seconds)' : 'Transition (seconds)'} value={transitionDuration} min={focusZoomMinTransitionDuration} max={focusZoomMaxTransitionDuration} step={focusZoomMinTransitionDuration} onChange={setTransitionDuration} />
     <div className="effect-options">{focusZoomAmounts.map((zoom) => <button disabled={!range} key={zoom} onClick={() => props.onFocusPick(zoom, transitionDuration, mode)}>{zoom}×</button>)}</div>
-    {active && <button className="wide-button" onClick={props.onRemoveFocusZoom}>Remove zoom</button>}
+    {active && <button className="wide-button btn-danger" onClick={props.onRemoveFocusZoom}>Remove zoom</button>}
   </section>
 }
 
 function FreezeOptions(props: Pick<AssetPanelProps, 'session' | 'onFreeze' | 'onRemoveFreeze'> & { onBack: () => void }): React.JSX.Element {
   const position = positionAtOutputTime(props.session.segments, props.session.playhead)
   const frozen = Boolean(position && isFreezeSegment(position.segment))
-  const transition = transitionAtOutputTime(props.session.segments, props.session.playhead) !== null
+  const transition = freezeBlockedAt(props.session, props.session.playhead)
   return <section className="asset-panel effect-menu"><EffectHeading title="Freeze Frame" onBack={props.onBack} />
     <p className="empty-note">Holds the exact frame at the playhead.</p>
-    <div className="effect-options">{freezeDurations.map((duration) => <button className={duration === 1 ? 'selected-effect' : undefined} disabled={transition || frozen} key={duration} onClick={() => props.onFreeze(duration)}>{duration}s</button>)}</div>
+    <div className="effect-options">{freezeDurations.map((duration) => <button disabled={transition || frozen} key={duration} onClick={() => props.onFreeze(duration)}>{duration}s</button>)}</div>
     {transition && <p className="empty-note">Move the playhead outside the transition to add a freeze frame.</p>}
   </section>
 }
@@ -225,7 +237,15 @@ function EffectOptions({ effect, onBack, ...props }: AssetPanelProps & { effect:
 export function AssetPanel(props: AssetPanelProps): React.JSX.Element {
   const [filter, setFilter] = useState('')
   const [inserting, setInserting] = useState(false)
-  const [effect, setEffect] = useState<EffectView | null>(null)
+  const [effect, setEffect] = useState<EffectView | null>(props.requestedEffect?.view ?? null)
+  const [previousRequestedEffect, setPreviousRequestedEffect] = useState(props.requestedEffect)
+  if (previousRequestedEffect !== props.requestedEffect) {
+    setPreviousRequestedEffect(props.requestedEffect)
+    if (props.requestedEffect) {
+      setEffect(props.requestedEffect.view)
+      setInserting(false)
+    }
+  }
   const [previewing, setPreviewing] = useState<string | null>(null)
   const [hovered, setHovered] = useState<AssetItem | null>(null)
   const preview = useRef<HTMLAudioElement | null>(null)
@@ -310,7 +330,7 @@ export function AssetPanel(props: AssetPanelProps): React.JSX.Element {
       onInsert={props.onInsert}
     />
   }
-  if (effect) return <EffectOptions {...props} effect={effect} onBack={() => setEffect(null)} />
+  if (effect) return <EffectOptions {...props} effect={effect} onBack={() => { setEffect(null); props.onClearRequestedEffect?.() }} />
   if (!props.category) {
     return <AddMenu
       onCategory={props.onCategory}
@@ -345,10 +365,10 @@ export function AssetPanel(props: AssetPanelProps): React.JSX.Element {
   return (
     <section className="asset-panel category-menu">
       <div className="panel-heading">
-        <button onClick={goBack}>← Back</button>
+        <button className="btn-quiet" onClick={goBack}>← Back</button>
         <strong>{categoryNames[props.category]}</strong>
       </div>
-      <input autoFocus className="asset-search" value={filter} onChange={(event) => setFilter(event.target.value)} placeholder={`Search ${categoryNames[props.category].toLowerCase()}`} />
+      <input autoFocus className="asset-search" aria-label={`Search ${categoryNames[props.category].toLowerCase()}`} value={filter} onChange={(event) => setFilter(event.target.value)} placeholder={`Search ${categoryNames[props.category].toLowerCase()}`} />
       <OnlineTemplates
         category={props.category}
         query={filter}

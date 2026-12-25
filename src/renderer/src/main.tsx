@@ -9,7 +9,11 @@ import '@fontsource/roboto/700.css'
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
+import { renderTransitionFrame } from './transition-export'
 import './styles.css'
+import './components/timeline.css'
+
+window.otc.onTransitionFrame(renderTransitionFrame)
 
 const root = document.getElementById('root')
 if (!root) throw new Error('OneTrackCat root element is missing')

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { EditSession } from '@shared/types'
 import { isFreezeSegment, outputTimeForSource } from '../model/timeline'
 
@@ -13,10 +13,14 @@ export function usePresentedOutputTime(
   segmentIndex: number,
   playing: boolean,
   mediaKey: string,
-  mediaTimeOffset = 0
+  mediaTimeOffset = 0,
+  onWatchdog?: (video: HTMLVideoElement) => void
 ): number {
   const [frame, setFrame] = useState<PresentedFrame | null>(null)
   const segment = session.segments[segmentIndex]
+  // A ref: a new callback on every playhead render must not restart the watchdog.
+  const onWatchdogRef = useRef(onWatchdog)
+  useLayoutEffect(() => { onWatchdogRef.current = onWatchdog }, [onWatchdog])
 
   useEffect(() => {
     const video = videoRef.current
@@ -48,6 +52,8 @@ export function usePresentedOutputTime(
       fallbackTimer = window.setTimeout(() => {
         if (!active) return
         publish(video.currentTime)
+        // Lets the caller recheck decoded media clocks at frame rate, not only on timeupdate.
+        onWatchdogRef.current?.(video)
         scheduleFallback(frameInterval)
       }, delay)
     }

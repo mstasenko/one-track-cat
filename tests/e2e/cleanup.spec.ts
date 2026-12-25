@@ -75,6 +75,8 @@ test('keeps playback running across an appended source EOF', async () => {
     await expect(page.locator('.timeline-time')).toContainText('00:06.00 / 00:06.00')
 
     await click(page.getByRole('button', { name: 'Video', exact: true }))
+    // A plain append: an into transition would overlap the clips and shorten the timeline.
+    await page.getByLabel('Into inserted video').selectOption('none')
     await click(page.getByRole('button', { name: 'Select video', exact: true }))
     await completeVideoPicker(page)
     await expect(page.locator('.timeline-time')).toContainText('/ 00:12.00')

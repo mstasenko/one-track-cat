@@ -1,15 +1,8 @@
-import { act, type ReactNode } from 'react'
-import { createRoot, type Root } from 'react-dom/client'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act } from 'react'
+import { describe, expect, it, vi } from 'vitest'
 import type { OnlineTemplate, TemplateCategory, TemplateSource } from '@shared/online-templates'
 import type { AssetItem } from '@shared/types'
-import { OnlineTemplates } from './OnlineTemplates'
-
-interface Api {
-  searchTemplates: ReturnType<typeof vi.fn<(source: TemplateSource, category: TemplateCategory, query: string) => Promise<OnlineTemplate[]>>>
-  importTemplate: ReturnType<typeof vi.fn<(source: TemplateSource, id: string) => Promise<AssetItem>>>
-  openTemplatePage: ReturnType<typeof vi.fn<(source: TemplateSource, id: string) => Promise<void>>>
-}
+import { deferred, flush, importButton, installTemplatesApi, mount, mouseOut, mouseOver, rerender, unmount } from './online-templates-test-support'
 
 const imageAsset: AssetItem = { type: 'image', name: 'added.png', path: '/cache/added.png' }
 const imageTemplate = (id: number, name = `Image ${id}`): OnlineTemplate => ({
@@ -18,65 +11,7 @@ const imageTemplate = (id: number, name = `Image ${id}`): OnlineTemplate => ({
 const videoTemplate = (id: number, name = `Video ${id}`): OnlineTemplate => ({
   id: String(id), source: 'imgflip', name, type: 'video', url: `https://i.imgflip.com/${id}.mp4`
 })
-
-let api: Api
-let root: Root | undefined
-let container: HTMLDivElement | undefined
-let originalLoad: PropertyDescriptor | undefined
-
-type MountOverrides = Partial<{
-  category: TemplateCategory
-  query: string
-  projectId: string
-  onAsset: (asset: AssetItem) => void
-  onError: (message: string) => void
-  children: ReactNode
-}>
-
-function mount(overrides: MountOverrides = {}): HTMLDivElement {
-  container = document.createElement('div')
-  document.body.append(container)
-  root = createRoot(container)
-  act(() => {
-    root?.render(<OnlineTemplates
-      category={overrides.category ?? 'image'}
-      query={overrides.query ?? 'cat'}
-      projectId={overrides.projectId ?? 'project-a'}
-      onAsset={overrides.onAsset ?? vi.fn()}
-      onError={overrides.onError ?? vi.fn()}
-    >
-      {overrides.children}
-    </OnlineTemplates>)
-  })
-  return container
-}
-
-function rerender(props: MountOverrides): void {
-  act(() => {
-    root?.render(<OnlineTemplates
-      category={props.category ?? 'image'}
-      query={props.query ?? 'cat'}
-      projectId={props.projectId ?? 'project-a'}
-      onAsset={props.onAsset ?? vi.fn()}
-      onError={props.onError ?? vi.fn()}
-    >
-      {props.children}
-    </OnlineTemplates>)
-  })
-}
-
-async function flush(): Promise<void> {
-  await act(async () => {
-    await Promise.resolve()
-    await Promise.resolve()
-  })
-}
-
-function importButton(app: HTMLDivElement, id: string): HTMLButtonElement {
-  const button = app.querySelector(`[data-template-id="${id}"]`)
-  if (!(button instanceof HTMLButtonElement)) throw new Error(`Template ${id} missing`)
-  return button
-}
+const api = installTemplatesApi(imageAsset)
 
 function sourceLink(app: HTMLDivElement, name: string): HTMLButtonElement {
   const button = app.querySelector('.online-template-link')
@@ -84,49 +19,6 @@ function sourceLink(app: HTMLDivElement, name: string): HTMLButtonElement {
   if (button.getAttribute('aria-label') !== `View source for ${name}`) throw new Error('Source link label missing')
   return button
 }
-
-function mouseOver(target: HTMLElement, relatedTarget: EventTarget | null = null): void {
-  target.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget }))
-}
-
-function mouseOut(target: HTMLElement, relatedTarget: EventTarget | null = null): void {
-  target.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget }))
-}
-
-function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void } {
-  let resolve!: (value: T) => void
-  let reject!: (error: unknown) => void
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise
-    reject = rejectPromise
-  })
-  return { promise, resolve, reject }
-}
-
-beforeEach(() => {
-  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
-  vi.useFakeTimers()
-  api = {
-    searchTemplates: vi.fn<(source: TemplateSource, category: TemplateCategory, query: string) => Promise<OnlineTemplate[]>>().mockResolvedValue([]),
-    importTemplate: vi.fn<(source: TemplateSource, id: string) => Promise<AssetItem>>().mockResolvedValue(imageAsset),
-    openTemplatePage: vi.fn<(source: TemplateSource, id: string) => Promise<void>>().mockResolvedValue(undefined)
-  }
-  Object.defineProperty(window, 'otc', { configurable: true, writable: true, value: api })
-  originalLoad = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'load')
-  Object.defineProperty(HTMLMediaElement.prototype, 'load', { configurable: true, value: vi.fn() })
-})
-
-afterEach(() => {
-  if (root) act(() => { root?.unmount() })
-  container?.remove()
-  root = undefined
-  container = undefined
-  if (originalLoad) Object.defineProperty(HTMLMediaElement.prototype, 'load', originalLoad)
-  else delete (HTMLMediaElement.prototype as Partial<HTMLMediaElement>).load
-  originalLoad = undefined
-  vi.useRealTimers()
-  vi.restoreAllMocks()
-})
 
 describe('OnlineTemplates', () => {
   it('debounces search and renders Imgflip while MemeFact is still pending', async () => {
@@ -255,6 +147,14 @@ describe('OnlineTemplates', () => {
     expect(importButton(app, '21').title).toContain('Online · Imgflip')
   })
 
+  it('shows one quiet copyright line in the meme pickers but not for audio', () => {
+    const app = mount({ query: '' })
+    const notice = (): string[] => [...app.querySelectorAll('.online-template-notice')].map((node) => node.textContent)
+    expect(notice()).toEqual(['Meme images may be copyrighted. Make sure you may publish them.'])
+    rerender({ category: 'audio', query: '' })
+    expect(notice()).toEqual([])
+  })
+
   it('retries a failed provider without losing local children', async () => {
     let firstSearch = true
     api.searchTemplates.mockImplementation((source: TemplateSource) => {
@@ -334,6 +234,10 @@ describe('OnlineTemplates', () => {
     await flush()
     expect(onError).toHaveBeenCalledWith('Could not add template. download failed')
     expect(importButton(app, '4').disabled).toBe(false)
+    api.importTemplate.mockRejectedValueOnce(new Error(''))
+    act(() => { importButton(app, '4').click() })
+    await flush()
+    expect(onError).toHaveBeenLastCalledWith('Could not add template.')
   })
 
   it('ignores completed imports when the project changes or the component unmounts', async () => {
@@ -357,10 +261,7 @@ describe('OnlineTemplates', () => {
     const secondPending = deferred<AssetItem>()
     api.importTemplate.mockReturnValue(secondPending.promise)
     act(() => { importButton(app, '6').click() })
-    act(() => {
-      root?.unmount()
-      root = undefined
-    })
+    unmount()
     secondPending.resolve(imageAsset)
     await flush()
     expect(onAsset).not.toHaveBeenCalled()

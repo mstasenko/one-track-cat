@@ -1,6 +1,6 @@
-import { isNarrationSubtitle, narrationSubtitleVisible } from '../model/narration-subtitles'
+import { narrationSubtitleVisible } from '../model/narration-subtitles'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { EditSession, Overlay, ProjectCanvas } from '@shared/types'
+import type { EditSession, FocusZoomEffect, Overlay, ProjectCanvas } from '@shared/types'
 import { overlayFit } from '@shared/overlay-fit'
 import {
   clamp,
@@ -20,12 +20,12 @@ import { focusCameraTransformAtTime } from '../model/focus-zoom'
 import { waveformPath } from '../model/waveform'
 import { OutgoingTransitionVideo, TransitionOverlayCanvas } from './TransitionPreview'
 import { replayRanges } from '../model/replay'
-import { effectiveFadeDurations, isAudioEnabledOverlay } from '@shared/audio-envelope'
 import { useMediaUrl } from './useMediaUrl'
 import { overlayAnimationStyle } from './overlay-animation'
 import { activeComplexRangeTransitionAtTime, videoRangeStyleAtTime } from '../model/video-range-transition'
 import { isShortCanvas, shortFramePositionAtTime } from '@shared/short-frame'
 import { FocusZoomCircle } from './FocusZoomCircle'
+import { TimelineOverlayLanes } from './TimelineOverlays'
 
 interface TimelineProps {
   session: EditSession
@@ -36,6 +36,8 @@ interface TimelineProps {
   onSelectOverlay: (id: string) => void
   selectedFaceBlurId: string | null
   onSelectFaceBlur: (id: string) => void
+  onSelectFocusZoom?: (effect: FocusZoomEffect) => void
+  onSelectSpeed?: (segmentStart: number, segmentDuration: number) => void
   onOverlayChange: (id: string, patch: Partial<Overlay>) => void
   onOverlayGestureStart: () => void
   onOverlayGestureEnd: () => void
@@ -44,46 +46,6 @@ interface TimelineProps {
 
 // Roughly one waveform point per two pixels, apportioned across cut segments.
 const WAVEFORM_POINTS_PER_TIMELINE = 500
-
-const colors: Record<Overlay['type'], string> = {
-  text: '#a477ff', image: '#47c6ff', gif: '#ff66c4', video: '#ff9c46', audio: '#57d987', avatar: '#f4c553'
-}
-
-function textOverlayTitle(overlay: Extract<Overlay, { type: 'text' }>): string {
-  const animation = overlay.animation ?? 'none'
-  return animation === 'none'
-    ? overlay.name
-    : `${overlay.name} · ${animation[0]?.toUpperCase()}${animation.slice(1)}`
-}
-
-function fadeTitle(overlay: Extract<Overlay, { type: 'audio' | 'video' }>): string | null {
-  const fadeIn = overlay.fadeIn ?? 0
-  const fadeOut = overlay.fadeOut ?? 0
-  return fadeIn > 0 || fadeOut > 0 ? `Fade ${fadeIn}s / ${fadeOut}s` : null
-}
-
-function duckTitle(overlay: Extract<Overlay, { type: 'audio' | 'video' }>): string | null {
-  if (!overlay.duckGameAudio) return null
-  return `lowers game sound to ${Math.round((overlay.gameAudioLevel ?? 0.3) * 100)}%`
-}
-
-function overlayTitle(overlay: Overlay): string {
-  if (overlay.type === 'text') return textOverlayTitle(overlay)
-  if (!isAudioEnabledOverlay(overlay)) return overlay.name
-  const details = [fadeTitle(overlay), duckTitle(overlay)].filter((detail): detail is string => detail !== null)
-  return details.length > 0 ? `${overlay.name} · ${details.join(' · ')}` : overlay.name
-}
-
-function AudioTimelineFeedback({ overlay }: { overlay: Overlay }): React.JSX.Element | null {
-  if (!isAudioEnabledOverlay(overlay)) return null
-  const fades = effectiveFadeDurations(overlay.duration, overlay.fadeIn, overlay.fadeOut)
-  const width = (fade: number): string => `${Math.min(35, fade / overlay.duration * 100)}%`
-  return <>
-    {fades.fadeIn > 0 && <span className="overlay-fade overlay-fade-in" style={{ width: width(fades.fadeIn) }} />}
-    {fades.fadeOut > 0 && <span className="overlay-fade overlay-fade-out" style={{ width: width(fades.fadeOut) }} />}
-    {overlay.duckGameAudio && <span className="game-sound-badge" aria-hidden="true">↓</span>}
-  </>
-}
 
 function percentage(value: number, duration: number): number {
   return duration > 0 ? value / duration * 100 : 0
@@ -295,30 +257,69 @@ function TimelineSegmentVisual({ session, segment, sampleCount }: { session: Edi
     : <svg className="waveform" viewBox="0 0 100 40" preserveAspectRatio="none" aria-label="Audio waveform"><path d={path} /></svg>
 }
 
-function SpeedBadge({ segment }: { segment: EditSession['segments'][number] }): React.JSX.Element | null {
+function SpeedBadge({ segment, segmentStart, segmentDuration, onSelectSpeed }: {
+  segment: EditSession['segments'][number]
+  segmentStart: number
+  segmentDuration: number
+  onSelectSpeed?: (start: number, duration: number) => void
+}): React.JSX.Element | null {
   const speed = speedLabel(isFreezeSegment(segment) ? undefined : segment.playbackRate)
-  return speed ? <span className="speed-badge">{speed}</span> : null
+  if (!speed) return null
+  return (
+    <button
+      type="button"
+      className="speed-badge"
+      title={`Edit speed ${speed}`}
+      aria-label={`Edit speed ${speed}`}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        event.stopPropagation()
+        onSelectSpeed?.(segmentStart, segmentDuration)
+      }}
+    >
+      {speed}
+    </button>
+  )
 }
 
-function TimelineSegmentContent({ session, segment, sampleCount }: { session: EditSession; segment: EditSession['segments'][number]; sampleCount: number }): React.JSX.Element {
-  return <><TimelineSegmentVisual session={session} segment={segment} sampleCount={sampleCount} /><SpeedBadge segment={segment} /></>
+function TimelineSegmentContent({ session, segment, sampleCount, segmentStart, segmentDuration, onSelectSpeed }: {
+  session: EditSession
+  segment: EditSession['segments'][number]
+  sampleCount: number
+  segmentStart: number
+  segmentDuration: number
+  onSelectSpeed?: (start: number, duration: number) => void
+}): React.JSX.Element {
+  return <>
+    <TimelineSegmentVisual session={session} segment={segment} sampleCount={sampleCount} />
+    <SpeedBadge segment={segment} segmentStart={segmentStart} segmentDuration={segmentDuration} onSelectSpeed={onSelectSpeed} />
+  </>
 }
 
-function TimelineVideoSegment({ session, segment, duration, zoom }: { session: EditSession; segment: EditSession['segments'][number]; duration: number; zoom: number }): React.JSX.Element {
+function TimelineVideoSegment({ session, segment, duration, zoom, segmentStart, onSelectSpeed }: {
+  session: EditSession
+  segment: EditSession['segments'][number]
+  duration: number
+  zoom: number
+  segmentStart: number
+  onSelectSpeed?: (start: number, duration: number) => void
+}): React.JSX.Element {
   const source = sourceForSegment(session, segment)
-  const sampleCount = Math.max(2, Math.ceil(WAVEFORM_POINTS_PER_TIMELINE * zoom * segmentOutputDuration(segment) / duration))
+  const segDuration = segmentOutputDuration(segment)
+  const sampleCount = Math.max(2, Math.ceil(WAVEFORM_POINTS_PER_TIMELINE * zoom * segDuration / duration))
   return <div
     className={`source-segment ${isFreezeSegment(segment) ? 'freeze-segment' : ''}`}
     data-transition={isFreezeSegment(segment) ? undefined : segment.transition?.effect}
-    style={{ width: `${(segmentOutputDuration(segment) / duration) * 100}%` }}
+    style={{ width: `${(segDuration / duration) * 100}%` }}
     title={segmentTitle(segment, source?.metadata.name ?? 'Video')}
   >
-    <TimelineSegmentContent session={session} segment={segment} sampleCount={sampleCount} />
+    <TimelineSegmentContent session={session} segment={segment} sampleCount={sampleCount} segmentStart={segmentStart} segmentDuration={segDuration} onSelectSpeed={onSelectSpeed} />
   </div>
 }
 
 export function Timeline({
-  session, zoom, onZoom, onSeek, onNudgeFrame, onSelectOverlay, selectedFaceBlurId, onSelectFaceBlur, onOverlayChange,
+  session, zoom, onZoom, onSeek, onNudgeFrame, onSelectOverlay, selectedFaceBlurId, onSelectFaceBlur,
+  onSelectFocusZoom, onSelectSpeed, onOverlayChange,
   onOverlayGestureStart, onOverlayGestureEnd, onOverlayGestureCancel
 }: TimelineProps): React.JSX.Element {
   const duration = timelineDuration(session.segments)
@@ -366,6 +367,16 @@ export function Timeline({
     })
   }
 
+  const segmentStarts = useMemo(() => {
+    const starts: number[] = []
+    let cursor = 0
+    for (const segment of session.segments) {
+      starts.push(cursor)
+      cursor += segmentOutputDuration(segment)
+    }
+    return starts
+  }, [session.segments])
+
   return (
     <section className="timeline-shell" aria-label="Timeline">
       {isShortCanvas(session.canvas) && <div className="short-frame-controls">
@@ -385,8 +396,27 @@ export function Timeline({
           onPointerLeave={() => setHoverPreview(null)}
         >
           <div className="video-track">
-            {session.segments.map((segment) => <TimelineVideoSegment key={segment.id} session={session} segment={segment} duration={duration} zoom={zoom} />)}
-            {session.focusZooms.map((effect) => <div key={effect.id} className="focus-zoom-range" style={{ left: `${percentage(effect.start, duration)}%`, width: `${percentage(effect.duration, duration)}%` }}><span>{effect.mode === 'circle' ? `Circle ${effect.zoom}×` : `${effect.zoom}×`}</span></div>)}
+            {session.segments.map((segment, index) => (
+              <TimelineVideoSegment key={segment.id} session={session} segment={segment} duration={duration} zoom={zoom}
+                segmentStart={segmentStarts[index] ?? 0} onSelectSpeed={onSelectSpeed} />
+            ))}
+            {session.focusZooms.map((effect) => (
+              <button
+                type="button"
+                key={effect.id}
+                className="focus-zoom-range"
+                style={{ left: `${percentage(effect.start, duration)}%`, width: `${percentage(effect.duration, duration)}%` }}
+                title={`${effect.mode === 'circle' ? 'Circle' : 'Focus zoom'} ${effect.zoom}× ${formatTime(effect.start, session.canvas.fps)} – ${formatTime(effect.start + effect.duration, session.canvas.fps)}`}
+                aria-label={`${effect.mode === 'circle' ? 'Circle' : 'Focus zoom'} ${effect.zoom}× from ${formatTime(effect.start, session.canvas.fps)} to ${formatTime(effect.start + effect.duration, session.canvas.fps)}`}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onSelectFocusZoom?.(effect)
+                }}
+              >
+                <span>{effect.mode === 'circle' ? `Circle ${effect.zoom}×` : `${effect.zoom}×`}</span>
+              </button>
+            ))}
             {(session.videoTransitions ?? []).map((effect) => <div key={effect.id} className="video-transition-range" style={{ left: `${percentage(effect.start, duration)}%`, width: `${percentage(effect.duration, duration)}%` }}><span>{effect.into && !effect.out ? 'Intro' : effect.out && !effect.into ? 'Outro' : 'Transition'}</span></div>)}
             {isShortCanvas(session.canvas) && (session.shortFramePoints ?? []).map((point) => <button
               key={point.id}
@@ -414,59 +444,16 @@ export function Timeline({
             ))}
             {replays.map((replay) => <div key={`${replay.groupId}-${replay.start}`} className="replay-range" style={{ left: `${percentage(replay.start, duration)}%`, width: `${percentage(replay.duration, duration)}%` }}><span>Replay</span></div>)}
           </div>
-          <div className="overlay-track">
-            {session.overlays.filter((overlay) => !isNarrationSubtitle(overlay)).map((overlay) => (
-              <button
-                key={overlay.id}
-                className={`timeline-overlay ${session.selectedOverlayId === overlay.id ? 'selected' : ''}`}
-                style={{
-                  left: `${(overlay.start / duration) * 100}%`,
-                  width: `${Math.max(0.5, (overlay.duration / duration) * 100)}%`,
-                  backgroundColor: colors[overlay.type]
-                }}
-                onClick={(event) => {
-                  event.stopPropagation()
-                  onSelectOverlay(overlay.id)
-                }}
-                onPointerDown={(event) => {
-                  event.stopPropagation()
-                  onSelectOverlay(overlay.id)
-                  // Re-voice and Avatar are span-bound to the timeline, not draggable in time.
-                  if (overlay.type === 'avatar' || (overlay.type === 'audio' && overlay.narration)) return
-                  const startX = event.clientX
-                  const originalStart = overlay.start
-                  const track = event.currentTarget.parentElement?.parentElement
-                  if (!track) return
-                  onOverlayGestureStart()
-                  const rectangle = track.getBoundingClientRect()
-                  const move = (moveEvent: PointerEvent): void => {
-                    const delta = (moveEvent.clientX - startX) / rectangle.width * duration
-                    onOverlayChange(overlay.id, { start: Math.max(0, Math.min(duration - overlay.duration, originalStart + delta)) })
-                  }
-                  const cleanup = (): void => {
-                    window.removeEventListener('pointermove', move)
-                    window.removeEventListener('pointerup', up)
-                    window.removeEventListener('pointercancel', cancel)
-                  }
-                  const up = (): void => {
-                    cleanup()
-                    onOverlayGestureEnd()
-                  }
-                  const cancel = (): void => {
-                    cleanup()
-                    onOverlayGestureCancel()
-                  }
-                  window.addEventListener('pointermove', move)
-                  window.addEventListener('pointerup', up)
-                  window.addEventListener('pointercancel', cancel)
-                }}
-                title={overlayTitle(overlay)}
-              >
-                <AudioTimelineFeedback overlay={overlay} />
-                {overlay.name}
-              </button>
-            ))}
-          </div>
+          <TimelineOverlayLanes
+            overlays={session.overlays}
+            selectedOverlayId={session.selectedOverlayId}
+            duration={duration}
+            onSelectOverlay={onSelectOverlay}
+            onOverlayChange={onOverlayChange}
+            onOverlayGestureStart={onOverlayGestureStart}
+            onOverlayGestureEnd={onOverlayGestureEnd}
+            onOverlayGestureCancel={onOverlayGestureCancel}
+          />
           {selection && (
             <div
               className="timeline-selection"
@@ -476,7 +463,7 @@ export function Timeline({
           {marks.map((mark, index) => (
             <div key={`${mark}-${index}`} className="timeline-mark" style={{ left: `${percentage(mark, duration)}%` }} />
           ))}
-          <div className="playhead" style={{ left: `${percentage(session.playhead, duration)}%` }} />
+          <div className="playhead" data-edge={duration > 0 && session.playhead >= duration ? 'end' : undefined} style={{ left: `${percentage(session.playhead, duration)}%` }} />
         </div>
       </div>
       {hoverPreview && (

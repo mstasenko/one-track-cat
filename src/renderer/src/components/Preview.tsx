@@ -157,7 +157,8 @@ function SourcePreview(props: SourcePreviewProps): React.JSX.Element {
     position?.segmentIndex ?? 0,
     props.playing,
     playbackPath,
-    mediaTimeOffset
+    mediaTimeOffset,
+    checkDecodedClock
   )
   const transitionPreview = transitionPreviewAtOutputTime(props.session, visualTime)
   const transitionSnapshotChanged = Boolean(transitionPreview && lastTransitionPreview?.key !== playbackKey)
@@ -247,6 +248,9 @@ function SourcePreview(props: SourcePreviewProps): React.JSX.Element {
       if (video.currentTime < segmentStart + frameAdvance) return
       synchronize()
     } else video.requestVideoFrameCallback(synchronize)
+  }
+  function checkDecodedClock(video: HTMLVideoElement): void {
+    if (waitingForSwitchedFrame && !transitionPreview && !video.paused && !seekingFromTimeline.current) markIncomingPresented(video, true)
   }
   const startIncomingWhenReady = (video: HTMLVideoElement): void => {
     markIncomingPresented(video)
@@ -393,11 +397,8 @@ function SourcePreview(props: SourcePreviewProps): React.JSX.Element {
         }}
         onTimeUpdate={(event) => {
           if (!playingRef.current || seekingFromTimeline.current) return
-          const video = event.currentTarget
-          if (waitingForSwitchedFrame && !transitionPreview && !video.paused && video.readyState >= 2 && !video.seeking) {
-            markIncomingPresented(video, true)
-          }
-          updatePlayback(video, props.session, activeSegment, mediaTimeOffset, props.total, onPlayheadRef.current, onPlayingChangeRef.current)
+          checkDecodedClock(event.currentTarget)
+          updatePlayback(event.currentTarget, props.session, activeSegment, mediaTimeOffset, props.total, onPlayheadRef.current, onPlayingChangeRef.current)
         }}
       />
       {!short && transitionLayer}
@@ -434,9 +435,9 @@ export function Preview(props: PreviewProps): React.JSX.Element {
   const shortFrameStyle = shortFrameGuideStyle(props.session, props.session.playhead)
   const currentPosition = positionAtOutputTime(props.session.segments, props.session.playhead)
   const currentSource = currentPosition ? sourceForSegment(props.session, currentPosition.segment) : null
-  const aspect = short && currentSource
-    ? `${currentSource.metadata.width} / ${currentSource.metadata.height}`
-    : `${props.session.canvas.width} / ${props.session.canvas.height}`
+  const { width: aspectW, height: aspectH } = short && currentSource ? currentSource.metadata : props.session.canvas
+  const stageAspect = aspectW > 0 && aspectH > 0 ? aspectW / aspectH : 16 / 9
+  const stageStyle = { aspectRatio: `${aspectW} / ${aspectH}`, '--stage-aspect': stageAspect } as React.CSSProperties
   const focusPicking = props.focusPicking
   const onCancelFocusPick = props.onCancelFocusPick
 
@@ -452,7 +453,7 @@ export function Preview(props: PreviewProps): React.JSX.Element {
       <div
         ref={stageRef}
         className={`preview-stage ${short ? 'short-framing' : ''} ${props.focusPicking ? 'focus-picking' : ''}`}
-        style={{ aspectRatio: aspect }}
+        style={stageStyle}
         onPointerDown={(event) => handleStagePointer(event, props.focusPicking, props, props.onCancelFocusPick)}
       >
         {rendered

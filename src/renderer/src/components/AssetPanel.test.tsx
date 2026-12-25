@@ -206,7 +206,7 @@ describe('asset panel', () => {
     if (!where || !effect || !duration) throw new Error('intro/outro controls missing')
     expect(where.value).toBe('start')
     expect([...where.options].map((option) => option.value)).toEqual(['start', 'end'])
-    expect([...effect.options].map((option) => option.value)).toContain('nyancat')
+    expect([...effect.options].map((option) => option.value)).toContain('rainbowtrail')
     expect([...effect.options].map((option) => option.value)).toContain('cyberglitch')
     selectValue(effect, 'dissolve')
     selectValue(duration, '2')
@@ -229,10 +229,10 @@ describe('asset panel', () => {
     const durSelect = selects[1]
     if (!joinSelect || !durSelect) throw new Error('remove controls missing')
     expect(joinSelect.value).not.toBe('none')
-    selectValue(joinSelect, 'matrix')
+    selectValue(joinSelect, 'coderain')
     selectValue(durSelect, '1.5')
     act(() => { button(app, 'Remove marked').click() })
-    expect(onRemoveMarked).toHaveBeenCalledWith({ effect: 'matrix', duration: 1.5 })
+    expect(onRemoveMarked).toHaveBeenCalledWith({ effect: 'coderain', duration: 1.5 })
   })
 
   it('picks a random non-none join transition by default in Effects -> Remove', () => {
@@ -264,10 +264,10 @@ describe('asset panel', () => {
     if (!where || !effect || !duration) throw new Error('intro/outro controls missing')
     selectValue(where, 'end')
     expect(duration.value).toBe('1.5')
-    selectValue(effect, 'matrix')
+    selectValue(effect, 'coderain')
     selectValue(duration, '3')
     act(() => { button(app, 'Apply outro').click() })
-    expect(onVideoTransition).toHaveBeenCalledWith('end', { effect: 'matrix', duration: 3 })
+    expect(onVideoTransition).toHaveBeenCalledWith('end', { effect: 'coderain', duration: 3 })
 
     selectValue(effect, 'none')
     expect(duration.disabled).toBe(true)

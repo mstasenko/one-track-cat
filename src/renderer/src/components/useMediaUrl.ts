@@ -11,3 +11,16 @@ export function useMediaUrl(path?: string): string {
   }, [path])
   return media.path === path ? media.url : ''
 }
+
+/** Media URL of the bundled fur coat atlas every live avatar renderer draws with. */
+export function useAvatarCoatUrl(): string {
+  const [coatPath, setCoatPath] = useState<string | undefined>(undefined)
+  useEffect(() => {
+    let active = true
+    void window.otc.avatar?.defaults().then((defaults) => {
+      if (active) setCoatPath(defaults.coatPath)
+    }).catch(() => undefined)
+    return () => { active = false }
+  }, [])
+  return useMediaUrl(coatPath)
+}

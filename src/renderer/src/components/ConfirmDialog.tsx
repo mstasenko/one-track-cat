@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useId, useRef } from 'react'
+import { restoreFocus } from './dialog-helpers'
 
 export interface ConfirmDialogProps {
   open: boolean
@@ -9,20 +10,13 @@ export interface ConfirmDialogProps {
   onConfirm: () => void
 }
 
-function restoreFocus(target: HTMLElement | null): void {
-  if (!target?.isConnected) return
-  try {
-    target.focus({ preventScroll: true })
-  } catch {
-    target.focus()
-  }
-}
-
 export function ConfirmDialog({ open, title, description, confirmLabel, onCancel, onConfirm }: ConfirmDialogProps): React.JSX.Element {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const cancelRef = useRef<HTMLButtonElement>(null)
   const confirmRef = useRef<HTMLButtonElement>(null)
   const returnFocusRef = useRef<HTMLElement | null>(null)
+  // The app shows more than one of these (Reset, Open from the desktop); fixed ids would name every one after the first.
+  const id = useId()
 
   useEffect(() => {
     const dialog = dialogRef.current
@@ -42,12 +36,12 @@ export function ConfirmDialog({ open, title, description, confirmLabel, onCancel
   return (
     <dialog
       ref={dialogRef}
-      className="confirmation-dialog"
+      className="hud-dialog confirmation-dialog"
       data-confirm-dialog
       role="dialog"
       aria-modal="true"
-      aria-labelledby="confirm-dialog-title"
-      aria-describedby="confirm-dialog-description"
+      aria-labelledby={`${id}-title`}
+      aria-describedby={`${id}-description`}
       onKeyDown={(event) => {
         if (event.key !== 'Tab') return
         event.preventDefault()
@@ -68,11 +62,11 @@ export function ConfirmDialog({ open, title, description, confirmLabel, onCancel
       }}
     >
       <section className="confirmation-dialog-panel">
-        <h2 id="confirm-dialog-title">{title}</h2>
-        <p id="confirm-dialog-description">{description}</p>
-        <div className="confirmation-dialog-actions">
+        <h2 id={`${id}-title`}>{title}</h2>
+        <p id={`${id}-description`}>{description}</p>
+        <div className="dialog-actions confirmation-dialog-actions">
           <button type="button" data-confirm-cancel ref={cancelRef} onClick={onCancel}>Cancel</button>
-          <button type="button" data-confirm-submit ref={confirmRef} className="confirmation-dialog-destructive" onClick={onConfirm}>{confirmLabel}</button>
+          <button type="button" data-confirm-submit ref={confirmRef} className="btn-danger" onClick={onConfirm}>{confirmLabel}</button>
         </div>
       </section>
     </dialog>

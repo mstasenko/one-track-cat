@@ -408,6 +408,9 @@ describe('Preview late-frame handoff', () => {
     mediaClock(current, 0.45)
     mediaClock(fallback, 0.4)
 
+    // The cut fade must not wait for a decoder that is still starting.
+    const delayedPlay = vi.fn(() => new Promise<void>(() => { /* stall the decoder */ }))
+    fallback.play = delayedPlay
     const final100ms = { ...joined, playhead: 1.45 }
     await act(async () => {
       root?.render(<Preview {...previewProps(final100ms, true)} />)
@@ -422,6 +425,7 @@ describe('Preview late-frame handoff', () => {
     // would let its source be replaced before the fade finishes. Finish another
     // 10 ms early to tolerate the independent media and Web Audio clocks.
     expect(fade?.[2]).toBeCloseTo(0.03, 6)
+    expect(delayedPlay).not.toHaveBeenCalled()
   })
 
   it('bridges audio through the incoming transition preloader until the primary is decoded', async () => {

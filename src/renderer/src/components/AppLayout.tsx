@@ -25,10 +25,12 @@ export function GpuWarning({ gpu, dismissed, onDismiss }: {
   if (!gpu || dismissed || !accelerationUnavailable(gpu)) return null
   return (
     <div className="modal-backdrop">
-      <div className="warning-dialog" role="alertdialog" aria-labelledby="gpu-warning-title" aria-describedby="gpu-warning-description">
+      <div className="hud-dialog warning-dialog" role="alertdialog" aria-labelledby="gpu-warning-title" aria-describedby="gpu-warning-description">
         <h2 id="gpu-warning-title">Hardware acceleration is unavailable</h2>
         <p id="gpu-warning-description">Playback may use more CPU and feel less smooth.</p>
-        <button autoFocus onClick={onDismiss}>Continue</button>
+        <div className="dialog-actions">
+          <button type="button" className="btn-primary" autoFocus onClick={onDismiss}>Continue</button>
+        </div>
       </div>
     </div>
   )
@@ -37,8 +39,8 @@ export function GpuWarning({ gpu, dismissed, onDismiss }: {
 export function StatusBanners({ store }: { store: EditorState }): React.JSX.Element {
   return (
     <div className="status-stack">
-      {store.error && <div className="error-banner"><span>{store.error}</span><button onClick={store.clearError}>×</button></div>}
-      {store.busy && <div className="busy-banner">{store.busy}</div>}
+      {store.error && <div className="error-banner" role="alert"><span>{store.error}</span><button type="button" className="btn-quiet" aria-label="Dismiss error" onClick={store.clearError}>×</button></div>}
+      {store.busy && <div className="busy-banner" role="status">{store.busy}</div>}
     </div>
   )
 }
@@ -80,12 +82,12 @@ function ProjectActions({ store, exporting, onExport }: {
     <div className="project-actions">
       <button onClick={() => void store.loadVideo()}>Open</button>
       <button onClick={() => void store.openShort()}>Open Short</button>
-      <button className="export-button" disabled={exporting} onClick={onExport}>{exporting ? 'Exporting…' : 'Export'}</button>
+      <button className="export-button btn-primary" disabled={exporting} onClick={onExport}>{exporting ? 'Exporting…' : 'Export'}</button>
     </div>
   )
 }
 
-function SidePanel({ store, session, selected, selectedFaceBlur, duration, exporting, onExport, onPause, onFocusPick, onPreviewText, onApplyFaceBlur, onSelectFaceBlur }: {
+function SidePanel({ store, session, selected, selectedFaceBlur, duration, exporting, onExport, onPause, onFocusPick, onPreviewText, onApplyFaceBlur, onSelectFaceBlur, requestedEffect, onClearRequestedEffect }: {
   store: EditorState
   session: EditSession
   selected: Overlay | null
@@ -98,6 +100,8 @@ function SidePanel({ store, session, selected, selectedFaceBlur, duration, expor
   onPreviewText: (overlay: Overlay) => void
   onApplyFaceBlur: (settings: FaceBlurSettings) => void
   onSelectFaceBlur: (id: string | null) => void
+  requestedEffect?: { view: 'speed' | 'zoom'; nonce: number } | null
+  onClearRequestedEffect?: () => void
 }): React.JSX.Element {
   const [assetCategory, setAssetCategory] = useState<AssetCategory | null>(null)
   return (
@@ -152,6 +156,8 @@ function SidePanel({ store, session, selected, selectedFaceBlur, duration, expor
                 store.removeFaceBlur(id)
                 if (selectedFaceBlur?.id === id) onSelectFaceBlur(null)
               }}
+              requestedEffect={requestedEffect}
+              onClearRequestedEffect={onClearRequestedEffect}
             />
           )}
     </aside>
@@ -202,10 +208,24 @@ export function EditorWorkspace({
   const [focusPicking, setFocusPicking] = useState<FocusZoomAmount | null>(null)
   const [focusTransitionDuration, setFocusTransitionDuration] = useState(focusZoomDefaultTransitionDuration)
   const [focusMode, setFocusMode] = useState<FocusZoomMode>('frame')
+  const [requestedEffect, setRequestedEffect] = useState<{ view: 'speed' | 'zoom'; nonce: number } | null>(null)
   const selectOverlay = (id: string | null): void => {
     setFocusPicking(null)
+    setRequestedEffect(null)
     onSelectFaceBlur(null)
     store.selectOverlay(id)
+  }
+  const selectFaceBlur = (id: string | null): void => {
+    setRequestedEffect(null)
+    onSelectFaceBlur(id)
+  }
+  const openTimelineEffect = (view: 'speed' | 'zoom', start: number, spanDuration: number): void => {
+    setFocusPicking(null)
+    onSelectFaceBlur(null)
+    onPlayingChange(false)
+    store.selectOverlay(null)
+    store.setPlayhead(start + Math.min(0.05, spanDuration / 2))
+    setRequestedEffect((prev) => ({ view, nonce: (prev?.nonce ?? 0) + 1 }))
   }
   const seek = (time: number): void => {
     setFocusPicking(null)
@@ -223,7 +243,7 @@ export function EditorWorkspace({
         setFocusTransitionDuration(transitionDuration)
         setFocusMode(mode)
         setFocusPicking(zoom)
-      }} onApplyFaceBlur={onApplyFaceBlur} onSelectFaceBlur={onSelectFaceBlur} onPreviewText={(overlay) => {
+      }} onApplyFaceBlur={onApplyFaceBlur} onSelectFaceBlur={selectFaceBlur} requestedEffect={requestedEffect} onClearRequestedEffect={() => setRequestedEffect(null)} onPreviewText={(overlay) => {
         onPlayingChange(false)
         store.setPlayhead(overlay.start)
         setTimeout(() => onPlayingChange(true), 0)
@@ -262,7 +282,9 @@ export function EditorWorkspace({
           onNudgeFrame={(direction) => { onPlayingChange(false); store.nudgeShortFrame(direction) }}
           onSelectOverlay={selectOverlay}
           selectedFaceBlurId={selectedFaceBlurId}
-          onSelectFaceBlur={onSelectFaceBlur}
+          onSelectFaceBlur={selectFaceBlur}
+          onSelectFocusZoom={(effect) => openTimelineEffect('zoom', effect.start, effect.duration)}
+          onSelectSpeed={(start, segDuration) => openTimelineEffect('speed', start, segDuration)}
           onOverlayChange={store.updateOverlayGesture}
           onOverlayGestureStart={store.beginOverlayGesture}
           onOverlayGestureEnd={store.commitOverlayGesture}
