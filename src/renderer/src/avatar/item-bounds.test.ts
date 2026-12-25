@@ -8,7 +8,7 @@ import { outfit } from './outfit'
 import { analyzeCatPhoto } from './photo'
 import { neutralPose } from './profiles'
 import { crookedBrim, crown, witch, witchBand, wizard } from './seasonal'
-import type { AvatarPose, CatProfile } from './types'
+import type { AvatarPose, CatProfile, Vec3 } from './types'
 import { sculptSuite } from '../../../../tests/sculpt-suite'
 
 function portrait(): CatProfile {
@@ -77,7 +77,65 @@ function inFur(m: Mesh): number {
   return count
 }
 
+// Project onto the crown from above and onto each tucked ear from the midline. Every fleece
+// vertex must clear both surfaces. Use the head axes stored in the frame, including on a turn.
+function beretGaps(m: Mesh): [number, number, number] {
+  const at = (i: number, k: number): number => m.vertices[16 * i + k] ?? 0
+  const f = (k: number): number => m.frame[k] ?? 0
+  const loft = 0.57 + 0.24 * Math.max(0, f(3))
+  const local = (i: number, shell = false): Vec3 => {
+    const lift = shell ? loft * Math.hypot(at(i, 12), at(i, 13), at(i, 14)) : 0
+    const axis = (k: number): number => at(i, k) - f(12 + k) + (shell ? lift * at(i, k + 3) + 0.67 * at(i, k + 12) : 0)
+    const x = axis(0), y = axis(1), z = axis(2)
+    const dot = (j: number): number => (x * f(j) + y * f(j + 1) + z * f(j + 2)) / f(15)
+    return [dot(0), 392 + dot(4), dot(8)]
+  }
+  const felt = [...new Set(m.indices.subarray(m.fur, m.opaque))]
+    .filter((i) => at(i, 11) === materials.fleece).map((i) => local(i))
+  const sides: [number, number] = [Infinity, Infinity]
+  let closest = Infinity
+  for (const shell of [false, true]) {
+    const points: Vec3[] = []
+    const point = (j: number): Vec3 => {
+      const i = m.indices[j] ?? 0
+      points[i] ??= local(i, shell)
+      return points[i]
+    }
+    for (let j = 0; j < m.fur; j += 3) {
+      const a = point(j), b = point(j + 1), c = point(j + 2)
+      if (Math.min(a[1], b[1], c[1]) > 300) continue
+      const ear = at(m.indices[j] ?? 0, 11) === 28
+      const k = ear ? 1 : 0
+      const depth = (p: Vec3): number => ear ? Math.abs(p[0]) : p[1]
+      const bx = b[k] - a[k], bz = b[2] - a[2], cx = c[k] - a[k], cz = c[2] - a[2]
+      const det = bx * cz - bz * cx
+      if (Math.abs(det) < 1e-8) continue
+      const lo = Math.min(a[k], b[k], c[k]), hi = Math.max(a[k], b[k], c[k])
+      for (const p of felt) {
+        if (p[k] < lo || p[k] > hi) continue
+        const x = p[k] - a[k], z = p[2] - a[2]
+        const u = (x * cz - z * cx) / det, v = (bx * z - bz * x) / det
+        if (u < 0 || v < 0 || u + v > 1) continue
+        const gap = (1 - u - v) * depth(a) + u * depth(b) + v * depth(c) - depth(p)
+        closest = Math.min(closest, gap)
+        const side = p[0] < 0 ? 0 : 1
+        if (shell && !ear) sides[side] = Math.min(sides[side], gap)
+      }
+    }
+  }
+  return [closest, ...sides]
+}
+
 describe('hats on the head fur', sculptSuite, () => {
+  it.each(['school-quill-beret', 'school-inkblot-beret'] as const)('seats the %s between the ears', (hat) => {
+    for (const [yaw, pitch, roll] of [[0, 0, 0], [-28, 0, 0], [28, 0, 0], [-28, -6, -8], [28, 6, 8]] as const) {
+      const [gap, left, right] = beretGaps(sculptWith({ hat, yaw, pitch, roll, time: 0 }, 0.42))
+      const pose = [yaw, pitch, roll].join(', ')
+      expect(gap, pose).toBeGreaterThan(0)
+      expect(Math.max(left, right), pose).toBeLessThan(12)
+    }
+  })
+
   // Before the crooked brims curled up where they are cut back, brimmed hats pressed the crown fur and the party cone
   // sat on the fur, 130 to 376 of these hats' vertices lay in the fur at a head turn of -30, 0 or +30 degrees; now 4
   // to 60 (product detail, this grey cat).

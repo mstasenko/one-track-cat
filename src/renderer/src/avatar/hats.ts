@@ -1,6 +1,6 @@
 import { abs, add, cos, mix, PI, profile, rotate, sin, smooth, tau, type Mesh } from './mesh'
 import { materials, paint } from './finishes'
-import { hatFrame, hatItem } from './fit'
+import { hatFrame, hatItem, softLimit } from './fit'
 import { palettes } from './palettes'
 import { cushion, dye, polyFan } from './tailoring'
 import type { ItemContext, ItemDrawers, Transform3, Vec2, Vec3, Vec4 } from './types'
@@ -105,8 +105,20 @@ function toadstoolCap({ m }: ItemContext, hat: Transform3): void {
 /** A beret: a soft disc slumped to the viewer's right; returns its surface sampler. */
 function beret(c: ItemContext, mat: Vec4, flow?: Vec4): (a: number, v: number, out?: number) => Vec3 {
   const hat = hatFrame(c)
-  const slump: Transform3 = (p) => hat(add([12, 4, 0], rotate(0, 0, -0.14)(p)))
-  return lathe(c.m, slump, [[0, 152, 4], [0.3, 154, 112], [0.62, 176, 146], [0.86, 222, 126], [1, 250, 114]], mat, flow, 80, 18)
+  const tip = rotate(0, 0, -0.14)
+  const turn = smooth(0, 45, abs(c.q.yaw))
+  const slump: Transform3 = ([x, y, z]) => {
+    // Keep the slumped top, fading to a centred band that follows the shortening nape.
+    const w = smooth(227, 154, y)
+    const [tx, ty] = tip([x, y, z])
+    const u = mix(x, tx + 12, w)
+    const h = mix(y, ty + 4, w)
+    const depth = 5 + (z - 18) * (z < 18 ? 0.86 - 0.35 * turn : 0.86)
+    // The tucked ears narrow the space between them towards the band.
+    const side = softLimit(abs(u), 241 - 0.56 * h, -10)
+    return hat([Math.sign(u) * side, h, mix(depth, z, w)])
+  }
+  return lathe(c.m, slump, [[0, 152, 4], [0.3, 154, 112], [0.62, 176, 146], [0.86, 222, 126], [1, 233, 106]], mat, flow, 80, 18)
 }
 
 function quillBeret(c: ItemContext): void {
@@ -114,10 +126,10 @@ function quillBeret(c: ItemContext): void {
   const [, heather, bone, moss] = palettes.W8
   const at = beret(c, dye(heather, 'fleece'))
   m.tube((u) => at(tau * u, 1), 4, dye(moss, 'fleece'), 64, 6)
-  // A long quill through the band at the viewer's left; it lags the head roll (2 sways per 10 s).
-  const root = at(-0.55, 0.94, 2)
+  // Bow the quill clear of the felt as it lags the head roll (2 sways per 10 s).
+  const root = at(-0.55, 0.86, 4.5)
   const sway = 0.9 * q.roll + 4 * sin(tau * q.time * 0.2)
-  const shaft = (t: number): Vec3 => add(root, [-80 * t + sway * t * t, -144 * t + 30 * t * t, 40 * sin(PI * t)])
+  const shaft = (t: number): Vec3 => add(root, [-80 * t + sway * t * t, -144 * t + 30 * t * t, 46 * sin(PI * t)])
   m.tube(shaft, (t) => 3.4 * (1 - 0.6 * t), dye(bone, 'silk'), 20, 6)
   vane(m, shaft, 2.3, dye(bone, 'feather'), -1)
 }
@@ -151,7 +163,7 @@ function inkblotBeret(c: ItemContext): void {
   polyFan(m, nib, [[0, -24], [14, -3], [9, 8], [9, 16], [-9, 16], [-9, 8], [-14, -3]],
     dye(brass, 'brushed'), 6, [0, 0])
   const slit = dye(ink, 'matte')
-  m.tube((t) => nib([0, mix(-20, -2, t), 6.5]), (t) => 0.6 + 2 * t, slit, 6, 6)
+  m.tube((t) => nib([0, mix(-20, -2, t), 6.5 + 0.5 * t]), (t) => 0.6 + 2 * t, slit, 6, 6)
   m.oval([0, -2, 6.5], [4.6, 4.6, 2], slit, nib, 8)
 }
 
