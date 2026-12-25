@@ -2,7 +2,7 @@ import { Mesh } from './mesh'
 import { sculpt } from './character'
 import type { AvatarPose, CatProfile } from './types'
 
-export type PreparedMesh = Pick<Mesh, 'vertices' | 'indices' | 'n' | 'count' | 'frame' | 'fur' | 'opaque'> & {
+export type PreparedMesh = Pick<Mesh, 'vertices' | 'indices' | 'n' | 'count' | 'frame' | 'fur' | 'opaque' | 'occluders' | 'lights'> & {
   staticDeskSplit?: number
 }
 export type SculptRequest = { pose: Partial<AvatarPose> } & (
@@ -23,11 +23,11 @@ self.onmessage = ({ data }: MessageEvent<SculptRequest>): void => {
     mesh.indices = new Uint32Array(data.indices)
   }
   if (!cat) throw new Error('Missing avatar worker profile')
-  const { vertices, indices, n, count, frame, fur, opaque, staticDeskSplit } = sculpt(mesh, cat, data.pose)
+  const { vertices, indices, n, count, frame, fur, opaque, occluders, lights, staticDeskSplit } = sculpt(mesh, cat, data.pose)
   if (n * 16 > vertices.length || count > indices.length) throw new Error('Avatar mesh overflow')
   const result: PreparedMesh = {
     vertices: vertices.subarray(0, n * 16), indices: indices.subarray(0, count),
-    n, count, frame, fur, opaque,
+    n, count, frame, fur, opaque, occluders, lights,
     ...(staticDeskSplit !== undefined ? { staticDeskSplit } : {})
   }
   self.postMessage(result, { transfer: [vertices.buffer, indices.buffer, frame.buffer] })

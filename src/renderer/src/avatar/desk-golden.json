@@ -1,0 +1,50 @@
+[
+ {
+  "desk": "gaming",
+  "typing": "47785 v 54231 t 7ed3934375bcd6e884e59bb6",
+  "covering": "48067 v 54325 t e62bece0d0740aeeadc294d2",
+  "split": "40095 v 42471 t 2b0a69c88ac8c8fd7b2c1453"
+ },
+ {
+  "desk": "compact",
+  "typing": "46778 v 52835 t 9b4661a6cf8d2bb3d42a343f",
+  "covering": "47054 v 52927 t 3d73d59026b2011eecb13976",
+  "split": "39534 v 41673 t 2d8a1541e82eda794f6a2f02"
+ },
+ {
+  "desk": "slim",
+  "typing": "46780 v 52771 t 8d96c0cfa0e0d055a958b47c",
+  "covering": "47092 v 52875 t 909f19c0c4962dc6d151bbfc",
+  "split": "39090 v 41011 t 4d0471d183418e795f30c1c9"
+ },
+ {
+  "desk": "retro",
+  "typing": "46960 v 52957 t 7fbaead200d8c73c94a8669c",
+  "covering": "47230 v 53047 t 94f524ef553e49e37a5eb527",
+  "split": "39270 v 41197 t 437e6236cb1514971f734cb3"
+ },
+ {
+  "desk": "split",
+  "typing": "47383 v 53817 t 77bfd639e4124628f88e4e72",
+  "covering": "47776 v 53948 t b475d392719d362cbef4fc53",
+  "split": "39787 v 42219 t ac96598133389fbda7a7696a"
+ },
+ {
+  "desk": "trackball",
+  "typing": "45561 v 50419 t 44063ea80c5a2ac4fcba59ac",
+  "covering": "45879 v 50525 t b43ebf4a7fb73c66d2364e5a",
+  "split": "37871 v 38659 t 92598088546316538d511bd2"
+ },
+ {
+  "desk": "neon",
+  "typing": "46345 v 52011 t 4ff4cf6ebb53339a748b7ef3",
+  "covering": "46627 v 52105 t e14140bfd9d4f89716b2efeb",
+  "split": "38655 v 40251 t 76540ac6c1f19f73d5af9574"
+ },
+ {
+  "desk": "none",
+  "typing": "32534 v 32769 t 4bcc917b454f4323db86b783",
+  "covering": "35670 v 35162 t 002d363f277a9f888c98cda6",
+  "split": "32534 v 32769 t 4bcc917b454f4323db86b783"
+ }
+]

@@ -8,6 +8,7 @@ import { analyzeCatPhoto } from './photo'
 import { sculpt } from './character'
 import { createSculptQueue } from './sculpt-queue'
 import { createAvatarRenderer } from './webgl'
+import { sculptSuite } from '../../../../tests/sculpt-suite'
 
 const expectedProbeOutput = new Uint8Array([
   128, 64, 32, 128, 255, 255, 255, 1,
@@ -265,7 +266,7 @@ describe('pixel-pack async PBO ring', () => {
   })
 })
 
-describe('static desk split and WebGL2 export session hooks', () => {
+describe('static desk split and WebGL2 export session hooks', sculptSuite, () => {
   it('omits static desk geometry when skipStaticDesk is enabled and resets split on clear', () => {
     const snap = getStaticDeskSnapshot()
     expect(snap.count).toBeGreaterThan(0)

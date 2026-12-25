@@ -41,7 +41,10 @@ export const muzzle: readonly (readonly number[])[] = [
 ]
 
 export const pad = (x: number, y: number): number => bell((abs(x) - 35) / 35) * bell((y - 461) / 33)
-export const lip = (x: number): number => 490 + 4.1 * bell((x - 20) / 15) - 2.6 * bell(x / 9) - 4 * smooth(24, 57, x)
+// The W: each lobe is paired with its mirror so their slopes cancel at the philtrum; lipScallop is face()'s drop of the line.
+export const lip = (x: number): number => 490 + 4.1 * (bell((x - 22) / 18) + bell((x + 22) / 18))
+  - 3.75 * bell(x / 19.8) - 4 * smooth(24, 57, x)
+export const lipScallop = (x: number): number => 8 * smooth(6, 28, x) * smooth(62, 29, x)
 
 // Keep the light on the paired pads and a narrow shadow in the fold beneath them.
 export function muzzleShade(x: number, y: number): number {
@@ -57,7 +60,7 @@ export const oralSteps = 18
 
 export const neutralPose: AvatarPose = {
   yawn: 0, curious: 0, coverMouth: 0, shy: 0, fluffScale: 1,
-  desk: 'gaming', lighting: 'studio', hat: 'none', glasses: 'none', neckwear: 'none', time: 0,
+  desk: 'gaming', lighting: 'studio', hat: 'none', glasses: 'none', neckwear: 'none', pet: 'none', time: 0,
   mouseX: 0, mouseY: 0, bank: 0, click: 0, key: 0, nextKey: 0, reach: 0, press: 0, lift: 0, crane: 0,
   droneX: 0, droneY: 0, droneZ: 0, exclaim: 0, pupil: 0, open: 0, spread: 0, round: 0,
   blink: 0, blinkL: 0, blinkR: 0, hype: 0, wow: 0, sass: 0, brow: 0, earL: 0, earR: 0,

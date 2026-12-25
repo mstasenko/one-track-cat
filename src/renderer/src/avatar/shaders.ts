@@ -1,5 +1,5 @@
 import { projectCoat } from './photo'
-import { finishes, housePattern } from './finishes'
+import { finishes, clubPattern } from './finishes'
 import { bounce } from './illumination'
 import type { CatProfile } from './types'
 
@@ -14,17 +14,42 @@ layout(location=3) in vec4 material;
 layout(location=4) in vec4 detail;
 uniform vec4 frame[5];
 uniform vec4 viewScale;
-out vec3 N,local;
+out vec3 N,local,world;
 out vec2 st,screen;
+out float contact;
 out vec4 M,D;
 flat out float layer;
 uniform int firstLayer;
+uniform vec4 occluders[12];
+const vec3 K=vec3(.50,-.64,.58);
+// Contact shade: the soft key shadow of up to six proxy capsules (head, forearms, worn items), per vertex because
+// the penumbra (24 to 40 units) is wider than the mesh spacing. The penumbra widens with the distance travelled
+// toward the key. Surfaces turning away from the key keep their own terminator, so a proxy never shades the part
+// it stands for. At most 45 % dark; strength in occluders[2i+1].w.
+float keyShadow(vec3 p,vec3 n){
+  float v=1.,o=0.;
+  for(int i=0;i<12;i+=2){
+    vec4 a=occluders[i],b=occluders[i+1];
+    if(a.w<=0.)break;
+    vec3 ba=b.xyz-a.xyz,pa=p-a.xyz,u=pa-dot(pa,K)*K,w=ba-dot(ba,K)*K;
+    float s=clamp(dot(u,w)/max(dot(w,w),.001),0.,1.);
+    float t=s*dot(ba,K)-dot(pa,K),pen=.12*a.w+.25*max(t,0.);
+    v=min(v,1.-b.w*smoothstep(0.,.3*a.w,t)*(1.-smoothstep(a.w-pen,a.w+pen,length(u-s*w))));
+    // Plus the ambient part: how much of the sky above the surface the capsule fills.
+    vec3 d=a.xyz+ba*clamp(dot(pa,ba)/max(dot(ba,ba),.001),0.,1.)-p;
+    float l=max(length(d),a.w);
+    o=max(o,b.w*clamp(dot(n,d/l)+.2,0.,1.)/1.2*a.w*a.w/(l*l));
+  }
+  return 1.-.45*max((1.-v)*smoothstep(-.05,.45,dot(n,K)),o);
+}
 void main(){
   local=(position-frame[3].xyz)*mat3(frame[0].xyz,frame[1].xyz,frame[2].xyz)/frame[3].w;
   N=normal;st=uv;M=material;D=detail;
   layer=float(firstLayer+gl_InstanceID)/${shells}.0;
   float loft=max(0.,frame[0].w);
   vec3 p=position+layer*(normal*length(detail.xyz)*(.57+.24*loft)+detail.xyz*(.37+.3*layer));
+  contact=keyShadow(p,normal);
+  world=p;
   screen=(p.xy-512.)/512.;
   p.xy=512.+(p.xy-frame[4].xy)*frame[4].z;
   gl_Position=vec4(((p.x-512.)/512.)*viewScale.x+viewScale.z,((512.-p.y)/512.)*viewScale.y+viewScale.w,-p.z/850.,1.);
@@ -35,6 +60,7 @@ precision highp float;
 uniform vec4 frame[5];
 in vec3 N,local;
 in vec2 st;
+in float contact;
 in vec4 M,D;
 flat in float layer;
 uniform sampler2D coat;
@@ -55,6 +81,16 @@ float shine(vec3 n,vec3 l,float p){return pow(sat(dot(n,normalize(l+V))),p);}
 float kk(vec3 t,vec3 l){
   float a=dot(t,l),b=t.z;
   return pow(sat(sqrt(max(0.,(1.-a*a)*(1.-b*b)))-a*b),25.);
+}
+// Studio light: a wrapped key keeps the terminator soft, the low ambient keeps the form (key to fill about 3:1),
+// and a cool rim on the fill side separates dark coats and items from dark footage.
+float wrapKey(vec3 n){return sat((dot(n,K)+.3)/1.3);}
+vec3 coolRim(vec3 n){return vec3(.11,.14,.2)*sq(1.-abs(n.z))*sat(dot(normalize(n.xy+vec2(.00001,0)),normalize(F.xy)));}
+// Soft shoulder above .8 instead of clipping, then +-0.5 LSB dither against banding in 8-bit gradients.
+vec3 tone(vec3 c){
+  vec3 t=vec3(.8);
+  c=mix(c,t+.2*(1.-exp((t-c)/.2)),step(t,c));
+  return c+(hash(gl_FragCoord.xy)-.5)/255.;
 }
 // Portrait and growth coordinates stay attached to the head even at the nape.
 vec3 toHead(vec3 v){return v*mat3(frame[0].xyz,frame[1].xyz,frame[2].xyz);}
@@ -110,7 +146,7 @@ vec4 lightVeil(){
 }
 
 ${bounce}
-${housePattern}
+${clubPattern}
 void main(){
   vec3 n=normalize(N+vec3(0,0,.00001));
   int id=int(M.w+.5);
@@ -143,14 +179,15 @@ void main(){
       // Break the long coat into larger overlapping locks in head space.
       vec3 locks=p-vec3(.31*sign(p.x)*p.y,.46*p.y,0.)*shag;
       seed=tufts(locks*.102,w);
-      grain=tufts(p*.79+seed*.65,w);
-      fiber=hash(floor(local.xy*1.47)+floor(local.z*1.47)*vec2(11.,31.));
+      // Grain and fibre cells are at least one output pixel (2 units at 512 px) so the shells do not crawl.
+      grain=tufts(p*.4+seed*.65,w);
+      fiber=hash(floor(local.xy*.5)+floor(local.z*.5)*vec2(11.,31.));
     }
     if(body>0.){
       float root=noise(st*.089);
       seed=mix(seed,root,body);
-      grain=mix(grain,noise(st*.72+root*.6),body);
-      fiber=mix(fiber,hash(floor(st*1.47)),body);
+      grain=mix(grain,noise(st*.36+root*.6),body);
+      fiber=mix(fiber,hash(floor(st*.5)),body);
     }
     if(layer>0.){
       float density=.86-layer*.64+.18*plush+.22*(grain-.5)+shag*.32*(seed-.5);
@@ -180,7 +217,7 @@ void main(){
     albedo=mix(sampleColor*mix(1.14,.98,smoothstep(.36,.83,lum)),albedo,dye.a);
     vec3 base=c*(.99+.38*(seed-.5)+.35*(grain-.5));
     albedo=mix(base,albedo,photo);
-    c=albedo*(.59+.41*key+.18*fill)*mix(min(1.14,D.w),D.w,dye.a);
+    c=albedo*(.34+.62*wrapKey(n)+.16*fill)*mix(min(1.14,D.w),D.w,dye.a)+coolRim(n);
     float ruff=smoothstep(465.,542.,st.y)*(1.-smoothstep(610.,674.,st.y));
     ruff+=rootMask()*smoothstep(41.,124.,abs(local.x))*(1.-smoothstep(304.,332.,st.y));
     float gloss=(.031+.062*sheen)*spec+.041*shine(n,K,13.);
@@ -188,7 +225,8 @@ void main(){
     c+=vec3(.86,.89,1.)*(gloss+.017*fill)*(1.-.68*ruff);
     c+=vec3(.97,.87,.8)*silver*(.047+.09*rim)+vec3(.067,.079,.105)*rim;
     float grainGain=1.-.36*plush-.24*sheen;
-    c*=1.02+(.22*(grain-.5)+.11*(fiber-.5))*grainGain+.12*layer+.13*shag*(seed-.5);
+    // Dark roots between the locks, lighter thinning tips.
+    c*=.96+(.22*(grain-.5)+.11*(fiber-.5))*grainGain+.24*layer+.13*shag*(seed-.5)-.08*(1.-layer)*(1.-seed);
   }else if(id==2){
     vec3 ray=refract(-V,n,1./1.376);
     vec2 p=st-D.xy+ray.xy*.19;
@@ -210,9 +248,16 @@ void main(){
     c=mix(vec3(.009,.026,.04),c,smoothstep(.96,1.035,pupil));
     c*=.49+.51*smoothstep(0.,.57,D.w);
     c+=vec3(.13,.185,.25)*pow(sat(1.-length(st+vec2(.02,.58))),2.);
-    vec2 g=st-vec2(.23,-.36)-.23*D.xy;
-    c+=vec3(.78,.86,.96)*(1.-smoothstep(.085,.166,length(g*vec2(1.,.86))))+
-       vec3(.5,.65,.72)*(1.-smoothstep(.025,.07,length(g+vec2(.24,.12))));
+    // Catchlights: the key window (rounded, with a mullion) and the fill reflected by a spherical cornea in the
+    // export frame, so both eyes show the light where it is; the cornea follows the gaze (which carries head yaw and
+    // pitch). The upper lid wipes them and a wet line lights the lower lid.
+    vec3 cn=normalize(mat3(frame[0].xyz,frame[1].xyz,frame[2].xyz)*vec3((st-.4*D.xy)*.8,1.));
+    vec2 kp=cn.xy-normalize(K+V).xy,kq=abs(kp)-vec2(.085,.065);
+    float kd=length(max(kq,0.))+min(max(kq.x,kq.y),0.)-.05,ka=fwidth(kd)+.001;
+    float win=(1.-smoothstep(-ka,ka,kd))*(1.-.45*(1.-smoothstep(0.,.012,min(abs(kp.x),abs(kp.y)))));
+    float fillLight=1.-smoothstep(.03,.07,length(cn.xy-normalize(F+V).xy));
+    c+=(vec3(.85,.9,.97)*win+vec3(.4,.5,.58)*fillLight)*smoothstep(.06,.22,D.w);
+    c+=vec3(.3,.33,.37)*exp(-sq((D.w-.96)*30.));
     c+=vec3(.069,.105,.13)*pow(sat(1.-abs(n.z)),1.8);
     c+=vec3(.24,.31,.39)*shine(n,F,52.)+.22*shine(n,K,36.);
     float edge=pow(1.-sat(n.z),2.);
@@ -244,18 +289,22 @@ void main(){
     float bead=noise(st*vec2(6.,94.));
     c*=.56+.44*sat(dot(n,K));
     c+=(.08+.14*bead)*(shine(n,K,37.)+.51*shine(n,F,45.));
-  }else if(id==12){
+  }else if(id==38){
+    // Teeth: ahead of the id>=30 branch, which they must not reach.
     vec3 enamel=mix(vec3(.54,.30,.25),c,smoothstep(.04,.41,st.y));
     float k=sat(dot(n,K)),f=sat(dot(n,F)),rim=sq(1.-abs(n.z));
     c=enamel*(.55+.37*k+.19*f)+vec3(1.,.98,.94)*(.20*shine(n,K,37.)+.11*shine(n,F,45.))+rim*.06;
   }else if(id==4){
-    alpha=.38*pow(1.-st.y,.64);
+    // Strands are drawn at least a pixel wide; D.x carries the coverage of their modelled width.
+    alpha=.38*pow(1.-st.y,.64)*(D.x>0.?D.x:1.);
   }else if(id==8){
     vec3 root=textureLod(coat,st/1024.,0.).rgb;
     float weight=portrait(n,st.y)*(D.w>27.?rootMask():1.);
+    // Guard hairs are a pixel wide with the coverage of their old random width (.31 to .82 of hairRadius); dark at
+    // the root, lighter in their own colour toward the thinning tip, never a white scratch.
     c=mix(D.rgb,root*.88+vec3(.025,.028,.034),weight)*(.64+.72*M.x)*M.z;
-    c+=vec3(.16,.16,.18)*smoothstep(.88,1.,M.x)*(.8-.45*n.z);
-    alpha=(.65-.34*abs(n.z))*(1.-.8*M.y);
+    c*=.85+.45*M.y;
+    alpha=(.65-.34*abs(n.z))*(1.-.8*M.y)*(.25+.41*fract(M.x*13.7));
   }else if(id==37){
     if(n.z<0.)n=-n;
     float shaft=1.-smoothstep(.008,.065,abs(st.x));
@@ -266,7 +315,7 @@ void main(){
     c=mix(c,vec3(.97,.69,.26),gilt*.74);
     c=mix(c,vec3(1.,.78,.38),shaft*(1.-st.y)*.91);
     c+=.095*shine(n,K,19.);
-  }else if(id>=30){
+  }else if(id>=30&&id<=36){
     if(n.z<0.)n=-n;
     float edge=sq(1.-abs(n.z));
     float grain=hash(floor(st*2.));
@@ -276,12 +325,14 @@ void main(){
       c+=vec3(.02,.03,.054)*smoothstep(150.,190.,abs(st.y));
       vec2 p=st-D.xy;
       float mouse=length((p-vec2(4.,12.))*vec2(.012,.0085));
+      // D.zw: the board's shadow box minus the gaming board's, +512 on w for a board without underglow.
+      float unlit=step(256.,D.w);
       vec2 kb=st-vec2(165.,23.);
-      kb=abs(mat2(.995,.10,-.10,.995)*kb)-vec2(281.,106.);
+      kb=abs(mat2(.995,.10,-.10,.995)*kb)-(vec2(281.,106.)+vec2(D.z,D.w-512.*unlit));
       float keyDist=length(max(kb,vec2(0.)));
       c*=.41+.59*smoothstep(.72,1.19,mouse)*smoothstep(0.,19.,keyDist);
       c+=vec3(.022,.09,.138)*(1.-smoothstep(.8,1.18,mouse));
-      c+=vec3(.065,.046,.16)*(1.-smoothstep(0.,20.,keyDist));
+      c+=(1.-unlit)*vec3(.065,.046,.16)*(1.-smoothstep(0.,20.,keyDist));
     }else if(id==34||id==35){
       c*=.29+.71*step(.36,fract(st.y*(id==34?75.:25.)));
     }else if(id==36){
@@ -298,15 +349,22 @@ ${finishes}
   }else{
     float k=sat(dot(n,K)),f=sat(dot(n,F)),rim=sq(1.-abs(n.z));
     float spec=shine(n,K,22.)+.5*shine(n,F,35.);
-    c=c*(.45+.48*k+.23*f)+vec3(1,.94,.84)*spec*(id==9?.16:.079)+rim*.1;
+    c=c*(.28+.60*wrapKey(n)+.20*f)+vec3(1,.94,.84)*spec*(id==9?.16:.079)+rim*.1+coolRim(n);
     if(id==9)c*=.85+.26*noise(st*52.);
   }
+  if(id!=22&&id!=25&&id!=26)c*=contact;
   if(cue[0].x>0.)c=illuminate(c,n,id,alpha);
+  // The studio has no lamps to grade the colour: the light of lit items is only added to it.
+  else if(itemLit()){float a=alpha;c+=illuminate(vec3(0.),n,id,a);}
   if(id==5&&D.w>0.){
     float mask=D.z>.5?length(vec2((abs(st.x)-.49)*2.,st.y)):length(st);
     alpha=min(alpha,mix(.24,.84,smoothstep(.46,.92,mask)));
+    // Glint (lenses.ts): a soft see-through band at offset D.x, strength D.y, slanted as the window streak above.
+    float sweep=D.y*(1.-smoothstep(.04,.16,abs(dot(st,vec2(.894,.447))-D.x)));
+    c=mix(c,vec3(1.,.97,.9),.8*sweep);
+    alpha=max(alpha,.42*sweep);
   }
-  color=vec4(c,alpha);
+  color=vec4(tone(c),alpha);
 }`
 
 // Build directly into the upload buffer. Never copy the blue backdrop or

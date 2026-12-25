@@ -1,5 +1,31 @@
-// Shared house knit (id 15) and twill (id 24) stripe mask; interpolate before void main().
-export const housePattern = `float houseInk(float phase,float mode,bool tie){
+import { rgb } from './mesh'
+import type { Vec4 } from './types'
+
+// Named materials. An item names one; the id selects its branch of the fragment shader. 39 to 42 are rows of the
+// cloth branch for wood, paper, wax and rubber (38 belongs to the teeth).
+export const materials = {
+  matte: 1, knit: 6, fleece: 12, canvas: 19, silk: 18, velvet: 17, leather: 16, straw: 21, wood: 39, paper: 40,
+  wax: 41, rubber: 42, enamel: 23, metal: 7, brushed: 27, gem: 20, sparkle: 13, feather: 37, glass: 5, prism: 26,
+  hud: 25, glow: 22, led: 32, beam: 29
+} as const
+export type MaterialName = keyof typeof materials
+/** Finishes whose alpha is below one: they belong in the transparent pass (outfit.ts moves item triangles there). */
+export const translucentMaterials: readonly number[] = [materials.glass, materials.prism, materials.hud, materials.beam]
+/** Detail channel of the beam finish's soft glow (shaders.ts, id 29 with D.x > 0): alpha .3 |n.z|^4, so a shell fades
+ * out towards its outline and a flat part fades out edge-on. */
+export const softGlow: Vec4 = [1, 0, 0, 0]
+
+// Two-ink patterns: one period is 8 uv units (8 knit stitches, 8 twill ribs). Modes 1 to 4 are the club stripes.
+export const patterns = { bars: 1, pin: 2, double: 3, hollow: 4, diag: 5, chevron: 6, check: 7, dots: 8, stars: 9, speckle: 10 } as const
+export type PatternName = keyof typeof patterns
+
+/** Material and detail attributes of a vertex: one ink, or two inks in a pattern (cloth, metal and enamel rows). */
+export function paint(name: MaterialName, ink: string, pattern?: { second: string; kind: PatternName }): { mat: Vec4; flow: Vec4 } {
+  return { mat: [...rgb(ink), materials[name]], flow: pattern ? [...rgb(pattern.second), patterns[pattern.kind]] : [0, 0, 0, 0] }
+}
+
+// Shared club knit (id 15) and twill (id 24) stripe mask; interpolate before void main().
+export const clubPattern = `float clubInk(float phase,float mode,bool tie){
   float aa=clamp(.6*fwidth(phase),.009,.085);
   float t=fract(phase);
   float x=abs(t-.5);
@@ -14,6 +40,23 @@ export const housePattern = `float houseInk(float phase,float mode,bool tie){
     d=max(x-.166,.031-x);
   }
   return 1.-smoothstep(-aa,aa,d);
+}
+// Weight of the second ink. Every edge is filtered with fwidth, and below 2.5 px per period the pattern becomes the
+// mean of its two inks, so it turns into a flat mid-tone instead of moire at picker size.
+float wave(float x,float w){float aa=fwidth(x)+.0001;return smoothstep(-aa,aa,w-abs(fract(x)-.5));}
+float twoInk(vec2 p,float mode){
+  vec2 cell=floor(p),f=fract(p)-.5;
+  float aa=length(fwidth(p))+.0001,k,mean;
+  if(mode<4.5){k=clubInk(p.x,mode,false);mean=mode<1.5?.22:mode<2.5?.18:.3;}
+  else if(mode<5.5){k=wave(p.x+p.y,.25);mean=.5;}
+  else if(mode<6.5){k=wave(p.x+abs(fract(p.y)-.5),.25);mean=.5;}
+  else if(mode<7.5){float a=wave(p.x,.25),b=wave(p.y,.25);k=a+b-2.*a*b;mean=.5;}
+  else if(mode<8.5){k=1.-smoothstep(.27-aa,.27+aa,length(f));mean=.23;}
+  else if(mode<9.5){
+    vec2 q=abs(f-.2*(vec2(hash(cell),hash(cell+7.))-.5));
+    k=step(hash(cell+3.),.4)*(1.-smoothstep(.3-aa,.3+aa,sqrt(q.x)+sqrt(q.y)));mean=.03;
+  }else{p*=3.;k=step(.72,hash(floor(p)))*(1.-smoothstep(.3-aa,.3+aa,length(fract(p)-.5)));mean=.07;}
+  return mix(k,mean,smoothstep(.3,.42,aa));
 }
 `
 
@@ -35,7 +78,8 @@ export const finishes = `  }else if(id==5){
     c*=.83+.3*st.y;
     if(visor)c+=vec3(.01,.19,.21)*(.5+.5*cos(st.y*112.));
     c+=vec3(.76,.92,1.)*(glint+.55*edge)+vec3(.23,.39,.41)*bevel;
-    float baseAlpha=custom?D.w:(dark?.915:visor?.23:.067);
+    // Clear lenses keep a visible tint (at least .18) so glasses read as glass, not as wire outlines.
+    float baseAlpha=custom?D.w:(dark?.915:visor?.23:.2);
     alpha=sat(baseAlpha+.74*edge+.63*glint+.17*bevel);
   }else if(id==25||id==26){
     float fresnel=pow(1.-abs(n.z),4.);
@@ -63,13 +107,14 @@ export const finishes = `  }else if(id==5){
       c=mix(c,vec3(1.,.67,.16),warm);
       alpha=sat(.17+.55*fresnel+.53*window+.78*(ink+warm)+.16*exp(-.65*sight));
     }
-  }else if(id==6||id==7||id==27||(id>=12&&id<=24)){
+  }else if(id==6||id==7||id==27||(id>=12&&id<=24)||(id>=39&&id<=42)){
     if(n.z<0.)n=-n;
     float grain=noise(st*3.1),sheen=.04,gloss=24.,fuzz=.04;
+    if(D.w>.5&&id!=14&&id!=15&&id!=22&&id!=24)c=mix(M.rgb,D.rgb,twoInk(st/8.,D.w));
     if(id==15||id==24){
       bool tie=id==24;
       float phase=tie?st.y-.34*st.x:st.x/15.;
-      c=mix(M.rgb,D.rgb,houseInk(phase,D.w,tie));
+      c=mix(M.rgb,D.rgb,clubInk(phase,D.w,tie));
     }
     if(id==6||id==14||id==15){
       // Slanted yarn pairs, the two halves of a stockinette stitch.
@@ -115,6 +160,19 @@ export const finishes = `  }else if(id==5){
       sheen=.09;
     }else if(id==23){
       sheen=.35;gloss=56.;
+    }else if(id==39){
+      // Wood: soft grain along the length (v).
+      float ring=noise(st*vec2(2.,26.)+2.*noise(st*vec2(.7,5.)));
+      c*=.8+.32*ring+.1*(grain-.5);
+      n=normalize(n+.1*vec3(ring-.5,0.,0.));
+      sheen=.1;gloss=16.;
+    }else if(id==40){
+      c*=.96+.07*(grain-.5);
+      sheen=.02;fuzz=.05;
+    }else if(id==41){
+      sheen=.2;gloss=9.;fuzz=.1;
+    }else if(id==42){
+      sheen=.1;gloss=28.;
     }
     if(id==7||id==27){
       float pits=noise(st*vec2(135.,71.));
@@ -140,8 +198,11 @@ export const finishes = `  }else if(id==5){
     }else if(id==22){
       c+=vec3(.29,.33,.35)*(sq(n.z)+shine(n,K,18.));
     }else{
-      c*=.45+.53*key+.23*fill;
+      c=c*(.28+.60*wrapKey(n)+.20*fill)+coolRim(n);
       c+=vec3(1.,.94,.84)*sheen*(shine(n,K,gloss)+.53*shine(n,F,gloss*1.5));
       c+=fuzz*rim*(.41+.59*c);
+      // Paper warms in the shade; wax glows at its rim.
+      if(id==40)c+=vec3(.03,.015,-.01)*(1.-key);
+      if(id==41)c+=.35*M.rgb*vec3(1.,.8,.6)*rim;
     }
 `

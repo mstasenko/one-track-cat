@@ -1,14 +1,24 @@
+import { avatarItem } from '@shared/avatar-items'
+import { COMPANION_REST, SOLO_DRONE_FRACTION, softLimit } from './fit'
 import { max, min, smooth } from './mesh'
-import type { AvatarHat, AvatarSettings } from '@shared/avatar-types'
+import { reactionMotions } from './motion-reactions'
+import { sampleMotions } from './motions'
+import type { AvatarPet, AvatarSettings } from '@shared/avatar-types'
 import type { AvatarPose, Vec3 } from './types'
 
 export const DRONE_MIN_FLYBY_SPAN_SECONDS = 20
 export const DRONE_MIN_SPAN_SECONDS = 600
+/** A search drone's catch (companions.ts searchlight): it locks on, flashes red twice and lets go. */
+export const DRONE_CATCH_SECONDS = 2.86
 export const DRONE_MAX_TRACK_YAW_DEG = 27
 export const DRONE_MAX_TRACK_PITCH_DEG = 12
-const DRONE_ANCHOR: Vec3 = [910, 175, 64]
+// Where floatingFrame (fit.ts) rests the attached companion: a roam must leave from and return to this point.
+const DRONE_ANCHOR: Vec3 = COMPANION_REST
 const CAT_FACE_CENTER: Vec3 = [512, 392, 53]
 const ROAM_GUARD_SECONDS = 6
+// How far a loop carries the companion right of its rest. floatingFrame (fit.ts) holds the frame bound; this keeps the
+// loop's second lobe from pressing against it.
+const FLYBY_RIGHT_ROOM = 16
 
 export interface DroneBox {
   x: number
@@ -90,8 +100,9 @@ function mulberry32(seed: number): () => number {
   }
 }
 
-export function isDroneCompanion(hat: AvatarHat): boolean {
-  return hat === 'stray-b12' || hat === 'stray-sentinel' || hat === 'wizard-snitch'
+/** A pet that flies or floats takes the long screen roam; a grounded one keeps only the head flybys. */
+export function roamsScreen(pet: AvatarPet): boolean {
+  return pet !== 'none' && avatarItem(pet)?.grounded !== true
 }
 
 export function droneHomeScreenPoint(box: DroneBox = DEFAULT_DRONE_BOX): { x: number; y: number } {
@@ -119,13 +130,14 @@ function pickRoamTarget(rng: () => number, homeX: number, homeY: number): [numbe
   return [bestX, bestY]
 }
 
-/** Once-per-video full-screen roam schedule for videos >= 600 s. */
+/** Once-per-video full-screen roam schedule of a roaming companion (roamsScreen) on spans >= 600 s. */
 export function scheduleScreenRoam(
   spanDuration: number,
   droneSeed: number | undefined,
+  pet: AvatarPet,
   box: DroneBox = DEFAULT_DRONE_BOX
 ): ScreenRoamSchedule | null {
-  if (droneSeed === undefined || !Number.isFinite(droneSeed)) return null
+  if (!roamsScreen(pet) || droneSeed === undefined || !Number.isFinite(droneSeed)) return null
   if (!Number.isFinite(spanDuration) || spanDuration < DRONE_MIN_SPAN_SECONDS) return null
   const rng = mulberry32((droneSeed ^ 0x9e3779b9) >>> 0)
   const duration = 9.0 + rng() * 2.5
@@ -138,15 +150,32 @@ export function scheduleScreenRoam(
   return { start, duration, homeX: home.x, homeY: home.y, targetX, targetY, arcLift, hoverDuration: 2.5 }
 }
 
+const SCHEDULE_CACHE_LIMIT = 16
+const flybyCache = new Map<string, readonly HeadFlybySchedule[]>()
+const catchCache = new Map<string, readonly number[]>()
+
+function rememberCached<T>(cache: Map<string, T>, key: string, value: T): T {
+  cache.set(key, value)
+  if (cache.size > SCHEDULE_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  return value
+}
+
 /** Frequent random head flybys across any avatar span >= 20 s, skipping ±6 s around screen roam. */
 export function scheduleHeadFlybys(
   spanDuration: number,
-  droneSeed: number | undefined
+  droneSeed: number | undefined,
+  pet: AvatarPet
 ): HeadFlybySchedule[] {
   if (droneSeed === undefined || !Number.isFinite(droneSeed)) return []
   if (!Number.isFinite(spanDuration) || spanDuration < DRONE_MIN_FLYBY_SPAN_SECONDS) return []
+  const cacheKey = `${spanDuration}|${droneSeed}|${pet}`
+  const cached = flybyCache.get(cacheKey)
+  if (cached) return cached as HeadFlybySchedule[]
   const rng = mulberry32(droneSeed >>> 0)
-  const roam = scheduleScreenRoam(spanDuration, droneSeed)
+  const roam = scheduleScreenRoam(spanDuration, droneSeed, pet)
   const list: HeadFlybySchedule[] = []
   let t = 10 + rng() * 15
   while (t < spanDuration - 10) {
@@ -155,7 +184,9 @@ export function scheduleHeadFlybys(
     const arc: HeadFlybyArc = rng() < 0.55 ? 'left-sweep' : 'loop'
     const tracksCat = rng() < 0.70
     const sweepX = -(420 + rng() * 200)
-    const arcLift = 65 + rng() * 65
+    // At most 110 units up: from the untilted rest (COMPANION_REST y 220) a lift past 68 meets floatingFrame's soft top
+    // bound, which rounds the peak off short of y 136.
+    const arcLift = 65 + rng() * 45
     const arcDepth = 120 + rng() * 130
     const bankDir = rng() < 0.5 ? -1 : 1
     const overlapsRoam = roam !== null &&
@@ -166,7 +197,58 @@ export function scheduleHeadFlybys(
     }
     t += duration + 25 + rng() * 30
   }
-  return list
+  return rememberCached(flybyCache, cacheKey, Object.freeze(list)) as HeadFlybySchedule[]
+}
+
+const searchDrones = new Set<string>(['neon-patrol-drone', 'neon-helper-drone'])
+// The cat answers the red light as it answers a camera flash: its pupils narrow and it squints, 0.73 s in, once the
+// light has turned red. Lids merge by the larger closure (motions.ts), so a blink the performance draws still wins.
+const glare = reactionMotions.find((row) => row.id === 'flash-pupils')
+
+/** The window's starts left by every flight's span grown by its guard and, before it, a whole catch. */
+function catchInWindow(i: number, flights: readonly (readonly [number, number, number])[], seed: number, span: number): number | undefined {
+  let free: [number, number][] = [[90 + 180 * i, 150 + 180 * i]]
+  for (const [start, end, guard] of flights) {
+    const [a, b] = [start - guard - DRONE_CATCH_SECONDS, end + guard]
+    free = free.flatMap(([lo, hi]): [number, number][] => [[lo, min(hi, a)], [max(lo, b), hi]]).filter(([lo, hi]) => hi > lo)
+  }
+  let x = mulberry32((seed ^ 0x51ca7e21 ^ Math.imul(i, 0x9e3779b1)) >>> 0)() * free.reduce((sum, [lo, hi]) => sum + hi - lo, 0)
+  for (const [lo, hi] of free) {
+    if (x < hi - lo) return lo + x + DRONE_CATCH_SECONDS <= span ? lo + x : undefined
+    x -= hi - lo
+  }
+  return undefined
+}
+
+/**
+ * Starts of a search drone's rare catches: one in each window [90 + 180 i, 150 + 180 i), so 120 to 240 s apart and never
+ * in a video's first 90 s, clear of every flyby (1 s guard) and the roam (6 s). Each window draws from a stream of its
+ * own, so the flights keep their times.
+ */
+export function scheduleDroneCatches(spanDuration: number, droneSeed: number | undefined, pet: AvatarPet): number[] {
+  if (!searchDrones.has(pet) || droneSeed === undefined || !Number.isFinite(droneSeed)) return []
+  if (!Number.isFinite(spanDuration) || spanDuration <= 0) return []
+  const cacheKey = `${spanDuration}|${droneSeed}|${pet}`
+  const cached = catchCache.get(cacheKey)
+  if (cached) return cached as number[]
+  const roam = scheduleScreenRoam(spanDuration, droneSeed, pet)
+  const flights = scheduleHeadFlybys(spanDuration, droneSeed, pet).map((f): [number, number, number] => [f.start, f.start + f.duration, 1])
+  if (roam) flights.push([roam.start, roam.start + roam.duration, ROAM_GUARD_SECONDS])
+  const out: number[] = []
+  for (let i = 0; 90 + 180 * i < spanDuration; i += 1) {
+    const start = catchInWindow(i, flights, droneSeed, spanDuration)
+    if (start !== undefined) out.push(start)
+  }
+  return rememberCached(catchCache, cacheKey, Object.freeze(out)) as number[]
+}
+
+/** The catch running at `time` on the pose (droneCatch), with the cat's squint against the red light. */
+function applyDroneCatch(pose: Partial<AvatarPose>, settings: AvatarSettings, time: number, spanDuration: number): Partial<AvatarPose> {
+  const start = scheduleDroneCatches(spanDuration, settings.droneSeed, settings.pet)
+    .find((s) => time > s && time < s + DRONE_CATCH_SECONDS)
+  if (start === undefined) return pose
+  const next = { ...pose, droneCatch: time - start }
+  return glare ? sampleMotions(next, time, [{ row: glare, time: start + 0.73, end: start + 0.73 + glare.duration, side: 1 }]) : next
 }
 
 function trackingTerms(
@@ -196,18 +278,28 @@ function trackingTerms(
   }
 }
 
+/**
+ * A roam coordinate kept half a sprite (margin) inside both screen edges, so an arc that leaves near an edge eases in
+ * over half a margin instead of flying off screen. A bound gives way to the home point, where the attached companion
+ * hands over, so the roam still starts and ends exactly there.
+ */
+function onScreen(value: number, home: number, margin: number): number {
+  const knee = margin / 2
+  return softLimit(softLimit(value, min(margin, home - knee), knee), max(1 - margin, home + knee), -knee)
+}
+
 /** Evaluate active full-screen roam position, scale, banking, and screen-space cat tracking. */
 export function evaluateScreenRoam(
   time: number,
   spanDuration: number,
   droneSeed: number | undefined,
-  hat: AvatarHat,
+  pet: AvatarPet,
   box: DroneBox = DEFAULT_DRONE_BOX,
   coverMouth = 0,
   exclaim = 0
 ): ScreenRoamSample | null {
-  if (!isDroneCompanion(hat) || !Number.isFinite(time)) return null
-  const roam = scheduleScreenRoam(spanDuration, droneSeed, box)
+  if (!Number.isFinite(time)) return null
+  const roam = scheduleScreenRoam(spanDuration, droneSeed, pet, box)
   if (!roam) return null
   const p = (time - roam.start) / roam.duration
   if (p <= 0 || p >= 1) return null
@@ -229,7 +321,9 @@ export function evaluateScreenRoam(
   if (p < outEnd) {
     u = smooth(0, outEnd, p)
     arcOffset = roam.arcLift * Math.sin(Math.PI * u)
-    vx = dx / Math.max(0.05, outEnd)
+    // The eased speed (derivative of smooth) falls to 0 at both leg ends, so the bank meets the hover level.
+    const s = p / outEnd
+    vx = dx / Math.max(0.05, outEnd) * 6 * s * (1 - s)
   } else if (p <= retStart) {
     const hp = (p - outEnd) / Math.max(0.01, retStart - outEnd)
     u = 1
@@ -239,12 +333,15 @@ export function evaluateScreenRoam(
     const rp = smooth(retStart, 1, p)
     u = 1 - rp
     arcOffset = -roam.arcLift * 0.65 * Math.sin(Math.PI * rp)
-    vx = -dx / Math.max(0.05, 1 - retStart)
+    const s = (p - retStart) / (1 - retStart)
+    vx = -dx / Math.max(0.05, 1 - retStart) * 6 * s * (1 - s)
   }
 
-  const x = roam.homeX + dx * u + px * arcOffset + hoverBobX
-  const y = roam.homeY + dy * u + py * arcOffset + hoverBobY
   const scale = 1 + 0.14 * Math.sin(Math.PI * p)
+  // The sprite is SOLO_DRONE_FRACTION of the overlay high and square on screen, as the overlay is placed.
+  const half = 0.5 * SOLO_DRONE_FRACTION * scale
+  const x = onScreen(roam.homeX + dx * u + px * arcOffset + hoverBobX, roam.homeX, half * box.width)
+  const y = onScreen(roam.homeY + dy * u + py * arcOffset + hoverBobY, roam.homeY, half * box.height)
   const bank: Vec3 = [
     clamp(vx * 0.14, -0.26, 0.26) * Math.sin(Math.PI * p),
     0.08 * Math.sin(Math.PI * 2 * p),
@@ -261,13 +358,13 @@ export function evaluateDroneEvent(
   time: number,
   spanDuration: number,
   droneSeed: number | undefined,
-  hat: AvatarHat,
+  pet: AvatarPet,
   coverMouth = 0,
   exclaim = 0,
   box?: DroneBox
 ): DroneEventSample | null {
-  if (!isDroneCompanion(hat) || !Number.isFinite(time)) return null
-  const roamSample = evaluateScreenRoam(time, spanDuration, droneSeed, hat, box, coverMouth, exclaim)
+  if (pet === 'none' || !Number.isFinite(time)) return null
+  const roamSample = evaluateScreenRoam(time, spanDuration, droneSeed, pet, box, coverMouth, exclaim)
   if (roamSample) {
     return {
       kind: 'roam',
@@ -285,19 +382,23 @@ export function evaluateDroneEvent(
       earR: roamSample.earR
     }
   }
-  const flybys = scheduleHeadFlybys(spanDuration, droneSeed)
+  const flybys = scheduleHeadFlybys(spanDuration, droneSeed, pet)
   const plan = flybys.find((item) => time > item.start && time < item.start + item.duration)
   if (!plan) return null
   const p = (time - plan.start) / plan.duration
   const env = smooth(0, 0.18, p) * (1 - smooth(0.82, 1, p))
   const sweep = Math.sin(Math.PI * p)
+  // The loop swings out towards the head and back past its rest, which sits near the right edge of the frame: that
+  // second lobe is softly limited to FLYBY_RIGHT_ROOM (softLimit keeps the speed continuous) instead of meeting the bound.
+  const loopX = plan.sweepX * 0.72 * Math.sin(Math.PI * 2 * p) * env
   const ox = plan.arc === 'left-sweep'
     ? plan.sweepX * (0.5 - 0.5 * Math.cos(Math.PI * 2 * p)) * env
-    : plan.sweepX * 0.72 * Math.sin(Math.PI * 2 * p) * env
+    : softLimit(loopX, FLYBY_RIGHT_ROOM, -FLYBY_RIGHT_ROOM)
   const oy = plan.arc === 'left-sweep'
     ? (-plan.arcLift * Math.sin(Math.PI * Math.min(1, p * 1.15)) - 18 * Math.sin(Math.PI * 2 * p)) * env
     : (-plan.arcLift * (0.65 - 0.35 * Math.cos(Math.PI * 2 * p))) * env
-  const oz = plan.arcDepth * sweep * env
+  // Across the head the companion comes up to 120 units nearer, so it passes in front of the ears, not through them.
+  const oz = plan.arcDepth * sweep * env + 120 * smooth(0, 60, -ox)
   const bank: Vec3 = [
     0.22 * plan.bankDir * Math.cos(Math.PI * 2 * p) * env,
     -0.09 * sweep * env,
@@ -317,17 +418,21 @@ export function applyDroneEvent(
   spanDuration = 0,
   box?: DroneBox
 ): Partial<AvatarPose> {
-  const event = evaluateDroneEvent(time, spanDuration, settings.droneSeed, settings.hat, pose.coverMouth ?? 0, pose.exclaim ?? 0, box)
-  if (!event) return pose
+  const event = evaluateDroneEvent(time, spanDuration, settings.droneSeed, settings.pet, pose.coverMouth ?? 0, pose.exclaim ?? 0, box)
+  // Catches keep clear of every flight, so only a drone at rest can be on one.
+  if (!event) return applyDroneCatch(pose, settings, time, spanDuration)
+  // A roaming companion's light leaves the cat over the first and last tenth of the flight, with no step at either end.
   const next: Partial<AvatarPose> = event.detached
-    ? { ...pose, droneDetached: true }
+    ? { ...pose, droneDetached: true, droneLight: 1 - smooth(0, 0.1, event.progress) + smooth(0.9, 1, event.progress) }
     : { ...pose, droneOffset: event.offset, droneBank: event.bank }
   if (!event.tracksCat || (event.gazeX === 0 && event.gazeY === 0 && event.yaw === 0)) return next
   next.gazeX = clamp((pose.gazeX ?? 0) + event.gazeX, -0.85, 0.85)
   next.gazeY = clamp((pose.gazeY ?? 0) + event.gazeY, -0.65, 0.65)
   const baseYaw = pose.yaw ?? 0
   if (Math.abs(baseYaw) <= DRONE_MAX_TRACK_YAW_DEG) {
-    next.yaw = clamp(baseYaw + event.yaw, -DRONE_MAX_TRACK_YAW_DEG, DRONE_MAX_TRACK_YAW_DEG)
+    // Fade the tracking turn out towards the limit, beyond which the head keeps its own yaw, so it never snaps there.
+    const room = 1 - smooth(16, DRONE_MAX_TRACK_YAW_DEG, Math.abs(baseYaw))
+    next.yaw = clamp(baseYaw + event.yaw * room, -DRONE_MAX_TRACK_YAW_DEG, DRONE_MAX_TRACK_YAW_DEG)
   }
   next.pitch = clamp((pose.pitch ?? 0) + event.pitch, -25, 25)
   next.roll = clamp((pose.roll ?? 0) + event.roll, -25, 25)

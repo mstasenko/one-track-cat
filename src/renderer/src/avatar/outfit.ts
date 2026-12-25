@@ -1,17 +1,41 @@
-import { angelHalo, angelLightWings, angelWings, demonCollar, demonHorns, demonWings } from './celestial'
-import { seasonalHat, scarf, bat } from './seasonal'
-import { smartGlasses } from './cyber'
-import { drawNewEyewear } from './eyewear'
-import { b12Drone, goldenSnitch, sentinelDrone } from './companions'
-import { isDroneCompanion } from './drone-event'
-import { strayDefluxor, strayHarness } from './stray-pack'
-import { momoHat, outsiderBandana, paperBag } from './stray'
-import { beanieHouse, houseBeanie, houses, houseScarf, houseTie, ravenclawDiadem, scarfHouse, tieHouse } from './hogwarts'
-import { dye, gold, brass, thread, sparkle, pom, seam, cushion } from './tailoring'
-import { cos, sin, abs, max, tau, PI, profile, smooth, mix, add, elem, type Mesh } from './mesh'
-import type { AvatarPose, BodyTransform, SurfaceFn, Transform3, Vec2, Vec3, Vec4 } from './types'
+import { celestialItems } from './celestial'
+import { seasonalItems, bat } from './seasonal'
+import { cyberItems } from './cyber'
+import { eyewearItems } from './eyewear'
+import { companionItems } from './companions'
+import { translucentMaterials } from './finishes'
+import { hatFrame, knotFrame, neckFit } from './fit'
+import { harnessPackItems } from './harness-pack'
+import { alleyWearItems } from './alley-wear'
+import { clubItems } from './wizard-club'
+import { alleyItems } from './alley'
+import { schoolItems } from './school'
+import { circletItems } from './circlets'
+import { lensItems } from './lenses'
+import { charmItems } from './charms'
+import { packItems } from './packs'
+import { sidekickItems } from './sidekicks'
+import { capItems } from './caps'
+import { turnedHats } from './hats'
+import { coneItems } from './cones'
+import { perchItems } from './perches'
+import { skullcapItems } from './skullcaps'
+import { spectacleItems } from './spectacles'
+import { goggleItems } from './goggles'
+import { pendantItems } from './pendants'
+import { neckclothItems } from './neckcloth'
+import { critterItems } from './critters'
+import { wigItems } from './wigs'
+import { topperItems } from './toppers'
+import { noseItems } from './noses'
+import { ruffItems } from './ruffs'
+import { palettes } from './palettes'
+import { dye, gold, brass, thread, sparkle, pom, seam, cushion, twinkle, lightOf } from './tailoring'
+import { cos, sin, abs, max, tau, PI, profile, smooth, mix, bell, add, blend4, elem, type Mesh } from './mesh'
+import type { AvatarItemId } from '@shared/avatar-items'
+import type { AvatarPose, BodyTransform, ItemContext, ItemDraw, ItemDrawers, SurfaceFn, Transform3, Vec2, Vec3, Vec4 } from './types'
 
-const ink = dye('#231d26', 23)
+const ink = dye('#393345', 'enamel')
 const ruby = dye('#ae1131', 18)
 const red = dye('#e61f39', 18)
 const wool = dye('#17787c', 6)
@@ -45,7 +69,7 @@ function lensPoint(s: number, a: number, r: number, bounce: number, sun: boolean
 
 function glassesSide(
   m: Mesh, s: number, head: Transform3, bounce: number,
-  sun: boolean, star: boolean, wizard: boolean, frame: Vec4, glassColor: Vec4, glass: boolean
+  sun: boolean, star: boolean, wizard: boolean, frame: Vec4, inner: Vec4 | undefined, glassColor: Vec4, glass: boolean
 ): void {
   const lens = (a: number, r = 1): Vec3 => lensPoint(s, a, r, bounce, sun, star, wizard)
   if (glass) {
@@ -57,9 +81,10 @@ function glassesSide(
     return
   }
   m.tube((u) => head(lens(tau * u)), sun ? 7 : star ? 5.8 : wizard ? 4.1 : 3.9, frame, star ? 80 : 64)
-  if (wizard || sun) m.tube((u) => head(add(lens(tau * u, 0.967), [0, 0, 3])), 1.05, sun ? brass : gold, 64, 5)
+  if (inner) m.tube((u) => head(add(lens(tau * u, 0.967), [0, 0, 3])), 1.05, inner, 64, 5)
   const [x, y, z] = lens(star ? tau / 5 : -0.11)
-  const temple = (u: number): Vec3 => head([x + s * (181 - abs(x)) * sin(u * PI / 2) - 7 * u ** 8, y - 38 * u + 10 * u ** 4, z - u * 196])
+  // Temples end under the cheek fur (x <= 150), never as loose wires beside the head.
+  const temple = (u: number): Vec3 => head([x + s * (150 - abs(x)) * sin(u * PI / 2) - 7 * u ** 8, y - 38 * u + 10 * u ** 4, z - u * 196])
   m.tube(temple, sun ? 6 : 3.7, frame, 23)
   cushion(m, head, [x, y, z], [9, 7, 6], frame, 0.37, 6)
   m.oval([x, y, z + 6], [3.4, 3.4, 2], gold, head, 6)
@@ -69,20 +94,43 @@ function glassesSide(
   }
 }
 
-function glasses(m: Mesh, q: AvatarPose, head: Transform3, surface: SurfaceFn, glass: boolean): void {
-  if (q.glasses === 'cyber-hud') {
-    smartGlasses(m, q, head, glass)
-    return
+interface LensStyle {
+  sun?: boolean
+  star?: boolean
+  wizard?: boolean
+  /** Rim and inner-ring materials and lens tint, when they differ from the shape's own. */
+  frame?: Vec4
+  inner?: Vec4
+  tint?: string
+}
+
+function starGlitter(c: ItemContext, bounce: number): void {
+  const x = 155 * sin(2 * tau * c.q.time / 10)
+  const white = dye('#fffae3', 'glow')
+  // The same sweep drives the flashes on both rims and the light moving across the brow.
+  // The two inside tips meet on the bridge and share one glint.
+  twinkle(c.m, c.head, [0, 344 + bounce, 240], 20 * bell(x / 32), white)
+  for (const s of [-1, 1]) {
+    for (let i = 0; i < 10; i += 1) {
+      if (i === 8) continue
+      const p = lensPoint(s, tau * i / 10, 1, bounce, false, true, false)
+      const flash = bell((p[0] - x) / 32)
+      twinkle(c.m, c.head, add(p, [0, 0, 7]), (i % 2 ? 12 : 21) * flash, white)
+    }
   }
-  if (drawNewEyewear(m, q, head, glass)) return
+  c.light(c.head, [x, 342 + bounce, 236 - 0.0015 * x * x], 32, white, 0.51 + 0.14 * (x / 155) ** 2)
+}
+
+function roundGlasses(c: ItemContext, style: LensStyle): void {
+  const { m, q, head, surface, glass } = c
+  const { sun = false, star = false, wizard = false } = style
   const bounce = q.bounce * 3
-  const sun = q.glasses === 'shades'
-  const star = q.glasses === 'star'
-  const wizard = q.glasses === 'wizard-round'
-  const frame = sun ? ink : wizard ? brass : gold
-  const glassColor = dye(sun ? '#0b142e' : '#7099a6', 5)
-  for (const s of [-1, 1]) glassesSide(m, s, head, bounce, sun, star, wizard, frame, glassColor, glass)
+  const frame = style.frame ?? (sun ? ink : wizard ? brass : gold)
+  const inner = style.inner ?? (sun ? brass : wizard ? gold : undefined)
+  const glassColor = dye(style.tint ?? (sun ? '#0b142e' : '#7099a6'), 5)
+  for (const s of [-1, 1]) glassesSide(m, s, head, bounce, sun, star, wizard, frame, inner, glassColor, glass)
   if (glass) return
+  if (star) starGlitter(c, bounce)
   m.tube((u) => head([(u - 0.5) * (star ? 72 : wizard ? 55 : 48), 364 - 12 * sin(PI * u) + bounce, (star ? 228 : 222) + 4 * sin(PI * u)]), 4, frame)
   if (wizard) {
     // A tapered bronze inlay follows the rise of the brow.
@@ -91,7 +139,7 @@ function glasses(m: Mesh, q: AvatarPose, head: Transform3, surface: SurfaceFn, g
     for (let i = 0; i < 3; i += 1) {
       const [x, y] = elem(bolt, i, zero)
       const [X, Y] = elem(bolt, i + 1, zero)
-      m.tube((t) => surface(mix(x, X, t), mix(y, Y, t), 4), (t) => (i === 2 ? 4.3 - 3.6 * t : i === 0 ? 2 + 2 * t : 3.6), dye('#e39850', 7), 8, 7)
+      m.tube((t) => surface(mix(x, X, t), mix(y, Y, t), 4), (t) => (i === 2 ? 4.3 - 3.6 * t : i === 0 ? 2 + 2 * t : 3.6), dye('#c57532', 'metal'), 8, 7)
     }
   }
 }
@@ -170,18 +218,21 @@ function coronet(m: Mesh, hat: Transform3): void {
 }
 
 function tie(m: Mesh, knot: Transform3, q: AvatarPose): void {
+  const stripe = dye('#fa5661', 'silk')
   const blade = (x: number, v: number): Vec3 => {
     const w = 14 + v * 17 - 31 * smooth(0.82, 1, v)
     return knot([x * w + q.roll * 0.75 * v, 11 + 105 * v, 12 + 7 * (1 - x * x) + 19 * v + 3 * sin(v * 7)])
   }
   m.grid(26, 38, (u, v) => m.point(blade(2 * u - 1, v), [u * 10, v * 21],
-    Math.floor(v * 9 + u * 0.86) % 3 ? ruby : red))
+    Math.floor(v * 9 + u * 0.86) % 3 ? ruby : stripe))
   for (const s of [-1, 1]) m.tube((v) => blade(s, v), 1.8, ruby, 24, 6)
   const windsor: Transform3 = ([x, y, z]) => knot([x * (1 - 0.014 * y), y, z + 19])
   cushion(m, windsor, [0, 0, 2], [22, 22, 14], ruby, 0.39)
 }
 
-function bow(m: Mesh, knot: Transform3, festive: boolean): void {
+function bow(m: Mesh, knot: Transform3, festive?: ItemContext): void {
+  const theta = festive ? tau * festive.q.time / 10 : 0
+  const glint = dye('#fffaca', 'glow')
   for (const s of [-1, 1]) {
     const shape = (u: number, v: number): Vec3 => {
       const a = tau * u
@@ -189,101 +240,149 @@ function bow(m: Mesh, knot: Transform3, festive: boolean): void {
       const x = 10 + 72 * v
       const y = (15 + 26 * v) * sin(a) * k
       const fold = (4 * sin(5 * a + v) + 2 * cos(3 * a)) * (1 - v)
-      return knot([s * x, y - 4 * v, ((11 + 8 * v) * cos(a) + fold) * k - 12 * v])
+      return [s * x, y - 4 * v, ((11 + 8 * v) * cos(a) + fold) * k - 12 * v]
     }
-    m.grid(44, 28, (u, v) => m.point(shape(u, v), [u * 12, v * 10], festive ? sparkle : red), s > 0)
-    m.tube((u) => shape(u, 0.85), 1.65, festive ? gold : ruby, 32, 6)
-    for (const a of [-0.104, 0.104]) m.tube((t) => shape(a + 0.017 * sin(t * PI), t * 0.8), (t) => 1.7 * (1 - t), festive ? gold : ruby, 16, 5)
+    m.grid(44, 28, (u, v) => m.point(knot(shape(u, v)), [u * 12, v * 10], festive ? sparkle : red), s > 0)
+    m.tube((u) => knot(shape(u, 0.85)), 1.65, festive ? gold : ruby, 32, 6)
+    for (const a of [-0.104, 0.104]) m.tube((t) => knot(shape(a + 0.017 * sin(t * PI), t * 0.8)), (t) => 1.7 * (1 - t), festive ? gold : ruby, 16, 5)
+    if (festive) {
+      for (let i = 0; i < 6; i += 1) {
+        const p = shape(0.14 * sin(i * 2.4), 0.28 + 0.11 * i)
+        const flash = (0.5 + 0.5 * cos(4 * theta + s * (i * 2.4 + 1))) ** 8
+        twinkle(m, knot, add(p, [0, 0, 6]), 16 * flash, glint)
+      }
+    }
+  }
+  if (festive) {
+    const k = (0.5 + 0.5 * cos(4 * theta)) ** 4
+    twinkle(m, knot, [0, -6, 27], 19 * k, glint)
+    festive.light(knot, [0, -9, 27], 50, glint, 0.23 + 0.13 * k)
   }
   cushion(m, knot, [0, 0, 9], [19, 23, 16], festive ? gold : ruby, 0.54)
   for (const x of [-13, 13]) m.tube((u) => knot([x, 22 * sin(tau * u), 9 + 16 * cos(tau * u)]), 1.5, festive ? thread : red, 24, 6)
 }
 
-const floatingHatHandlers: Partial<Record<AvatarPose['hat'], (m: Mesh, q: AvatarPose, body: BodyTransform) => void>> = {
-  'stray-b12': b12Drone,
-  'wizard-snitch': goldenSnitch
+// Classic neckwear hangs from a collar band; the scarf has its own neck rows.
+function collared(c: ItemContext, collar: Vec4, knotted: (m: Mesh, knot: Transform3) => void): void {
+  // The band follows the neck surface at the old ring's height (the bow knot stays on it) instead of a hoop.
+  const { W } = neckFit(c.q, c.head, c.body)
+  c.m.tube((u) => W(tau * u, 562 + 19 * cos(tau * u), 9), 11, collar, 64)
+  knotted(c.m, knotFrame(c))
 }
 
-const wornHatHandlers: Partial<Record<AvatarPose['hat'], (m: Mesh, hat: Transform3, surface: SurfaceFn) => void>> = {
-  'demon-horns': demonHorns,
-  'stray-paperbag': (m, hat) => paperBag(m, hat),
-  'stray-momo-hat': (m, hat) => momoHat(m, hat),
-  'wizard-diadem': ravenclawDiadem,
-  beanie: (m, hat) => casual(m, hat, true),
-  cap: (m, hat) => casual(m, hat, false),
-  crown: (m, hat) => coronet(m, hat)
+function tubeRims(c: ItemContext): void {
+  const pulse = 0.5 + 0.5 * cos(tau * c.q.time * 0.2)
+  const frame = blend4(dye('#159caf', 'glow'), dye(palettes.N1[3], 'glow'), pulse)
+  roundGlasses(c, { frame, inner: dye(palettes.N1[4], 'glow'), tint: '#21153a' })
+  if (!c.glass) c.light(c.head, [0, 352 + 3 * c.q.bounce, 226], 50, frame, 0.4 + 0.14 * pulse)
 }
 
-function dispatchHat(m: Mesh, q: AvatarPose, hat: Transform3, body: BodyTransform, surface: SurfaceFn): void {
-  const floating = floatingHatHandlers[q.hat]
-  if (floating) {
-    if (!(q.droneDetached && isDroneCompanion(q.hat))) floating(m, q, body)
-    return
+const classicItems = {
+  beanie: { draw: (c) => { casual(c.m, hatFrame(c), true) } },
+  cap: { draw: (c) => { casual(c.m, hatFrame(c), false) } },
+  crown: { draw: (c) => { coronet(c.m, hatFrame(c)) } },
+  round: { glass: true, draw: (c) => { roundGlasses(c, {}) } },
+  shades: { glass: true, draw: (c) => { roundGlasses(c, { sun: true }) } },
+  star: { glass: true, draw: (c) => { roundGlasses(c, { star: true }) } },
+  'wizard-round': { glass: true, draw: (c) => { roundGlasses(c, { wizard: true }) } },
+  'neon-tube-rims': { glass: true, draw: tubeRims },
+  bowtie: { draw: (c) => { collared(c, dye('#81112b', 18), (m, knot) => { bow(m, knot) }) } },
+  'gold-bowtie': { draw: (c) => { collared(c, dye('#242448', 'velvet'), (m, knot) => { bow(m, knot, c) }) } },
+  'bat-bowtie': { draw: (c) => { collared(c, dye('#523b71', 17), (m, knot) => { bat(m, knot, c.q.time, lightOf(c)) }) } },
+  tie: { draw: (c) => { collared(c, dye('#81112b', 18), (m, knot) => { tie(m, knot, c.q) }) } }
+} satisfies ItemDrawers
+
+// Typed as a full record: a catalogue id without a drawing function fails the type check.
+const itemDrawers: Record<AvatarItemId, ItemDraw> = {
+  ...classicItems, ...seasonalItems, ...celestialItems, ...companionItems, ...alleyWearItems, ...harnessPackItems,
+  ...cyberItems, ...eyewearItems, ...clubItems, ...alleyItems, ...schoolItems, ...circletItems, ...lensItems,
+  ...charmItems, ...packItems, ...sidekickItems, ...capItems, ...turnedHats, ...coneItems, ...perchItems, ...skullcapItems, ...spectacleItems, ...goggleItems, ...pendantItems, ...neckclothItems, ...critterItems,
+  ...wigItems, ...topperItems, ...noseItems, ...ruffItems
+}
+
+type Worn = Omit<ItemContext, 'light'>
+
+/** Light slots of Mesh.lights (four, as the shader's itemLights): one light per worn slot. */
+const lightSlot = { hat: 0, glasses: 1, neckwear: 2, pet: 3 } as const
+
+/**
+ * How much nearer a pet is drawn while a hat is worn. Brims, bobbles and wigs reach past the ears and the pet's rest
+ * beside them (the Straw Hat's brim cut the Paper Plane's tail at rest, the Santa Hat's bobble took it in on flybys).
+ * Only the pet's depth moves: the view is orthographic, so it keeps its picture and its place on screen, and its light
+ * stays where it was, so the cat is lit as without the hat. Without a hat the pet is drawn as before.
+ */
+export const PET_HAT_DEPTH = 200
+
+function drawItem(c: Worn, id: AvatarItemId | 'none', slot: number, detached = false): void {
+  if (id === 'none') return
+  const item = itemDrawers[id]
+  if (c.glass && !item.glass) return
+  const { m, q } = c
+  const { n, count } = m
+  // A detached pet is drawn by its own roaming overlay instead. Only its light stays while it fades on the way out and
+  // back (droneLight): the opaque pass draws it, keeps the light (cast there) and drops the geometry.
+  if (detached && (c.glass || (q.droneLight ?? 0) <= 0)) return
+  item.draw({ ...c, light: (xf, p, radius, color, power) => { m.castLight(slot, xf, p, radius, color, power) } })
+  if (detached) {
+    m.n = n
+    m.count = count
+    m.lights[8 * slot + 7] = (m.lights[8 * slot + 7] ?? 0) * (q.droneLight ?? 0)
+  } else if (!c.glass) deferTranslucent(m, count)
+}
+
+const translucent = new Set(translucentMaterials)
+
+/**
+ * The opaque pass draws without blending and writes depth, so a glass, prism, HUD or beam triangle there would write
+ * its own alpha and hide the eyes and fur behind it. Items may emit such parts in either pass: the ones from the
+ * opaque pass move to `m.deferred` (their vertices stay put) and endTranslucent() appends them after the glass items.
+ */
+function deferTranslucent(m: Mesh, from: number): void {
+  const I = m.indices
+  let out = from
+  for (let k = from; k < m.count; k += 3) {
+    const a = I[k] ?? 0
+    const b = I[k + 1] ?? 0
+    const d = I[k + 2] ?? 0
+    if (translucent.has(m.vertices[a * 16 + 11] ?? 0)) m.deferred.push(a, b, d)
+    else { I[out] = a; I[out + 1] = b; I[out + 2] = d; out += 3 }
   }
-  const bHouse = beanieHouse[q.hat]
-  if (bHouse) { houseBeanie(m, hat, houses[bHouse]); return }
-  const worn = wornHatHandlers[q.hat]
-  if (worn) { worn(m, hat, surface); return }
-  seasonalHat(m, q, hat)
+  m.count = out
 }
 
-const packHandlers: Partial<Record<AvatarPose['neckwear'], (m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform) => void>> = {
-  'angel-wings': angelWings,
-  'demon-wings': demonWings,
-  'demon-collar': demonCollar,
-  'demon-wings-collar': (m, q, head, body) => {
-    demonWings(m, q, head, body)
-    demonCollar(m, q, head, body)
-  },
-  'stray-harness': strayHarness,
-  'stray-defluxor': strayDefluxor,
-  'stray-outsider-scarf': outsiderBandana
+function endTranslucent(m: Mesh): void {
+  m.indices.set(m.deferred, m.count)
+  m.count += m.deferred.length
+  m.deferred.length = 0
 }
 
-function neckwear(m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform, bounce: number): void {
-  if (q.neckwear === 'none') return
-  const pack = packHandlers[q.neckwear]
-  if (pack) { pack(m, q, head, body); return }
-  const sHouse = scarfHouse[q.neckwear]
-  if (sHouse) { houseScarf(m, q, head, body, houses[sHouse]); return }
-  const tHouse = tieHouse[q.neckwear]
-  if (tHouse) { houseTie(m, q, head, body, houses[tHouse]); return }
-  const knot: Transform3 = ([x, y, z]) => body([x + q.follow * 0.66, y + 586 - bounce + x * q.roll * 0.004, z + 174 + abs(q.bounce) * 3])
-  if (q.neckwear === 'scarf') { scarf(m, knot, body); return }
-  const festive = q.neckwear === 'gold-bowtie'
-  const wings = q.neckwear === 'bat-bowtie'
-  const collar = festive ? gold : wings ? dye('#523b71', 17) : dye('#81112b', 18)
-  m.tube((u) => body([190 * sin(tau * u), 562 + 19 * cos(tau * u), 171 * cos(tau * u) - 23]), 11, collar, 64)
-  if (wings) bat(m, knot)
-  else if (q.neckwear === 'bowtie' || festive) bow(m, knot, festive)
-  else tie(m, knot, q)
-}
-
+/** The pet alone, centred in its own frame, for the roaming overlay. */
 export function sculptSoloDrone(m: Mesh, q: AvatarPose): Mesh {
   m.frame = new Float32Array([
     1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
     512, 512, 40, 1, 512, 512, 1, 0
   ])
   const idBody: BodyTransform = (p) => [p[0], p[1], p[2]]
-  if (q.hat === 'stray-sentinel') sentinelDrone(m, q, idBody, false)
-  else if (q.hat === 'stray-b12') b12Drone(m, q, idBody)
-  else if (q.hat === 'wizard-snitch') goldenSnitch(m, q, idBody)
+  // Pets draw in the body frame only; head and surface are never read.
+  const c: Worn = { m, q, head: idBody, body: idBody, surface: (x, y, dz = 0) => [x, y, dz], glass: false }
+  drawItem(c, q.pet, lightSlot.pet)
   m.fur = 0
   m.opaque = m.count
-  if (q.hat === 'stray-sentinel') sentinelDrone(m, q, idBody, true)
+  drawItem({ ...c, glass: true }, q.pet, lightSlot.pet)
+  endTranslucent(m)
+  // No cat in this frame to light.
+  m.lights = new Float32Array(m.lights.length)
   return m
 }
 
 export function outfit(m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform, surface: SurfaceFn, glass: boolean): void {
-  const bounce = q.bounce * 3
-  if (q.glasses !== 'none') glasses(m, q, head, surface, glass)
-  if (q.hat === 'stray-sentinel') {
-    if (!q.droneDetached) sentinelDrone(m, q, body, glass)
-  } else if (q.hat === 'angel-halo') angelHalo(m, q, head, glass)
-  else if (!glass) {
-    const hat: Transform3 = ([x, y, z]) => head([x + q.roll * 0.25, y - bounce * (290 - y) * 0.004, z])
-    dispatchHat(m, q, hat, body, surface)
-  }
-  if (q.neckwear === 'angel-light-wings') angelLightWings(m, q, body, glass)
-  else if (!glass) neckwear(m, q, head, body, bounce)
+  const c: Worn = { m, q, head, body, surface, glass }
+  drawItem(c, q.glasses, lightSlot.glasses)
+  drawItem(c, q.hat, lightSlot.hat)
+  // Right after the hat: a look whose pet was its hat before pets had their own slot draws the same mesh as then.
+  const pet = m.n
+  drawItem(c, q.pet, lightSlot.pet, q.droneDetached)
+  if (q.hat !== 'none') for (let i = pet; i < m.n; i += 1) m.vertices[i * 16 + 2] = (m.vertices[i * 16 + 2] ?? 0) + PET_HAT_DEPTH
+  drawItem(c, q.neckwear, lightSlot.neckwear)
+  if (glass) endTranslucent(m)
 }

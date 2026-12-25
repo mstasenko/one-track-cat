@@ -1,7 +1,7 @@
 import { abs, add, cos, max, mix, norm, PI, rad, rgb, scale, sin, smooth, sub, tau, type Mesh } from './mesh'
-import { neckFit, packFrame, patchFrame } from './fit'
-import { dye, effectiveSegs, gold } from './tailoring'
-import type { AvatarPose, BodyTransform, Transform3, Vec2, Vec3, Vec4 } from './types'
+import { hatFrame, neckFit, packFrame, patchFrame, wingFlap } from './fit'
+import { dye, effectiveSegs, gold, lightOf, type ItemLight } from './tailoring'
+import type { AvatarPose, BodyTransform, ItemDrawers, Transform3, Vec2, Vec3, Vec4 } from './types'
 
 const ivory = rgb('#fffaf1')
 const honey = rgb('#e6b867')
@@ -18,7 +18,7 @@ function tint(a: Vec3, b: Vec3, k: number, id: number): Vec4 {
   return [mix(a[0], b[0], k), mix(a[1], b[1], k), mix(a[2], b[2], k), id]
 }
 
-export function angelHalo(m: Mesh, q: AvatarPose, head: Transform3, transparent: boolean): void {
+export function angelHalo(m: Mesh, q: AvatarPose, head: Transform3, transparent: boolean, light?: ItemLight): void {
   // Follow the ear plane in head coordinates, allowing for the tallest exposed
   // pinna and the extra lift at profile. The core and its glow bob together.
   const y = 81 - 19 * smooth(0, 45, abs(q.yaw)) - 22 * q.hype + 5 * sin(q.time * tau * 0.4)
@@ -37,13 +37,15 @@ export function angelHalo(m: Mesh, q: AvatarPose, head: Transform3, transparent:
   const cy = point(0, 0, 0)[1]
   const extent = Math.hypot(point(0, 126, 0)[1] - cy, point(PI / 2, 126, 0)[1] - cy)
   m.frame[18] = 512 / (512 + max(0, extent + 30 - cy))
-  m.tube((u) => point(tau * u, 126, 0), 7.6, dye('#ffa512', 22), n, 12)
+  const amber = dye('#ffa512', 22)
+  light?.(head, [0, y, 0], 134, amber, 0.38 + 0.08 * sin(q.time * tau * 0.4))
+  m.tube((u) => point(tau * u, 126, 0), 7.6, amber, n, 12)
   m.tube((u) => point(tau * u, 126, -0.5), 7.5, dye('#ffd23a', 22), n, 10)
   m.tube((u) => point(tau * u, 114, 1.8), 2.5, gold, n, 7)
   m.tube((u) => point(tau * u, 132, -4), 2.5, dye('#fff3c2', 22), n, 6)
 }
 
-export function demonHorns(m: Mesh, hat: Transform3): void {
+export function demonHorns(m: Mesh, hat: Transform3, time: number, light?: ItemLight): void {
   for (const s of [-1, 1]) {
     // Sweep up in front of the fitted pinna, turning back only well above its root.
     const center = (v: number): Vec3 => [
@@ -52,7 +54,8 @@ export function demonHorns(m: Mesh, hat: Transform3): void {
       106 + 15 * sin(PI * v) - 60 * v ** 3
     ]
     let p: Vec3, across: Vec3, deep: Vec3
-    m.grid(effectiveSegs(m, 28, 10), effectiveSegs(m, 96, 42), (u, v, i) => {
+    const around = effectiveSegs(m, 28, 10)
+    const point = (u: number, v: number, i: number, lift = 0, ember?: Vec4): void => {
       if (!i) {
         p = center(v)
         const [dx, dy, dz] = norm(sub(center(v + 0.001), center(v - 0.001)))
@@ -62,22 +65,34 @@ export function demonHorns(m: Mesh, hat: Transform3): void {
       const a = tau * u
       const band = (0.5 + 0.5 * cos(PI * 23 * v + 0.65 * sin(a))) ** 3
       const radius = smooth(0, 0.065, v) * (1 - v ** 1.32) * (35 - 7 * v + 3.6 * band + 0.64 * cos(13 * a))
-      const rim = add(scale(across, radius * cos(a)), scale(deep, radius * sin(a)))
+      const rim = add(scale(across, (radius + lift) * cos(a)), scale(deep, (radius + lift) * sin(a)))
       const red = smooth(0.1, 1, v) * (0.69 + 0.22 * band) + 0.09 * band
-      m.point(hat(add(p, rim)), [u, v], tint(onyx, scarlet, red, 23))
-    })
+      m.point(hat(add(p, rim)), [u, v], ember ?? tint(onyx, scarlet, red, 23))
+    }
+    m.grid(around, effectiveSegs(m, 96, 42), (u, v, i) => point(u, v, i))
+    // Three glowing inlays follow alternate grooves (odd multiples of 1/23), flaring in turn up the horn.
+    for (let j = 0; j < 3; j += 1) {
+      const heat = (0.5 + 0.5 * cos(tau * (time * 0.5 - j / 3))) ** 2
+      const ember = tint(garnet, honey, heat, 22)
+      // Both horns pulse together. Cast between them in time with the groove nearest the brow.
+      if (s < 0 && j === 0) light?.(hat, [0, 218, 115], 96, ember, 1.1)
+      m.grid(around, 2, (u, v, i) => point(u, (5 + 4 * j + 0.8 * (v - 0.5)) / 23, i, 1 + sin(PI * v), ember))
+    }
   }
 }
 
 // The roots stay fixed on the shoulder blades. Outer joints move in depth
 // as well as height, lagging the shoulder beat progressively toward the tips.
+// wingFlap (motion rows) raises and spreads the tips on top of the idle beat, or droops them when negative.
 function wingFrame(q: AvatarPose, body: BodyTransform, side: number): Transform3 {
   const dorsal = packFrame(body)
   const phase = q.time * tau * 0.4
+  const flap = wingFlap(q)
   return ([x, y, z]) => {
     const t = smooth(132, 463, x)
     const lift = sin(phase - 1.1 * t) + 0.32 * q.breath
-    return dorsal([side * (x + 8 * t * lift), y - 535 - 21 * t * lift, 116 + z - 90 * t + 42 * t * cos(phase - t)])
+    const beat = t * t * flap
+    return dorsal([side * (x + 8 * t * lift + 24 * beat), y - 535 - 21 * t * lift - 60 * beat, 116 + z - 90 * t + 42 * t * cos(phase - t)])
   }
 }
 
@@ -136,7 +151,7 @@ export function angelWings(m: Mesh, q: AvatarPose, _head: Transform3, body: Body
 
 // Cubic controls, tip, nominal half-width and lift at profile. Spread the far
 // plumes above and below the muzzle as the head turns across the fan.
-// Multi-thickness Diablo v2-style fan: 4 bold thick hero rays interwoven with
+// Multi-thickness ray fan: 4 bold thick hero rays interwoven with
 // medium plumes and finer glowing accent wisps sweeping wide outside the square box.
 const lightCurves = [
   [336, 286, 405, 86, 610, -68, 136, 0],   // Hero thick upper arch ray
@@ -205,7 +220,11 @@ export function angelLightWings(m: Mesh, q: AvatarPose, body: BodyTransform, gla
     const near = smooth(0, 80, -side * q.yaw)
     const far = smooth(12, 75, side * q.yaw)
     const spread = 133 * far - 31 * near - 38 * smooth(5, 22, abs(q.follow))
-    const xf: Transform3 = ([x, y, z]) => dorsal([side * (x + spread * smooth(225, 465, x)), y - 535, z])
+    const flap = wingFlap(q)
+    const xf: Transform3 = ([x, y, z]) => {
+      const tip = smooth(225, 465, x)
+      return dorsal([side * (x + (spread + 24 * flap) * tip), y - 535 - 60 * flap * tip * tip, z])
+    }
     lightCurves.forEach((curve, i) => {
       const root = lightRoot((i + 0.5) / lightCurves.length, near)
       lightStream(m, xf, root, curve, far, phase, i * 1.27 + side * 1.11, glass)
@@ -251,7 +270,7 @@ export function demonWings(m: Mesh, q: AvatarPose, _head: Transform3, body: Body
   for (const s of [-1, 1]) batFan(m, wingFrame(q, body, s), q.time * tau * 0.4)
 }
 
-export function demonCollar(m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform): void {
+export function demonCollar(m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform, light?: ItemLight): void {
   const { W, D } = neckFit(q, head, body)
   const band = (a: number, h: number, z: number): Vec3 =>
     W(a, 590 + 26 * cos(a) + D * smooth(0.42, 1, cos(a)) + h, 7 + 6 * cos(a) ** 2 + z)
@@ -270,6 +289,7 @@ export function demonCollar(m: Mesh, q: AvatarPose, head: Transform3, body: Body
       for (const [r, z, mat] of [[33, 3, talon], [27, 8, steel], [21, 12, fire]] as const) {
         m.oval([0, 4, z], [r, r * 1.24, 9], mat, xf, 14)
       }
+      light?.(xf, [0, 4, 19], 41, fire, 0.92 + 0.26 * sin(q.time * tau * 0.4))
       m.oval([0, 4, 19], [14, 18, 9], dye('#c40628', 20), xf, 6)
       m.oval([-5, -2, 27], [4, 5, 1], dye('#ffb596', 22), xf, 5)
     } else {
@@ -278,3 +298,18 @@ export function demonCollar(m: Mesh, q: AvatarPose, head: Transform3, body: Body
     }
   }
 }
+
+export const celestialItems = {
+  'angel-halo': { glass: true, draw: (c) => { angelHalo(c.m, c.q, c.head, c.glass, lightOf(c)) } },
+  'demon-horns': { draw: (c) => { demonHorns(c.m, hatFrame(c), c.q.time, lightOf(c)) } },
+  'angel-wings': { draw: (c) => { angelWings(c.m, c.q, c.head, c.body) } },
+  'angel-light-wings': { glass: true, draw: (c) => { angelLightWings(c.m, c.q, c.body, c.glass) } },
+  'demon-wings': { draw: (c) => { demonWings(c.m, c.q, c.head, c.body) } },
+  'demon-collar': { draw: (c) => { demonCollar(c.m, c.q, c.head, c.body, lightOf(c)) } },
+  'demon-wings-collar': {
+    draw: (c) => {
+      demonWings(c.m, c.q, c.head, c.body)
+      demonCollar(c.m, c.q, c.head, c.body, lightOf(c))
+    }
+  }
+} satisfies ItemDrawers

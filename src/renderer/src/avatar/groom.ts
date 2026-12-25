@@ -1,4 +1,4 @@
-import type { Mesh } from './mesh'
+import { hairRadius, type Mesh } from './mesh'
 import type { CatCoat } from './types'
 
 // Deterministic tapered guard hairs grow from the animated mesh. Barycentric
@@ -14,6 +14,7 @@ export function comb(
   let seed = 73453
   let saved = seed
   let range = 0
+  const root = new Float64Array(16)
   const random = (): number => (((seed = (Math.imul(seed, 1664525) + 1013904223) | 0)) >>> 0) / 4294967296
   for (let i = 0; i < m.fur; i += 6) {
     // Extra palm and neck rows must not reshuffle guard hairs on the face.
@@ -28,7 +29,9 @@ export function comb(
     const u = random()
     const v = random() * (1 - u)
     const w = 1 - u - v
-    const sample = (k: number): number => u * (a[A + k] ?? 0) + v * (a[B + k] ?? 0) + w * (a[C + k] ?? 0)
+    // The root's vertex record: every channel blended alike, in one loop (16 inlined calls overran V8's inlining budget).
+    for (let c = 0; c < 16; c += 1) root[c] = u * (a[A + c] ?? 0) + v * (a[B + c] ?? 0) + w * (a[C + c] ?? 0)
+    const sample = (k: number): number => root[k] ?? 0
     const nz = sample(5)
     const h = sample(12)
     const j = sample(13)
@@ -37,14 +40,15 @@ export function comb(
     const reach = random()
     const curl = (random() - 0.5) * scatter
     const shine = random()
-    const width = 0.31 + random() * 0.51
+    random() // was the hair width, now coverage in the shader (from shine); kept so the hairs stay where they were
     if (l < 2 || nz < -0.36 || shine < 1 - density * (nz > 0.42 ? 0.64 : 1)) continue
     // Correlate neighbouring guard hairs by root UV, independent of camera
     // and draw order. A short double coat has a tighter length distribution.
     const U = sample(6)
     const V = sample(7)
-    const lock = shag * Math.sin(0.31 * U + 0.13 * V + 1.7 * Math.sin(V * 0.09))
-    const length = 1.065 + (0.83 - 0.4 * velvet) * (reach - 0.5) + 0.18 * lock
+    // An unshaggy coat skips the sines: ±0 locks leave length and twist exactly as they are.
+    const lock = shag ? shag * Math.sin(0.31 * U + 0.13 * V + 1.7 * Math.sin(V * 0.09)) : 0
+    const length = 0.88 * (1.065 + (0.83 - 0.4 * velvet) * (reach - 0.5) + 0.18 * lock)
     const twist = curl + 0.23 * lock
     const nx = sample(3)
     const ny = sample(4)
@@ -55,7 +59,7 @@ export function comb(
     const dx = (h - twist * j) * length + l * nx * tip
     const dy = (j + twist * h) * length + l * ny * tip
     const dz = k * length + l * nz * tip
-    const f = width * (1 + 0.34 * shag) / (Math.hypot(dx, dy) + 0.001)
+    const f = hairRadius * (1 + 0.34 * shag) / (Math.hypot(dx, dy) + 0.001)
     const X = dy * f
     const Y = -dx * f
     // All three corners carry the same root UV, shade and pigment.

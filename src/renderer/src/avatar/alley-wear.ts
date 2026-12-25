@@ -1,14 +1,14 @@
-import { abs, cos, max, mix, PI, sin, smooth, tau, type Mesh } from './mesh'
-import { neckFit, patchFrame } from './fit'
-import { collectibleOrder, drawPin, outsiderGlyph } from './insignia'
-import { dye, emitTri, ruledRibbon, seam } from './tailoring'
-import type { AvatarPose, BodyTransform, Transform3, Vec3 } from './types'
+import { abs, cos, max, mix, PI, samplePath3, sin, smooth, sub, tau, type Mesh } from './mesh'
+import { hangingP, hatFrame, neckFit, patchFrame } from './fit'
+import { collectibleOrder, drawPin, dotRingGlyph } from './insignia'
+import { dye, emitTri, flatDisc, ruledRibbon, seam } from './tailoring'
+import type { AvatarPose, BodyTransform, ItemDrawers, Transform3, Vec3, Vec4 } from './types'
 
-const kraft = dye('#c4965c', 19)
-const kraftInner = dye('#855432', 19)
-const kraftCrease = dye('#956337', 19)
-const kraftHi = dye('#e6c18a', 19)
-const kraftChip = dye('#d4a064', 19)
+const kraft = dye('#c4965c', 'paper')
+const kraftInner = dye('#855432', 'paper')
+const kraftCrease = dye('#956337', 'paper')
+const kraftHi = dye('#e6c18a', 'paper')
+const kraftChip = dye('#d4a064', 'paper')
 
 const tornLipOffsets: readonly number[] = [
   0, -2, 1, -4, 1, -5, -11, -7, -13, -4, 0, -3, 1, -2, 0
@@ -63,7 +63,7 @@ export function paperBag(m: Mesh, hat: Transform3): void {
       return hat([-9 + 70 * f, 112 + 6 * f + dy, mix(z0, z1, v)])
     }, (u, v) => [u * 6, v * 4], mat, true)
   }
-  m.tube((t) => hat([mix(-68, -12, t), mix(139, 194, t), 126]), (t) => 0.75 * (1 - 0.85 * t), kraftCrease, 8, 4)
+  m.tube((t) => hat([mix(-68, -12, t), mix(139, 194, t), 126]), (t) => 3 * (1 - 0.8 * t), kraftCrease, 8, 4)
   m.oval([61, 120, 123], [8, 7, 3], kraftChip, hat, 4)
 }
 
@@ -119,23 +119,20 @@ function clipConeTriangle(tri: readonly [ClipVert, ClipVert, ClipVert]): ClipVer
   })
 }
 
-const strawBase = dye('#c99c53', 21)
-const strawEdge = dye('#8e602f', 21)
-const seatDark = dye('#77502c', 19)
-const strawLight = dye('#edcd8d', 19)
-const strawDark = dye('#997039', 19)
-const momoGreen = dye('#357c63', 19)
-const momoSalmon = dye('#ed8268', 18)
-const cordBrown = dye('#654328', 19)
-const slideBrass = dye('#c08e48', 7)
+const strawBase = dye('#c99c53', 'straw')
+const strawEdge = dye('#936234', 'straw')
+const seatDark = dye('#77502c', 'canvas')
+const bindingGreen = dye('#306959', 'canvas')
+const cordBrown = dye('#805235', 'leather')
+const slideBrass = dye('#c08e48', 'metal')
 
 function coneVert(u: number, r: number): ClipVert {
   const a = u * tau
   return { x: 256 * r * sin(a), y: 93 + 125 * r + 3 * r * r * sin(5 * a), z: 35 + 203 * r * cos(a), u, r }
 }
 
-function emitClippedCone(m: Mesh, hat: Transform3, cols: number, rows: number): void {
-  const emitSub = (poly: readonly ClipVert[]): void => {
+function emitClippedCone(m: Mesh, hat: Transform3, cols: number): void {
+  const emitSub = (poly: readonly ClipVert[], mat: Vec4): void => {
     const v0 = poly[0]
     if (!v0) return
     const p0 = hat([v0.x, v0.y, v0.z])
@@ -143,14 +140,16 @@ function emitClippedCone(m: Mesh, hat: Transform3, cols: number, rows: number): 
       const v1 = poly[k]
       const v2 = poly[k + 1]
       if (!v1 || !v2) continue
-      const rMid = (v0.r + v1.r + v2.r) / 3
-      const mat = rMid > 0.9 ? strawEdge : strawBase
       emitTri(m, p0, hat([v1.x, v1.y, v1.z]), hat([v2.x, v2.y, v2.z]), [v0.u, v0.r], [v1.u, v1.r], [v2.u, v2.r], mat)
     }
   }
-  for (let j = 0; j < rows; j += 1) {
-    const r0 = j / rows
-    const r1 = (j + 1) / rows
+  // Build each course to a shared radius before clipping so both edges follow the weave into the ear slots.
+  const pale = dye('#e0ba75', 'straw')
+  let r0 = 0
+  for (const [r1, mat] of [
+    [0.25, strawBase], [0.3, strawEdge], [0.51, strawBase], [0.56, pale],
+    [0.76, strawBase], [0.81, pale], [0.92, strawBase], [1, strawEdge]
+  ] as const) {
     for (let i = 0; i < cols; i += 1) {
       const u0 = i / cols
       const u1 = (i + 1) / cols
@@ -158,17 +157,17 @@ function emitClippedCone(m: Mesh, hat: Transform3, cols: number, rows: number): 
       const b = coneVert(u1, r0)
       const c = coneVert(u1, r1)
       const d = coneVert(u0, r1)
-      for (const poly of clipConeTriangle([a, b, c])) emitSub(poly)
-      for (const poly of clipConeTriangle([a, c, d])) emitSub(poly)
+      for (const poly of clipConeTriangle([a, b, c])) emitSub(poly, mat)
+      for (const poly of clipConeTriangle([a, c, d])) emitSub(poly, mat)
     }
+    r0 = r1
   }
 }
 
-/** Momo's conical straw hat with real ear cut-outs, green binding, salmon feather, Outsider triangle, and raised chin cords. */
-export function momoHat(m: Mesh, hat: Transform3): void {
+/** Conical straw hat with ear slots, a bound rim and a sewn-on repair. */
+export function strawHat(m: Mesh, hat: Transform3): void {
   const cols = max(24, Math.ceil(80 * Math.min(1, m.detail)))
-  const rows = max(5, Math.ceil(12 * Math.min(1, m.detail)))
-  emitClippedCone(m, hat, cols, rows)
+  emitClippedCone(m, hat, cols)
   // Internal fabric head seat bearing the hat on the crown.
   const seatRings: readonly (readonly [number, number, number, number])[] = [
     [38, 46, 113, 35], [57, 69, 184, 27], [67, 81, 244, 16]
@@ -182,44 +181,31 @@ export function momoHat(m: Mesh, hat: Transform3): void {
     const a = u * tau
     m.point(hat([mix(r0[0], r1[0], k) * sin(a), mix(r0[2], r1[2], k), mix(r0[3], r1[3], k) + mix(r0[1], r1[1], k) * cos(a)]), [u, v], seatDark)
   })
-  // Decorative straw concentric strips.
-  const stripRadii: readonly number[] = [0.24, 0.41, 0.58, 0.75, 0.91]
-  stripRadii.forEach((r, idx) => {
-    const mat = idx % 2 === 0 ? strawLight : strawDark
-    m.tube((u) => {
-      const a = mix(-0.36 * PI, 0.36 * PI, u)
-      return hat([256 * r * sin(a), 93 + 125 * r + 3 * r * r * sin(5 * a) - 0.8, 35 + 203 * r * cos(a)])
-    }, 1.4, mat, 22, 4)
-  })
-  // Green bound front rim and coral/salmon curved feather stitch.
   m.tube((u) => {
-    const v = coneVert(mix(-0.22, 0.22, u), 1)
+    const v = coneVert(mix(-0.215, 0.215, u), 1)
     return hat([v.x, v.y, v.z])
-  }, 3, momoGreen, 28, 5)
-  m.tube((u) => {
-    const a = mix(0.35, 0.53, u)
-    const r = mix(0.76, 0.97, u)
-    return hat([256 * r * sin(a), 93 + 125 * r + 3 * r * r * sin(5 * a) - 2.2, 35 + 203 * r * cos(a)])
-  }, (u) => 2.8 * sin(PI * u) + 0.5, momoSalmon, 10, 4)
-  // Blue triangular backing on the front + cyan Outsider glyph.
-  const triXf: Transform3 = ([x, y, z]) => hat([x, 191 + y, 208 + 0.6 * y + z])
-  emitTri(m, triXf([-13, 7, 0]), triXf([0, -13, 0]), triXf([13, 7, 0]), [0, 1], [0.5, 0], [1, 1], dye('#145385', 19))
-  outsiderGlyph(m, triXf, 7, dye('#80f4f3', 22), 1.4)
+  }, 5, bindingGreen, 56, 6)
+
+  // Lay the patch and its coral stitches on the slope, clear of the lower binding.
+  const patch: Transform3 = ([x, y, z]) => {
+    const v = coneVert(x / (256 * tau), 0.73 + y / 125)
+    return hat([v.x, v.y - 1.8 - z, v.z])
+  }
+  ruledRibbon(m, 8, 3, (u, v) => patch([(2 * u - 1) * 48 * v, mix(-32, 19, v), 0]),
+    (u, v) => [u * 8, v * 8], dye('#20516c', 'canvas'))
+  dotRingGlyph(m, patch, 25, dye('#b6eee3', 'silk'), 1.4)
+  for (const y of [-4, 6, 16]) {
+    m.tube((t) => patch([0.94 * (32 + y) + mix(-13, 13, t), y - 3 * t, 1]), 3.3, dye('#e47d52', 'silk'), 6, 5)
+  }
   // Split raised chin cords clear of whisker pads with brass slide toggles.
   for (const s of [-1, 1]) {
+    const tie = coneVert(0.176 * s, 1)
+    const start: Vec3 = [tie.x, tie.y, tie.z]
     const pts: readonly Vec3[] = [
-      [217 * s, 201, 81], [221 * s, 301, 51], [211 * s, 382, 40], [220 * s, 430, 2]
+      start, [221 * s, 301, 51], [211 * s, 382, 40], [220 * s, 430, 2]
     ]
-    m.tube((t) => {
-      const pos = t * 3
-      const i = Math.min(2, Math.floor(pos))
-      const fallback: Vec3 = [217 * s, 201, 81]
-      const a = pts[i] ?? fallback
-      const b = pts[i + 1] ?? a
-      const k = pos - i
-      return hat([mix(a[0], b[0], k), mix(a[1], b[1], k), mix(a[2], b[2], k)])
-    }, 2.4, cordBrown, 12, 4)
-    m.oval([220 * s, 430, 2], [6, 6, 6], slideBrass, hat, 5)
+    m.tube((t) => hat(samplePath3(pts, t, start)), 4.2, cordBrown, 12, 6)
+    m.oval([220 * s, 430, 2], [8, 11, 8], slideBrass, hat, 8)
   }
 }
 
@@ -228,8 +214,8 @@ const bandanaRust = dye('#91432d', 19)
 const bandanaTrim = dye('#b48a57', 16)
 const bandanaStitch = dye('#dac198', 19)
 
-/** Outsider bandana with petrol face, rust underfold, stitched bib, central glowing sign, and 6 pins. */
-export function outsiderBandana(m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform): void {
+/** Pinned bandana with petrol face, rust underfold, stitched bib, central enamel badge and six pins. */
+export function pinBandana(m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform): void {
   const { J, W, P, Y, band } = neckFit(q, head, body)
   m.grid(96, 14, (u, f) => {
     const a = tau * (u - 0.5)
@@ -237,9 +223,11 @@ export function outsiderBandana(m: Mesh, q: AvatarPose, head: Transform3, body: 
   })
   m.tube((u) => band(tau * (u - 0.5), 0, false), 2, bandanaRust, 64, 4)
   m.tube((u) => band(tau * (u - 0.5), 1, false), 2, bandanaRust, 64, 4)
+  // The bib's point hangs from the wrap and swings with clothSway.
+  const H = hangingP(q, P, 0, J, 717 - J)
   const bib = (u: number, t: number): Vec3 => {
     const x = 2 * u - 1
-    return P(x * (158 - 151 * t), J + (717 - J) * t, 36 + 3 * cos(9 * x))
+    return H(x * (158 - 151 * t), J + (717 - J) * t, 36 + 3 * cos(9 * x))
   }
   m.grid(22, 24, (u, t) => m.point(bib(u, t), [u * 14, t * 14], bandanaPetrol))
   for (const edge of [0, 1]) {
@@ -258,8 +246,8 @@ export function outsiderBandana(m: Mesh, q: AvatarPose, head: Transform3, body: 
   const mountOnBand = (angle: number, draw: (xf: Transform3) => void): void => {
     const y = Y(angle, 0.47, false)
     const c = W(angle, y, 47)
-    const tx: Vec3 = [W(angle + 0.01, y, 47)[0] - W(angle - 0.01, y, 47)[0], W(angle + 0.01, y, 47)[1] - W(angle - 0.01, y, 47)[1], W(angle + 0.01, y, 47)[2] - W(angle - 0.01, y, 47)[2]]
-    const ty: Vec3 = [W(angle, y + 1, 47)[0] - W(angle, y - 1, 47)[0], W(angle, y + 1, 47)[1] - W(angle, y - 1, 47)[1], W(angle, y + 1, 47)[2] - W(angle, y - 1, 47)[2]]
+    const tx = sub(W(angle + 0.01, y, 47), W(angle - 0.01, y, 47))
+    const ty = sub(W(angle, y + 1, 47), W(angle, y - 1, 47))
     const insideRef = body([0, y, -24])
     const xf = patchFrame(c, tx, ty, insideRef)
     // Short cloth backing post so medallions never appear to float off the wrap.
@@ -268,8 +256,9 @@ export function outsiderBandana(m: Mesh, q: AvatarPose, head: Transform3, body: 
     draw(xf)
   }
   mountOnBand(0, (xf) => {
-    outsiderGlyph(m, xf, 12.5, dye('#80f4f3', 22), 2.2)
-    m.oval([0, 0, 0.5], [16, 16, 1.8], dye('#145385', 19), xf, 6)
+    flatDisc(m, xf, 0, 0, 20, 20, dye('#c59459', 'brushed'), 24)
+    flatDisc(m, xf, 0, 0, 17, 17, dye('#183e5c', 'enamel'), 24, 0.7)
+    dotRingGlyph(m, xf, 19, dye('#ffeaca', 'enamel'), 1.6)
   })
   const pinAngles: readonly number[] = [-0.65, -0.46, -0.27, 0.27, 0.46, 0.65]
   pinAngles.forEach((angle, idx) => {
@@ -278,3 +267,9 @@ export function outsiderBandana(m: Mesh, q: AvatarPose, head: Transform3, body: 
     mountOnBand(angle, (xf) => drawPin(m, xf, 11, id))
   })
 }
+
+export const alleyWearItems = {
+  'alley-paper-bag': { draw: (c) => { paperBag(c.m, hatFrame(c)) } },
+  'alley-straw-hat': { draw: (c) => { strawHat(c.m, hatFrame(c)) } },
+  'alley-pin-bandana': { draw: (c) => { pinBandana(c.m, c.q, c.head, c.body) } }
+} satisfies ItemDrawers

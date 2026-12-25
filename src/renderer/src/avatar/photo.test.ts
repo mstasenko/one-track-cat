@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { analyzeCatPhoto, projectCoat } from './photo'
 import { field } from './matte'
 import { coats } from './coat'
+import { sculptSuite } from '../../../../tests/sculpt-suite'
 
 const eyes: [{ x: number; y: number }, { x: number; y: number }] = [{ x: 64, y: 70 }, { x: 116, y: 76 }]
 
@@ -19,7 +20,7 @@ function scene(wall: number, shift = 0): ImageData {
   return { width: 180, height: 220, data, colorSpace: 'srgb' }
 }
 
-describe('portrait transfer', () => {
+describe('portrait transfer', sculptSuite, () => {
   it('keeps enclosed markings distinct from a matching connected border', () => {
     const img = scene(0)
     img.data.set([0, 0, 0, 255], 4 * (180 * 57 + 90))

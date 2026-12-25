@@ -1,11 +1,47 @@
-import type { AvatarDesk, AvatarGlasses, AvatarHat, AvatarLighting, AvatarMotionFrame, AvatarNeckwear } from '@shared/types'
+import type { AvatarItemId } from '@shared/avatar-items'
+import type { Mesh } from './mesh'
+import type { AvatarDesk, AvatarGlasses, AvatarHat, AvatarLighting, AvatarNeckwear, AvatarPet } from '@shared/types'
 
 export type Vec2 = [number, number]
 export type Vec3 = [number, number, number]
 export type Vec4 = [number, number, number, number]
 export type Transform3 = (point: Vec3) => Vec3
 export type BodyTransform = (point: Vec3, mount?: number, hover?: boolean) => Vec3
-export type SurfaceFn = (x: number, y: number, dz?: number) => Vec3
+/**
+ * A point dz units out of the face skin at head-space (x, y). `socket` is the distance from the eye opening as the face
+ * skin uses it: under 22 the skin rises onto the eyeball; the default (100) is the skull without the eye bulge.
+ */
+export type SurfaceFn = (x: number, y: number, dz?: number, socket?: number) => Vec3
+
+/** What an item's drawing function gets. `glass` is set in the transparent pass, which runs after the fur. */
+export interface ItemContext {
+  m: Mesh
+  q: AvatarPose
+  head: Transform3
+  body: BodyTransform
+  surface: SurfaceFn
+  glass: boolean
+  /**
+   * Casts the item's light on the cat, its other items and the desk, through the lamps' own shading (illumination.ts).
+   * - xf, p: the light's centre, p in the item's frame xf (e.g. the `at` of pets/kit.ts hover), so it moves with it.
+   * - radius: the item's own body in that frame. Nothing inside it is lit, so the item never lights itself; beyond it
+   *   the light peaks near 1.4 radius at about 0.46 power and falls off with the inverse square, so a bigger body
+   *   reaches further.
+   * - color: rgb, or the item's glow material itself so the light keeps the glow's colour and rhythm.
+   * - power: 1 by default; animate it with the glow (a pulse, a flicker). 0 casts nothing.
+   * One light per worn slot (hat, glasses, neckwear, pet): call it once per frame, in the opaque pass (glass false).
+   * Glow and LED parts are not lit by it; a detached pet's light fades out with its roam.
+   */
+  light: (xf: Transform3, p: Vec3, radius: number, color: Vec3 | Vec4, power?: number) => void
+}
+
+/** The drawing function of one catalogue id. Only `glass` items are called again in the transparent pass. */
+export interface ItemDraw {
+  readonly draw: (c: ItemContext) => void
+  readonly glass?: boolean
+}
+
+export type ItemDrawers = Partial<Record<AvatarItemId, ItemDraw>>
 
 export interface CatChest {
   coverage: number
@@ -74,6 +110,7 @@ export interface AvatarPose {
   hat: AvatarHat
   glasses: AvatarGlasses
   neckwear: AvatarNeckwear
+  pet: AvatarPet
   time: number
   mouseX: number
   mouseY: number
@@ -91,6 +128,10 @@ export interface AvatarPose {
   droneOffset?: Vec3
   droneBank?: Vec3
   droneDetached?: boolean
+  /** Share of a detached companion's light still on the cat (drone-event.ts: it fades as a roam leaves and returns). */
+  droneLight?: number
+  /** Seconds into a search drone's rare catch (drone-event.ts), set only while one runs: it locks on and flashes red. */
+  droneCatch?: number
   soloDrone?: boolean
   exclaim: number
   pupil: number
@@ -123,14 +164,22 @@ export interface AvatarPose {
   expressionStrength?: number
   headMotion?: number
   ripple?: number
+  /** Motion channels of a worn hat (fit.ts hatFrame): degrees about the band, and lift 0..1. */
+  hatTilt?: number
+  hatBob?: number
+  /** Neckwear swing in degrees (fit.ts knotFrame and hangingP: ties, bows, scarves, bibs, ruffs). */
+  clothSway?: number
+  /** Wing beat of worn wings (celestial.ts wingFrame): + raises and spreads the tips (1 = about 60 units), - droops. */
+  wingFlap?: number
+  /** Paw gestures at a desk (desk.ts paws): lift of the viewer-left and right paw 0..1.2, and a side-to-side wave. */
+  pawL?: number
+  pawR?: number
+  pawWave?: number
+  /** Glint sweep across worn lenses (lenses.ts): 0 off, the streak crosses as the value rises and returns as it falls. */
+  glint?: number
   turn?: number
   fluffScale?: number
   detail?: boolean
-}
-
-export interface AvatarMotionTrack {
-  fps: number
-  frames: Pick<AvatarMotionFrame, 'dx' | 'dy' | 'action' | 'localX' | 'localY'>[]
 }
 
 export interface GameControlPose {

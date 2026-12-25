@@ -42,7 +42,10 @@ export function createSculptQueue(
   const cores = typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
     ? navigator.hardwareConcurrency
     : 2
-  const width = Math.min(total, cores >= 16 ? Math.min(8, Math.floor(cores / 2)) : cores >= 12 ? 6 : Math.min(4, Math.max(1, Math.floor(cores / 2))))
+  // Two threads stay free for the render thread, the GPU process and the encoder. Counted in threads, not cores: a
+  // hyperthread sibling still adds sculpt throughput (on 6 threads, 4 workers render about 7 % faster than 3). The cap of
+  // 8 bounds memory, a full-size mesh per worker.
+  const width = Math.min(total, 8, Math.max(1, cores - 2))
   const workers: Worker[] = []
   const pending: Pending[] = []
   let next = 0

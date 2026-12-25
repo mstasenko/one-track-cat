@@ -10,7 +10,7 @@ function sculptTooth(
 ): void {
   const canine = tooth === 'canine'
   const incisor = tooth === 'incisor'
-  const tint: Vec4 = low ? [0.91, 0.85, 0.73, 12] : [0.97, 0.91, 0.80, 12]
+  const tint: Vec4 = low ? [0.91, 0.85, 0.73, 38] : [0.97, 0.91, 0.80, 38]
   m.grid(canine ? 16 : 8, canine ? 12 : 4, (u, v) => {
     const a = u * tau
     const r = radius * (incisor ? pow(1 - v ** 4, 0.32) : pow(1 - v, 0.71) * (1 + 0.12 * sin(PI * v)))
@@ -74,9 +74,18 @@ function sculptTeeth(
 export function sculptMouthAndNose(ctx: RigContext): SurfaceFn {
   const { m, cat, q, width, turn, spin, face } = ctx
   const yawn = q.yawn ?? 0
+  // A lip point depends on t and low alone within the frame, and the cavity and tongue grids ask for the same columns row
+  // after row: each point is sculpted once per frame. Callers only read the points.
+  const edges = [new Map<number, Vec3>(), new Map<number, Vec3>()] as const
   const lipEdge = (t: number, low: boolean): Vec3 => {
-    const x = abs(t) * width
-    return face(Math.sign(t) || 1, Math.asin(x / 180), lip(x), low, 0)
+    const seen = edges[low ? 1 : 0]
+    let point = seen.get(t)
+    if (!point) {
+      const x = abs(t) * width
+      point = face(Math.sign(t) || 1, Math.asin(x / 180), lip(x), low, 0)
+      seen.set(t, point)
+    }
+    return point
   }
   const inside = (t: number, v: number, depth: number): Vec3 => {
     const p = lipEdge(t, false)
@@ -123,7 +132,8 @@ export function sculptMouthAndNose(ctx: RigContext): SurfaceFn {
   }
   const noseRgb = rgb(cat.nose)
   const nose: Vec3 = [0.043 + noseRgb[0] * 1.16, 0.043 + noseRgb[1] * 1.16, 0.043 + noseRgb[2] * 1.16]
-  const surface: SurfaceFn = (x, y, dz = 0) => add(face(Math.sign(x) || 1, Math.asin(abs(x) / 180), y, false), spin([0, 0, dz]))
+  const surface: SurfaceFn = (x, y, dz = 0, socket?: number) =>
+    add(face(Math.sign(x) || 1, Math.asin(abs(x) / 180), y, false, undefined, socket), spin([0, 0, dz]))
   m.grid(40, 20, (u, v) => {
     const t = u * 2 - 1
     const x = t * (30 - 5 * v)

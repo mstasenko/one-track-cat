@@ -1,7 +1,16 @@
-import { cos, sin, abs, max, min, PI, tau, mix, rgb, add, sub, cross, norm, elem, type Mesh } from './mesh'
-import type { Transform3, Vec2, Vec3, Vec4 } from './types'
+import { cos, sin, abs, max, min, PI, tau, mix, rgb, add, sub, cross, norm, elem, scale, type Mesh } from './mesh'
+import { materials, type MaterialName } from './finishes'
+import type { ItemContext, Transform3, Vec2, Vec3, Vec4 } from './types'
 
-export const dye = (hex: string, type = 1): Vec4 => [...rgb(hex), type]
+export type ItemLight = ItemContext['light']
+
+/** A glass item draws in both passes: it casts its light in the opaque one only. */
+export function lightOf(c: Pick<ItemContext, 'glass' | 'light'>): ItemLight | undefined {
+  return c.glass ? undefined : c.light
+}
+
+/** Vertex material of one ink: a named material, or a raw shader id for the older items. */
+export const dye = (hex: string, type: MaterialName | number = 1): Vec4 => [...rgb(hex), typeof type === 'number' ? type : materials[type]]
 export const gold = dye('#ebaa40', 7)
 export const brass = dye('#ba773d', 7)
 export const thread = dye('#fedc95', 18)
@@ -12,12 +21,12 @@ const power = (v: number, h: number): number => Math.sign(v) * abs(v) ** h
 export const rounded = (a: number, h = 0.46): Vec2 => [power(cos(a), h), power(sin(a), h)]
 
 // Rounded housings, rolled fabric knots, and leather labels share this loft.
-export function cushion(m: Mesh, xf: Transform3, at: Vec3, r: Vec3, material: Vec4, h = 0.43, div = 9): void {
+export function cushion(m: Mesh, xf: Transform3, at: Vec3, r: Vec3, material: Vec4, h = 0.43, div = 9, flow?: Vec4): void {
   m.grid(div * 2, div, (u, v) => {
     const [x, y] = rounded(u * tau, h)
     const [s, z] = rounded((v - 0.5) * PI, h)
-    m.point(xf(add(at, [r[0] * s * x, r[1] * s * y, r[2] * z])), [u * 19, v * 8], material)
-  })
+    m.point(xf(add(at, [r[0] * s * x, r[1] * s * y, r[2] * z])), [u * 19, v * 8], material, flow)
+  }, false, [12, 6])
 }
 
 export function seam(m: Mesh, path: (t: number) => Vec3, count: number, mat: Vec4 = thread, r = 0.96): void {
@@ -46,6 +55,36 @@ export function pom(m: Mesh, xf: Transform3, at: Vec3, size: number, color: Vec4
       4
     )
   }
+}
+
+export const champagne = dye('#ffe9a0', 'glow')
+const peach = dye('#ff975a', 'glow')
+
+/** A sparkler at the given tip. Side stems fire out of phase with the centre. Returns the heat for the lamp. */
+export function sparkler(m: Mesh, hat: Transform3, tip: Vec3, theta: number, s = 0): number {
+  const k = 0.5 + 0.32 * cos(13 * theta + s) + 0.18 * sin(29 * theta)
+  const r = 7 + 4 * k
+  m.oval(tip, [r, r, r], champagne, hat, 10)
+  // Short and long sparks leave the hot centre in staggered waves, curving down as they cool.
+  for (let i = 0; i < 18; i += 1) {
+    const a = tau * i / 18 + 0.14 * sin(3 * theta + i)
+    const time = (7 + i % 4) * theta / tau + i * 0.618 + 0.35 * s
+    const age = time - Math.floor(time)
+    const reach = (i % 2 ? 49 : 39) * (s ? 0.8 : 1)
+    m.tube((t) => {
+      const h = reach * age * (0.48 + 0.52 * t)
+      return hat(add(tip, [h * cos(a), h * sin(a) + 8 * age ** 2, h * 0.35 * sin(4 * i)]))
+    }, (t) => (1.1 + 2.4 * t) * sin(PI * age) ** 0.5, i % 3 ? champagne : peach, 3, 3)
+  }
+  return k
+}
+
+/** Four pointed rays, laid over a reflective surface in the item's own frame. */
+export function twinkle(m: Mesh, xf: Transform3, centre: Vec3, r: number, mat: Vec4): void {
+  const w = 0.23 * r
+  polyFan(m, (p) => xf(add(centre, p)), [
+    [0, -r], [w, -w], [0.78 * r, 0], [w, w], [0, r], [-w, w], [-0.78 * r, 0], [-w, -w]
+  ], mat)
 }
 
 export function buckle(m: Mesh, xf: Transform3, at: Vec3, w: number, h: number, r: number, metal: Vec4 = gold): void {
@@ -90,17 +129,19 @@ export function emitTri(
 }
 
 /** Flat polygon fan on local plane z facing +z inside xf. */
-export function polyFan(m: Mesh, xf: Transform3, pts: readonly Vec2[], mat: Vec4, z = 0, center?: Vec2): void {
+export function polyFan(m: Mesh, xf: Transform3, pts: readonly Vec2[], mat: Vec4, z = 0, center?: Vec2, flow?: Vec4): void {
   if (pts.length < 3) return
   const cx = center ? center[0] : pts.reduce((s, p) => s + p[0], 0) / pts.length
   const cy = center ? center[1] : pts.reduce((s, p) => s + p[1], 0) / pts.length
   const c = xf([cx, cy, z])
   const n = norm(cross(sub(xf([cx + 1, cy, z]), c), sub(xf([cx, cy + 1, z]), c)))
   const zero: Vec2 = [0, 0]
+  // The rim UVs are design coordinates; a pattern needs the centre in the same space, or its lines fold towards it.
+  const cuv: Vec2 = flow ? [cx, cy] : [0.5, 0.5]
   for (let i = 0; i < pts.length; i += 1) {
     const a = elem(pts, i, zero)
     const b = elem(pts, (i + 1) % pts.length, zero)
-    emitTri(m, c, xf([a[0], a[1], z]), xf([b[0], b[1], z]), [0.5, 0.5], a, b, mat, n)
+    emitTri(m, c, xf([a[0], a[1], z]), xf([b[0], b[1], z]), cuv, a, b, mat, n, flow)
   }
 }
 
@@ -111,7 +152,8 @@ export function flatDisc(m: Mesh, xf: Transform3, cx: number, cy: number, rx: nu
     const a = (i / sides) * tau
     pts.push([cx + rx * cos(a), cy + ry * sin(a)])
   }
-  polyFan(m, xf, pts, mat, z, [cx, cy])
+  // A zero flow keeps the centre's UV in the rim's design units; polyFan's flowless [0.5, 0.5] pinches a finish to it.
+  polyFan(m, xf, pts, mat, z, [cx, cy], [0, 0, 0, 0])
 }
 
 /** Flat stroked polyline ribbon on local plane z facing +z inside xf. */
@@ -152,11 +194,20 @@ export function ruledRibbon(
   mat: Vec4,
   flip = false
 ): void {
-  const prev = m.detail
-  m.detail = 1
-  try {
-    m.grid(cols, rows, (u, v) => m.point(evalPt(u, v), evalUv(u, v), mat), flip)
-  } finally {
-    m.detail = prev
-  }
+  m.grid(cols, rows, (u, v) => m.point(evalPt(u, v), evalUv(u, v), mat), flip, [cols, rows])
+}
+
+/** A raised ten-point star in xf's plane, `r` to its long points, its centre `depth` above the tips. */
+export function star(m: Mesh, xf: Transform3, r: number, mat: Vec4, depth = 3): void {
+  // Alternating points need the exact ten-segment topology at any detail.
+  m.grid(10, 2, (u, v, i) => {
+    const h = (i % 2 ? 0.44 : 1) * v * r
+    m.point(xf([h * sin(u * tau), -h * cos(u * tau), depth * (1 - v)]), [u, v], mat)
+  }, true, [10, 2])
+}
+
+/** A flat beam of light along `path`, `width(t)` either side along `side`; draw it in the transparent pass. The
+ * beam shader reads uv x across (-1..1) and y along (0..1), fading towards the end. */
+export function beam(m: Mesh, path: (t: number) => Vec3, width: (t: number) => number, side: Vec3, mat: Vec4): void {
+  m.grid(4, 8, (u, v) => m.point(add(path(v), scale(side, width(v) * (2 * u - 1))), [2 * u - 1, v], mat))
 }

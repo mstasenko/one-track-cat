@@ -1,11 +1,12 @@
 import type { PreparedMesh } from './sculpt-worker'
 import { avatarCanvasExpansion } from '@shared/avatar-types'
-import type { AvatarLighting, AvatarNeckwear } from '@shared/types'
+import type { AvatarDesk, AvatarLighting, AvatarNeckwear } from '@shared/types'
 import { Mesh } from './mesh'
 import { sculpt } from './character'
 import { atlas, shells, vertex, fragment } from './shaders'
 import { backdropVertex, backdropFragment, lightCue, sprites } from './illumination'
 import { getStaticDeskSnapshot } from './desk'
+import { deskStyle, type DeskStyle } from './desk-styles'
 import { createExportResolveTarget, type ExportResolveTarget } from './export-resolve'
 import { createPixelPackRing, ExportFallbackError, type PixelPackRing } from './pixel-pack'
 import { photoPixels, analyzeCatPhoto } from './photo'
@@ -61,7 +62,8 @@ export interface AvatarRenderer {
   relight: (lighting?: AvatarLighting, time?: number) => void
   readPixelsRgba: (target: Uint8Array, width?: number, height?: number) => void
   readPixelsRgbaView: (width?: number, height?: number) => Uint8Array
-  enableStaticDesk?: () => boolean
+  /** Keep the still parts of this desk style on the GPU; frames of other styles draw their desk in full. */
+  enableStaticDesk?: (desk?: AvatarDesk) => boolean
   createExportSession?: (width: number, height: number, options?: { allowAsyncPbo?: boolean }) => AvatarExportSession | null
   dispose: () => void
 }
@@ -99,6 +101,7 @@ export async function createAvatarRenderer(
   let staticDeskVbo: WebGLBuffer | null = null
   let staticDeskIbo: WebGLBuffer | null = null
   let staticDeskCount = 0
+  let staticDeskStyle: DeskStyle | undefined
   let activeExportSession: AvatarExportSession | null = null
   let activeExportSceneBind: (() => void) | null = null
   let map: WebGLTexture | null = null
@@ -118,13 +121,7 @@ export async function createAvatarRenderer(
     if (vbo) gl.deleteBuffer(vbo)
     if (ibo) gl.deleteBuffer(ibo)
     if (vao) gl.deleteVertexArray(vao)
-    if (staticDeskVbo) gl.deleteBuffer(staticDeskVbo)
-    if (staticDeskIbo) gl.deleteBuffer(staticDeskIbo)
-    if (staticDeskVao) gl.deleteVertexArray(staticDeskVao)
-    staticDeskVao = null
-    staticDeskVbo = null
-    staticDeskIbo = null
-    staticDeskCount = 0
+    dropStaticDesk()
     gl.deleteProgram(program)
     if (backdrop) gl.deleteProgram(backdrop)
     rawReadback = null
@@ -141,6 +138,8 @@ export async function createAvatarRenderer(
   let glow: WebGLUniformLocation | null = null
   let firstLayer: WebGLUniformLocation | null = null
   let frameLoc: WebGLUniformLocation | null = null
+  let occludersLoc: WebGLUniformLocation | null = null
+  let lightsLoc: WebGLUniformLocation | null = null
   let viewScaleLoc: WebGLUniformLocation | null = null
   let backdropViewScaleLoc: WebGLUniformLocation | null = null
   const viewScale = new Float32Array([1, 1, 0, 0])
@@ -150,6 +149,8 @@ export async function createAvatarRenderer(
     lamps = gl.getUniformLocation(program, 'cue[0]')
     glow = gl.getUniformLocation(backdrop, 'cue[0]')
     frameLoc = gl.getUniformLocation(program, 'frame[0]')
+    occludersLoc = gl.getUniformLocation(program, 'occluders[0]')
+    lightsLoc = gl.getUniformLocation(program, 'itemLights[0]')
     firstLayer = gl.getUniformLocation(program, 'firstLayer')
     viewScaleLoc = gl.getUniformLocation(program, 'viewScale')
     backdropViewScaleLoc = gl.getUniformLocation(backdrop, 'viewScale')
@@ -168,7 +169,7 @@ export async function createAvatarRenderer(
     throw error
   }
   let mesh: Mesh | undefined
-  let uploaded: Pick<PreparedMesh, 'count' | 'opaque' | 'fur' | 'frame' | 'staticDeskSplit'> | undefined
+  let uploaded: Pick<PreparedMesh, 'count' | 'opaque' | 'fur' | 'frame' | 'occluders' | 'lights' | 'staticDeskSplit'> | undefined
   let cat: CatProfile | null = null
   let photoVersion = 0
 
@@ -227,6 +228,8 @@ export async function createAvatarRenderer(
     gl.bindTexture(gl.TEXTURE_2D, map)
     gl.uniform4fv(lamps, cue)
     gl.uniform4fv(frameLoc, uploaded.frame)
+    gl.uniform4fv(occludersLoc, uploaded.occluders)
+    gl.uniform4fv(lightsLoc, uploaded.lights)
     gl.uniform4fv(viewScaleLoc, viewScale)
     if (staticDeskSplit !== undefined && staticDeskVao && staticDeskCount > 0) {
       gl.drawElements(gl.TRIANGLES, staticDeskSplit, gl.UNSIGNED_INT, 0)
@@ -248,22 +251,31 @@ export async function createAvatarRenderer(
     gl.depthMask(true)
   }
 
-  function enableStaticDesk(): boolean {
+  function dropStaticDesk(): void {
+    if (staticDeskVbo) gl.deleteBuffer(staticDeskVbo)
+    if (staticDeskIbo) gl.deleteBuffer(staticDeskIbo)
+    if (staticDeskVao) gl.deleteVertexArray(staticDeskVao)
+    staticDeskVao = null
+    staticDeskVbo = null
+    staticDeskIbo = null
+    staticDeskCount = 0
+    staticDeskStyle = undefined
+  }
+
+  function enableStaticDesk(desk: AvatarDesk = 'gaming'): boolean {
     if (disposed || gl.isContextLost()) return false
-    if (staticDeskVao && staticDeskCount > 0) return true
+    const style = deskStyle(desk)
+    if (!style) return false
+    if (staticDeskVao && staticDeskCount > 0 && staticDeskStyle === style) return true
+    dropStaticDesk()
     try {
-      const snap = getStaticDeskSnapshot()
+      const snap = getStaticDeskSnapshot(style)
       if (!snap.count || !snap.n) return false
       staticDeskVao = glHandle(gl.createVertexArray())
       staticDeskVbo = glHandle(gl.createBuffer())
       staticDeskIbo = glHandle(gl.createBuffer())
       if (!staticDeskVao || !staticDeskVbo || !staticDeskIbo) {
-        if (staticDeskVbo) gl.deleteBuffer(staticDeskVbo)
-        if (staticDeskIbo) gl.deleteBuffer(staticDeskIbo)
-        if (staticDeskVao) gl.deleteVertexArray(staticDeskVao)
-        staticDeskVao = null
-        staticDeskVbo = null
-        staticDeskIbo = null
+        dropStaticDesk()
         return false
       }
       gl.bindVertexArray(staticDeskVao)
@@ -274,15 +286,10 @@ export async function createAvatarRenderer(
       bindMeshLayout(gl)
       gl.bindVertexArray(vao)
       staticDeskCount = snap.count
+      staticDeskStyle = style
       return true
     } catch {
-      if (staticDeskVbo) gl.deleteBuffer(staticDeskVbo)
-      if (staticDeskIbo) gl.deleteBuffer(staticDeskIbo)
-      if (staticDeskVao) gl.deleteVertexArray(staticDeskVao)
-      staticDeskVao = null
-      staticDeskVbo = null
-      staticDeskIbo = null
-      staticDeskCount = 0
+      dropStaticDesk()
       gl.bindVertexArray(vao)
       return false
     }
@@ -345,14 +352,14 @@ export async function createAvatarRenderer(
     if (disposed || !cat || gl.isContextLost()) return
     mesh ??= new Mesh()
     mesh.detail = typeof preview === 'number' ? preview : (preview ? 0.5 : 1)
-    mesh.skipStaticDesk = staticDeskVao !== null && staticDeskCount > 0
+    mesh.skipStaticDesk = staticDeskVao !== null && staticDeskCount > 0 && deskStyle(pose.desk) === staticDeskStyle
     drawPrepared(sculpt(mesh, cat, pose), pose)
   }
 
   function drawPrepared(prepared: PreparedMesh, pose: Partial<AvatarPose>): void {
     if (disposed || gl.isContextLost()) throw new Error('WebGL2 context was lost during avatar render')
-    const { vertices, indices, n, count, opaque, fur, frame, staticDeskSplit } = prepared
-    uploaded = { count, opaque, fur, frame, staticDeskSplit }
+    const { vertices, indices, n, count, opaque, fur, frame, occluders, lights, staticDeskSplit } = prepared
+    uploaded = { count, opaque, fur, frame, occluders, lights, staticDeskSplit }
     updateViewScale(pose.soloDrone ? 'none' : pose.neckwear)
     gl.bindVertexArray(vao)
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo)

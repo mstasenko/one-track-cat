@@ -1,9 +1,9 @@
-import { abs, cos, max, mix, PI, sin, smooth, sqrt, tau, type Mesh } from './mesh'
+import { abs, add, cos, max, mix, PI, samplePath3, sin, smooth, sqrt, tau, type Mesh } from './mesh'
 import { opticalTransform } from './fit'
-import { outsiderGlyph } from './insignia'
+import { materials } from './finishes'
+import { dotRingGlyph } from './insignia'
 import { cushion, dye, effectiveSegs } from './tailoring'
-import type { AvatarGlasses } from '@shared/avatar-types'
-import type { AvatarPose, Transform3, Vec3, Vec4 } from './types'
+import type { ItemContext, ItemDraw, ItemDrawers, Transform3, Vec3, Vec4 } from './types'
 
 interface LensSpec {
   w: number
@@ -19,19 +19,19 @@ interface LensSpec {
   opacity: number
 }
 
-const eyewearSpecs: Record<'stray-doc-goggles' | 'wizard-spectrespecs' | 'wizard-goggles', LensSpec> = {
-  'stray-doc-goggles': {
-    w: 65, h: 52, bx: 0, by: 0, rimR: 5, taper: true,
-    housing: dye('#29252d', 1), accent: dye('#ae7840', 7),
+const eyewearSpecs: Record<'alley-workshop-goggles' | 'wizard-novelty-specs' | 'wizard-goggles', LensSpec> = {
+  'alley-workshop-goggles': {
+    w: 60, h: 52, bx: 0, by: 0, rimR: 8, taper: false,
+    housing: dye('#29252d', 'rubber'), accent: dye('#be8548', 'metal'),
     leftLens: dye('#a487d7', 5), rightLens: dye('#a487d7', 5), opacity: 0.12
   },
-  'wizard-spectrespecs': {
+  'wizard-novelty-specs': {
     w: 65, h: 54, bx: 0, by: 0, rimR: 4, taper: false,
     housing: dye('#b71848', 23), accent: dye('#137d9b', 23),
     leftLens: dye('#eb7eaa', 5), rightLens: dye('#6fbaef', 5), opacity: 0.13
   },
   'wizard-goggles': {
-    w: 64, h: 49, bx: 0.2, by: 0.21, rimR: 6, taper: true,
+    w: 64, h: 49, bx: 0.2, by: 0.21, rimR: 11, taper: true,
     housing: dye('#643c2a', 16), accent: dye('#bd8846', 7),
     leftLens: dye('#e8ae65', 5), rightLens: dye('#e8ae65', 5), opacity: 0.14
   }
@@ -50,16 +50,6 @@ const templePts: readonly Vec3[] = [
   [163, 302, 197], [179, 292, 154], [191, 307, 92], [195, 341, 28], [191, 349, 10]
 ]
 
-function sampleTemple(s: number, start: Vec3, t: number): Vec3 {
-  const pts: readonly Vec3[] = [start, ...templePts.map(([x, y, z]): Vec3 => [s * x, y, z])]
-  const pos = t * (pts.length - 1)
-  const i = Math.min(pts.length - 2, Math.floor(pos))
-  const a = pts[i] ?? start
-  const b = pts[i + 1] ?? a
-  const k = pos - i
-  return [mix(a[0], b[0], k), mix(a[1], b[1], k), mix(a[2], b[2], k)]
-}
-
 const bridgePts: readonly Vec3[] = [
   [-30, 338, 220], [-14, 330, 221], [0, 327, 221], [14, 330, 221], [30, 338, 220]
 ]
@@ -68,14 +58,7 @@ function sampleBridge(spec: LensSpec, t: number): Vec3 {
   const Y = -27 / spec.h
   const X = -sqrt(max(0, 1 - Y * Y))
   const leftEnd = lensLocal(-1, X, Y, spec)
-  const rightEnd = lensLocal(1, X, Y, spec)
-  const pts: readonly Vec3[] = [leftEnd, ...bridgePts.slice(1, 4), rightEnd]
-  const pos = t * (pts.length - 1)
-  const i = Math.min(pts.length - 2, Math.floor(pos))
-  const a = pts[i] ?? leftEnd
-  const b = pts[i + 1] ?? a
-  const k = pos - i
-  return [mix(a[0], b[0], k), mix(a[1], b[1], k), mix(a[2], b[2], k)]
+  return samplePath3([leftEnd, ...bridgePts.slice(1, 4), lensLocal(1, X, Y, spec)], t, leftEnd)
 }
 
 function drawSharedFrame(m: Mesh, G: Transform3, s: number, spec: LensSpec, rimMat: Vec4, segs: number): void {
@@ -91,25 +74,34 @@ function drawSharedFrame(m: Mesh, G: Transform3, s: number, spec: LensSpec, rimM
     const rad = mix(0.93, 1.04, v)
     m.point(G(lensLocal(s, X * rad, Y * rad, spec, -2.5 * (1 - v))), [u, v], rimMat)
   }, s < 0)
+  if (spec !== eyewearSpecs['wizard-novelty-specs']) return // A goggle strap takes the place of a wire temple.
   const start = lensLocal(s, 0.77, -sqrt(1 - 0.77 * 0.77), spec)
-  m.tube((t) => G(sampleTemple(s, start, t)), (t) => mix(3, 2.2, smooth(0.7, 1, t)), rimMat, 20, 5)
+  const temple: readonly Vec3[] = [start, ...templePts.map(([x, y, z]): Vec3 => [s * x, y, z])]
+  m.tube((t) => G(samplePath3(temple, t, start)), (t) => mix(3, 2.2, smooth(0.7, 1, t)), rimMat, 20, 5)
 }
 
-function drawDocDetails(m: Mesh, G: Transform3, s: number, spec: LensSpec, segs: number): void {
-  const yellow = dye('#d6a438', 23)
-  m.tube((u) => G(lensLocal(s, 0.97 * cos(u * tau), 0.97 * sin(u * tau), spec, 3)), 2.2, spec.accent, segs, 5)
-  for (const a of [-0.72, 0.72]) {
-    m.oval(lensLocal(s, 1.03 * cos(a), 1.03 * sin(a), spec, 2), [2.5, 2.5, 2.2], spec.accent, G, 4)
-  }
-  m.oval(lensLocal(s, 1.08, -0.18, spec, 1), [5, 6, 4], yellow, G, 5)
-  for (const a of [-0.5, -0.32, -0.14]) {
-    const p0 = lensLocal(s, 0.94 * cos(a), 0.94 * sin(a), spec, 1.5)
-    const p1 = lensLocal(s, 1.07 * cos(a), 1.07 * sin(a), spec, 1.5)
-    m.tube((t) => G([mix(p0[0], p1[0], t), mix(p0[1], p1[1], t), mix(p0[2], p1[2], t)]), 1.15, spec.accent, 2, 4)
-  }
+function drawWorkshopDetails(m: Mesh, G: Transform3, s: number, spec: LensSpec, segs: number): void {
+  // The rubber cup flares back from the brass retaining ring.
+  m.tube((u) => G(lensLocal(s, cos(u * tau), sin(u * tau), spec, 6)), 4.5, spec.accent, segs, 6)
+  m.grid(segs, 3, (u, v) => {
+    const r = mix(1.08, 1.22, v)
+    m.point(G(lensLocal(s, r * cos(tau * u), r * sin(tau * u), spec, -26 * v)), [u * 24, v * 4], spec.housing)
+  }, s > 0)
+  m.oval(gogglesStrap(m, G, s, spec, dye('#83452c', 'leather'))(0), [6, 8, 6], spec.accent, G, 8)
 }
 
-function drawSpectreDetails(m: Mesh, G: Transform3, s: number, spec: LensSpec): void {
+/** Leather webbing from the side of a goggle cup back under the cheek fur, 22 units wide; returns its centre line. */
+function gogglesStrap(m: Mesh, G: Transform3, s: number, spec: LensSpec, leather: Vec4): (u: number) => Vec3 {
+  const [x, y, z] = lensLocal(s, 1.15, 0, spec, -13)
+  const line = (u: number): Vec3 => [x + s * (24 * sin(PI * u) - 8 * u), y - 12 * u, z - 186 * u]
+  m.grid(20, 2, (u, v) => {
+    const [X, Y, Z] = line(u)
+    m.point(G([X, Y + mix(-11, 11, v), Z]), [u * 24, v * 4], leather)
+  }, s < 0)
+  return line
+}
+
+function drawNoveltyDetails(m: Mesh, G: Transform3, s: number, spec: LensSpec): void {
   const left = s < 0
   const scallop = dye(left ? '#ff82a6' : '#61e4e0', 18)
   const loop = (u: number): Vec3 => {
@@ -137,19 +129,19 @@ function drawSpectreDetails(m: Mesh, G: Transform3, s: number, spec: LensSpec): 
 function drawFlightDetails(m: Mesh, G: Transform3, s: number, spec: LensSpec, segs: number): void {
   const strap = dye('#42291f', 16)
   const ivory = dye('#e6dcc8', 19)
-  m.tube((u) => G(lensLocal(s, 0.98 * cos(u * tau), 0.98 * sin(u * tau), spec, 3.5)), 2, spec.accent, segs, 5)
+  // Set the brass retaining ring into the inner shoulder of the rolled leather.
+  m.tube((u) => {
+    const x = cos(u * tau)
+    const y = sin(u * tau)
+    const [X, Y, Z] = lensLocal(s, x, y, spec)
+    return G([X - s * 6 * x, Y - 6 * y, Z + 8])
+  }, 3.6, spec.accent, segs, 5)
   for (const a of [-0.48, 0.48]) {
-    m.oval(lensLocal(s, 1.02 * cos(a), 1.02 * sin(a), spec, 3.5), [2.2, 2.2, 1.8], spec.accent, G, 4)
+    m.oval(lensLocal(s, 1.08 * cos(a), 1.08 * sin(a), spec, 11), [4.4, 4.4, 3], spec.accent, G, 4)
   }
-  const start = lensLocal(s, 0.77, -sqrt(1 - 0.77 * 0.77), spec)
-  m.grid(16, 2, (t, v) => {
-    const p = sampleTemple(s, start, t)
-    m.point(G([p[0], p[1] + (v * 2 - 1) * 3.5, p[2]]), [t * 4, v], strap)
-  }, s > 0)
-  m.tube((t) => {
-    const p = sampleTemple(s, start, t)
-    return G([p[0], p[1] - 3.6, p[2] + 0.6])
-  }, 0.75, ivory, 16, 4)
+  // An ivory welt along the strap's upper edge.
+  const line = gogglesStrap(m, G, s, spec, strap)
+  m.tube((u) => G(add(line(u), [s * 0.6, -10, 0])), 1.5, ivory, 16, 4)
 }
 
 function drawFlightBridgeStamp(m: Mesh, G: Transform3, brass: Vec4): void {
@@ -180,13 +172,13 @@ function emitDualLens(m: Mesh, G: Transform3, spec: LensSpec, glass: boolean): v
     }
     return
   }
-  const bridgeMat = spec === eyewearSpecs['wizard-spectrespecs'] ? dye('#ff82a6', 18) : spec.housing
+  const bridgeMat = spec === eyewearSpecs['wizard-novelty-specs'] ? dye('#ff82a6', 18) : spec.housing
   m.tube((t) => G(sampleBridge(spec, t)), 3.4, bridgeMat, 16, 5)
   for (const s of [-1, 1]) {
-    const rimMat = spec === eyewearSpecs['wizard-spectrespecs'] && s > 0 ? spec.accent : spec.housing
+    const rimMat = spec === eyewearSpecs['wizard-novelty-specs'] && s > 0 ? spec.accent : spec.housing
     drawSharedFrame(m, G, s, spec, rimMat, segs)
-    if (spec === eyewearSpecs['stray-doc-goggles']) drawDocDetails(m, G, s, spec, segs)
-    else if (spec === eyewearSpecs['wizard-spectrespecs']) drawSpectreDetails(m, G, s, spec)
+    if (spec === eyewearSpecs['alley-workshop-goggles']) drawWorkshopDetails(m, G, s, spec, segs)
+    else if (spec === eyewearSpecs['wizard-novelty-specs']) drawNoveltyDetails(m, G, s, spec)
     else drawFlightDetails(m, G, s, spec, segs)
   }
   if (spec === eyewearSpecs['wizard-goggles']) drawFlightBridgeStamp(m, G, spec.accent)
@@ -202,7 +194,9 @@ function visorLocal(t: number, v: number): Vec3 {
   ]
 }
 
-function drawStrayVisor(m: Mesh, G: Transform3, glass: boolean): void {
+function drawBandVisor(c: ItemContext): void {
+  const { m, q, glass } = c
+  const G = opticalTransform(q, c.head)
   if (glass) {
     const pane = dye('#5396a3', 5)
     m.grid(56, 12, (u, v) => {
@@ -211,49 +205,43 @@ function drawStrayVisor(m: Mesh, G: Transform3, glass: boolean): void {
     })
     return
   }
-  const gasket = dye('#25343b', 1)
-  const pale = dye('#d6d8c9', 23)
-  const light = dye('#4ddfef', 22)
+  const gasket = dye('#25343b', 'rubber')
+  const pulse = 0.5 + 0.5 * cos(tau * q.time * 0.2)
+  const light: Vec4 = [0.3, mix(0.64, 0.87, pulse), mix(0.73, 0.94, pulse), materials.glow]
   for (const v of [0, 1]) {
     m.tube((u) => G(visorLocal(2 * u - 1, v)), 4, gasket, 40, 5)
   }
   m.tube((u) => {
     const p = visorLocal(2 * u - 1, 0)
-    return G([p[0], p[1] - 2.6, p[2] + 1.4])
-  }, 1.25, pale, 40, 5)
+    return G([p[0], p[1], p[2] + 3.8])
+  }, 2.5, light, 40, 5)
+  c.light(G, visorLocal(0, 0), 40, light, 0.38 + 0.16 * pulse)
   for (const s of [-1, 1]) {
     m.tube((v) => G(visorLocal(s, v)), 4, gasket, 12, 5)
     const joinPts: readonly Vec3[] = [
-      [s * 171, 314, 188], [s * 177, 302, 190], ...templePts.slice(1).map(([x, y, z]): Vec3 => [s * x, y, z])
+      [s * 171, 314, 188], [s * 177, 302, 190], [s * 179, 292, 154],
+      [s * 177, 307, 92], [s * 159, 341, 28], [s * 146, 349, 10]
     ]
-    m.tube((t) => {
-      const pos = t * (joinPts.length - 1)
-      const i = Math.min(joinPts.length - 2, Math.floor(pos))
-      const a = joinPts[i] ?? [0, 0, 0]
-      const b = joinPts[i + 1] ?? a
-      const k = pos - i
-      return G([mix(a[0], b[0], k), mix(a[1], b[1], k), mix(a[2], b[2], k)])
-    }, 3, gasket, 20, 5)
-    for (const v of [0.18, 0.32]) {
-      m.oval(visorLocal(s * 0.96, v), [2, 2, 2], light, G, 4)
+    m.tube((t) => G(samplePath3(joinPts, t, [0, 0, 0])), 3, gasket, 20, 5)
+    for (const v of [0.18, 0.35]) {
+      m.oval(visorLocal(s * 0.96, v), [4.5, 4.5, 4.5], light, G, 6)
     }
   }
   const tileXf: Transform3 = ([x, y, z]) => G([-171 - z, 314 + y, 188 + x])
   cushion(m, tileXf, [0, 0, 1.5], [7, 7, 1.5], dye('#145385', 19), 0.32, 4)
-  outsiderGlyph(m, tileXf, 5.2, dye('#80f4f3', 22), 3.4)
+  dotRingGlyph(m, tileXf, 5.2, dye('#80f4f3', 22), 3.4)
 }
 
-/** Dispatch refined Stray visor and the three new optical designs on both passes. */
-export function drawNewEyewear(m: Mesh, q: AvatarPose, head: Transform3, glass: boolean): boolean {
-  const G = opticalTransform(q, head)
-  const id: AvatarGlasses = q.glasses
-  if (id === 'stray-visor') {
-    drawStrayVisor(m, G, glass)
-    return true
-  }
-  if (id === 'stray-doc-goggles' || id === 'wizard-spectrespecs' || id === 'wizard-goggles') {
-    emitDualLens(m, G, eyewearSpecs[id], glass)
-    return true
-  }
-  return false
-}
+const optical = (draw: (m: Mesh, G: Transform3, glass: boolean) => void): ItemDraw => ({
+  glass: true,
+  draw: (c) => { draw(c.m, opticalTransform(c.q, c.head), c.glass) }
+})
+
+const lensPair = (spec: LensSpec): ItemDraw => optical((m, G, glass) => { emitDualLens(m, G, spec, glass) })
+
+export const eyewearItems = {
+  'neon-band-visor': { glass: true, draw: drawBandVisor },
+  'alley-workshop-goggles': lensPair(eyewearSpecs['alley-workshop-goggles']),
+  'wizard-novelty-specs': lensPair(eyewearSpecs['wizard-novelty-specs']),
+  'wizard-goggles': lensPair(eyewearSpecs['wizard-goggles'])
+} satisfies ItemDrawers

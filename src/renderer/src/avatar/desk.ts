@@ -1,226 +1,31 @@
-import { sin, cos, abs, sqrt, max, min, PI, tau, rad, mix, profile, smooth, bell, rgb, rotate, add, sub, scale, cross, norm, elem, num, Mesh } from './mesh'
+import { sin, cos, abs, max, PI, tau, rad, mix, blend4, profile, smooth, bell, rotate, add, sub, scale, cross, norm, elem, Mesh } from './mesh'
+import { deskStyle, deskStyles } from './desk-styles'
+import { boardShadow, dynamicKeys, getStaticDeskSnapshot, handBoard, hotKeys, planeAt, slab, tilt } from './keyboard'
+import { mouseFoot, mouseFrame, pointer } from './pointer'
 import type { AvatarPose, Transform3, Vec2, Vec3, Vec4 } from './types'
 
-const color = (hex: string, id = 30): Vec4 => [...rgb(hex), id]
-const alloy = color('#536278', 31)
-const dark = color('#131928')
-const rubber = color('#0c101b')
-const ice = color('#74f8ff', 32)
-const light = color('#d6e3f2', 32)
-const bed = color('#20293b', 33)
-const board = color('#1b2434')
-const keyTop = color('#333c50')
-const accent = color('#205364')
-const rgbStrip: readonly Vec4[] = [
-  color('#9472ff', 32), color('#5197ff', 32), color('#3debf6', 32),
-  color('#61f9ac', 32), color('#ffcd77', 32), color('#ff699c', 32), color('#c579ff', 32)
-]
-
-const glow = (t: number): Vec4 => {
-  const k = min(5.999, max(0, t * 6))
-  const i = Math.floor(k)
-  const a = elem(rgbStrip, i, ice)
-  const b = elem(rgbStrip, i + 1, a)
-  const f = k - i
-  return [mix(a[0], b[0], f), mix(a[1], b[1], f), mix(a[2], b[2], f), mix(a[3], b[3], f)]
-}
-
-// Local coordinates are across the mat, toward the player's screen, and up.
-const tilt = 0.615
-const depth = sqrt(1 - tilt * tilt)
-const plane: Transform3 = ([x, y, z]) => [x, 868 + y * tilt - z * depth, 321 + y * depth + z * tilt]
-// Right-handed layout from the cat's perspective (facing viewer): mouse on viewer-left, keyboard on viewer-right.
-const keyboard: Transform3 = ([x, y, z]) => plane([677 + x * 0.995 + y * 0.10, 17 - x * 0.10 + y * 0.995, z])
-const hot: readonly Vec2[] = [[162, -36], [189, 0], [153, 0], [117, 0]]
-
-const mouse = (q: AvatarPose): Transform3 => {
-  const spin = rotate(0.04, 0, 0.21 + q.bank)
-  const pivot: Vec3 = [227 + q.mouseX, 4 + q.mouseY, 0]
-  return (p) => plane(add(pivot, spin(p)))
-}
-
-// Four circular corners linked by straight rails. Shared by the case,
-// bevels, inset key wells, pad binding and keycaps.
-function rect(a: number, w: number, h: number, r: number): Vec2 {
-  const t = a === 1 ? 0 : a
-  const i = Math.floor(t * 4)
-  const b = (i + min(1, (t * 4 - i) * 1.34)) * PI / 2
-  return [(i === 0 || i === 3 ? 1 : -1) * (w - r) + r * cos(b), (i < 2 ? 1 : -1) * (h - r) + r * sin(b)]
-}
-
-function slab(
-  m: Mesh, xf: Transform3, w: number, h: number, r: number,
-  rings: readonly Vec2[], mat: Vec4 | ((x: number, y: number, j: number) => Vec4),
-  steps = 20, detail?: Vec4
-): void {
-  const zeroRing: Vec2 = [0, 0]
-  m.grid(steps, rings.length - 1, (u, _v, _i, j) => {
-    const [inset, z] = elem(rings, j, zeroRing)
-    const s = 1 - inset / min(w, h)
-    const [x, y] = rect(u, w - inset, h - inset, max(0.2, r * s))
-    m.point(xf([x, y, z]), [x, y], typeof mat === 'function' ? mat(x, y, j) : mat, detail)
-  })
-}
-
-function outline(m: Mesh, xf: Transform3, w: number, h: number, r: number, z: number, thick: number, mat: Vec4): void {
-  m.tube((u) => xf([...rect(u, w, h, r), z]), thick, mat, 64, 5)
-}
-
-const glyphs: Record<string, readonly (readonly number[])[]> = {
-  W: [[-8, -6, -5, 6, 0, -1, 5, 6, 8, -6]],
-  A: [[-6, 6, 0, -6, 6, 6], [-4, 2, 4, 2]],
-  S: [[5, -5, -3, -6, -5, -3, -4, -1, 4, 1, 5, 4, 3, 6, -5, 5]],
-  D: [[-5, 6, -5, -6, 1, -6, 5, -3, 5, 3, 1, 6, -5, 6]],
-  '↑': [[-6, 1, 0, -5, 6, 1], [0, -5, 0, 6]],
-  '↓': [[-6, -1, 0, 5, 6, -1], [0, 5, 0, -6]],
-  '←': [[1, -5, -5, 0, 1, 5], [-5, 0, 6, 0]],
-  '→': [[-1, -5, 5, 0, -1, 5], [5, 0, -6, 0]],
-  ' ': [[-32, 0, 32, 0]]
-}
-
-function keyCodeFor(row: number, i: number, rowLen: number): string | null {
-  if (row === 1 && i === 2) return 'W'
-  if (row === 2 && i >= 1 && i <= 3) return 'ASD'[i - 1] ?? null
-  if (row === 4 && i === 3) return ' '
-  if (row === 3 && i === rowLen - 2) return '↑'
-  if (row === 4 && i >= 7) return '→↓←'[i - 7] ?? null
-  return null
-}
-
-function renderKeycap(m: Mesh, q: AvatarPose, row: number, i: number, rowLen: number, x: number, span: number): void {
-  const y = (row - 2) * 36
-  const w = span * 18 - 1.7
-  const code = keyCodeFor(row, i, rowLen)
-  const k = code ? 'WASD'.indexOf(code) : -1
-  const down = k >= 0 && q.key === k ? q.press : 0
-  const top = 44 + abs(2 - row) * 1.5 - 8 * down
-  const led = glow((x + 270) / 540)
-  const xf: Transform3 = ([a, b, h]) => keyboard([x + a, y + b, h + 0.07 * b * (row - 2) + 0.009 * b * b])
-  const cap: Vec4 = k >= 0
-    ? [accent[0] + down * ice[0] * 0.5, accent[1] + down * ice[1] * 0.5, accent[2] + down * ice[2] * 0.5, accent[3]]
-    : i === 0 || span > 1 || code ? board : keyTop
-  slab(m, xf, w, 16, 4, [[0, 23], [0, 27], [1, 29 - down * 2], [3, top - 3], [5, top], [15.9, top - 0.3]],
-    (_a, _b, j) => (j < 2 ? led : j === 2 ? rubber : j === 3 ? dark : cap), 16)
-  const glyphLines = code ? glyphs[code] : undefined
-  if (code && glyphLines) {
-    for (const line of glyphLines) {
-      for (let j = 0; j < line.length - 2; j += 2) {
-        m.tube((t) => xf([mix(num(line, j), num(line, j + 2), t), mix(num(line, j + 1), num(line, j + 3), t), top + 1]),
-          code === ' ' ? 1.1 : 1.6, k >= 0 ? ice : light, 1, 5)
-      }
-    }
-  } else {
-    const z = top + 0.58
-    m.grid(1, 1, (u, v) => m.point(xf([u * 7 - 5, v * 2.5 - 5, z]), [u, v], led))
-  }
-}
-
-const KEYBOARD_ROWS: readonly (readonly number[])[] = [
-  [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1],
-  [1.5, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.5, 1],
-  [1.75, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2.25, 1],
-  [2.25, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.75, 1, 1],
-  [1.25, 1.25, 1.25, 5.25, 1, 1, 1, 1, 1, 1]
-]
-
-export interface DeskSnapshot {
-  vertices: Float32Array
-  indices: Uint32Array
-  n: number
-  count: number
-}
-
-let cachedStaticDesk: DeskSnapshot | null = null
-
-export function getStaticDeskSnapshot(): DeskSnapshot {
-  if (cachedStaticDesk) return cachedStaticDesk
-  const tmp = new Mesh()
-  tmp.detail = 1
-  const planeAt: Transform3 = ([x, y, h]) => plane([512 + x, y, h])
-  outline(tmp, planeAt, 459, 183, 38, 3, 2.2, color('#0c1322'))
-  for (const s of [-1, 1]) {
-    tmp.tube((u) => planeAt([825 * u - 412, 182 * s, 5]), 1.55, color('#748097', 34), 4, 5)
-    tmp.tube((u) => planeAt([458 * s, 271 * u - 135, 5]), 1.55, color('#748097', 35), 4, 5)
-  }
-  slab(tmp, keyboard, 284, 105, 17, [[5, 2], [0, 9], [0, 13], [1, 19], [5, 24], [104.9, 24]],
-    (x, _y, i) => (i === 2 ? glow((x + 284) / 568) : i === 1 || i === 3 ? alloy : rubber), 48)
-  outline(tmp, keyboard, 281, 102, 14, 20, 1.8, alloy)
-  const dummyPose = { key: -1, press: 0 } as AvatarPose
-  for (const [row, units] of KEYBOARD_ROWS.entries()) {
-    let start = -270
-    for (const [i, span] of units.entries()) {
-      const x = -(start + 18 * span)
-      start += 36 * span
-      const code = keyCodeFor(row, i, units.length)
-      if (!code || !'WASD'.includes(code)) renderKeycap(tmp, dummyPose, row, i, units.length, x, span)
-    }
-  }
-  cachedStaticDesk = tmp.snapshot()
-  return cachedStaticDesk
-}
-
-function dynamicKeys(m: Mesh, q: AvatarPose): void {
-  const detail = m.detail
-  m.detail = 1
-  for (const [row, units] of KEYBOARD_ROWS.entries()) {
-    let start = -270
-    for (const [i, span] of units.entries()) {
-      const x = -(start + 18 * span)
-      start += 36 * span
-      const code = keyCodeFor(row, i, units.length)
-      if (code && 'WASD'.includes(code)) renderKeycap(m, q, row, i, units.length, x, span)
-    }
-  }
-  m.detail = detail
-}
-
-function renderMouse(m: Mesh, q: AvatarPose): void {
-  const xf = mouse(q)
-  const shape: readonly (readonly number[])[] = [
-    [0, -107, 1, 15], [0.065, -101, 41, 36], [0.22, -66, 68, 61],
-    [0.4, -22, 70, 72], [0.62, 27, 63, 62], [0.88, 87, 69, 43],
-    [0.954, 103, 61, 32], [0.988, 108, 46, 26], [1, 111, 1, 25]
-  ]
-  const shell = (u: number, v: number, d = 0): Vec3 => {
-    const [y = 0, w = 0, h = 0] = profile(shape, v)
-    const a = (u - 0.5) * tau
-    return [(w + d) * sin(a), y, 5 + (h + d - 5) * (0.5 + 0.5 * cos(a)) ** 0.56]
-  }
-  m.grid(36, 24, (u, v) => m.point(xf(shell(u, v)), [u * 80, v * 56], u > 0.26 && u < 0.74 ? board : rubber))
-  for (const s of [-1, 1]) {
-    for (const offset of [0, 0.018]) {
-      m.tube((t) => xf(shell(0.5 + s * (0.20 + offset + 0.012 * sin(t * PI)), 0.09 + 0.88 * t, 5)),
-        offset ? 1.5 : 3.3, offset ? alloy : s > 0 ? ice : glow(0.87), 24)
-    }
-    m.grid(16, 16, (u, v) => {
-      const p = shell(0.5 + s * (0.009 + 0.178 * u), 0.404 + 0.572 * v, 3)
-      p[2] += 4 * (1 - u) + 3 * sin(v * PI) - (s > 0 ? 4 * q.click : 0) - 3 * u ** 6
-      m.point(xf(p), [u, v], s > 0 ? color('#3e4d66', 36) : color('#374357', 36))
-    }, s < 0)
-    for (const side of [0, 1]) m.tube((t) => xf([s * (66 - side * 1.5), -4 + 36 * t, 38 + side * 6 - 6 * t]), 2, alloy, 8, 5)
-  }
-  m.oval([0, 61, 54], [14, 31, 9], rubber, xf, 8)
-  m.grid(24, 8, (u, v) => {
-    const a = u * tau
-    const r = 20 + 1.1 * cos(18 * a)
-    m.point(xf([16 * v - 8, 61 + r * sin(a), 53 + r * cos(a)]), [u, v], v < 0.14 || v > 0.86 ? ice : dark)
-  })
-  for (let i = 0; i < 9; i += 1) {
-    const a = (i - 4) * PI / 9
-    m.tube((u) => xf([12 * u - 6, 61 + 21 * sin(a), 53 + 21 * cos(a)]), 1.3, alloy, 1, 5)
-  }
-  m.tube((t) => xf([-50 + 100 * t, 112 - 5 * (2 * t - 1) ** 2, 17]), 3.3, ice)
-}
+export { getStaticDeskSnapshot } from './keyboard'
 
 export function peripherals(m: Mesh, q: AvatarPose): void {
+  const style = deskStyle(q.desk)
+  if (!style) return
   const detail = m.detail
   m.detail = 1
-  const planeAt: Transform3 = ([x, y, h]) => plane([512 + x, y, h])
-  slab(m, planeAt, 468, 192, 43, [[1, -10], [0, -6], [2, 0], [5, 2], [191.9, 2]], bed, 80, [-285 + q.mouseX, 4 + q.mouseY, 0, 0])
+  // The mat shader reads the mouse position and the board's shadow box from the flow attribute.
+  const [fx, fy] = mouseFoot(q, style.mouse)
+  slab(m, planeAt, 468, 192, 43, [[1, -10], [0, -6], [2, 0], [5, 2], [191.9, 2]], style.mat.bed, 80, [fx, fy, ...boardShadow(style.board)])
+  // The pad is mat material in its own frame, so its flow is too: the mouse position moves with the pad to keep the
+  // contact shadow under the mouse, and the board's shadow box shrinks to nothing (-281, -106) with no underglow
+  // (+512); the box sits at the mat's (165, 23), well off the pad. The pad top stays under a rolled shell's low edge.
+  const { pad } = style.mat
+  // Inner rings and more rim segments keep the per-vertex forearm shadow soft: with only a rim it stretched into a hard
+  // triangle across the felt when the mouse was right of centre. The pad sits 313 left so the mouse overhangs evenly.
+  const padAt: Transform3 = ([x, y, z]) => planeAt([x - 313, y + 6, z])
+  if (pad) slab(m, padAt, 112, 150, 32, [[0, 1], [1, 3], [3, 4], [30, 4], [57, 4], [84, 4], [111.9, 4]], pad, 48, [fx + 313, fy - 6, -281, 406])
   if (m.skipStaticDesk) m.staticDeskSplit = m.count
-  else m.appendSnapshot(getStaticDeskSnapshot())
-  dynamicKeys(m, q)
-  renderMouse(m, q)
+  else m.appendSnapshot(getStaticDeskSnapshot(style))
+  dynamicKeys(m, style, q)
+  pointer(m, q, style.mouse)
   m.detail = detail
 }
 
@@ -231,7 +36,6 @@ const arms: readonly (readonly number[])[] = [
 ]
 
 const blend3 = (a: Vec3, b: Vec3, t: number): Vec3 => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)]
-const blend4 = (a: Vec4, b: Vec4, t: number): Vec4 => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t), mix(a[3], b[3], t)]
 
 type BodyFn = (p: Vec3, mount?: number, hover?: boolean) => Vec3
 type FurFn = (p: Vec3, u: number, v: number, len: number, dir: Vec3, shade?: number, tint?: Vec3, material?: number) => void
@@ -239,7 +43,11 @@ type FurFn = (p: Vec3, u: number, v: number, len: number, dir: Vec3, shade?: num
 // Retain the folded portrait silhouette as the starting section of the lift.
 function folded(body: BodyFn, s: number, a: number, v: number): [Vec3, number, number, number, Vec3, number] {
   const y = mix(624, 925, v)
-  const [c = 0, w = 0, d = 0, b = 0] = profile(arms, y)
+  const arm = profile(arms, y)
+  const c = arm[0] ?? 0
+  const w = arm[1] ?? 0
+  const d = arm[2] ?? 0
+  const b = arm[3] ?? 0
   const x = c + sin(a) * w
   const toe = bell((y - 888) / 35) * smooth(140, 20, x)
   const z = b + cos(a) * d - toe * 5 * (0.5 + 0.5 * cos(x * 0.143 + y * 0.038)) ** 6
@@ -318,6 +126,8 @@ function renderArm(m: Mesh, fur: FurFn, body: BodyFn, s: number, p: Vec3, t: num
       fur(ring, U, V, 8, flow, shade)
     }
   })
+  const [elbow, wrist] = [sectionAt(0.6), sectionAt(0.97)]
+  m.occlude([elbow[0], elbow[1], elbow[2]], [wrist[0], wrist[1], wrist[2]], 0.5 * (elbow[3] + wrist[3]))
 }
 
 export function paws(
@@ -327,7 +137,11 @@ export function paws(
   fur: FurFn,
   head: Transform3
 ): [number, number] | undefined {
-  const desk = q.desk === 'gaming'
+  const style = deskStyle(q.desk)
+  const desk = style !== undefined
+  // Without a desk only the covering paw moves; it starts from the gaming desk's keys.
+  const { board, mouse } = style ?? deskStyles.gaming
+  const hot = hotKeys(board)
   const fallbackHot: Vec2 = [162, -36]
   const currentHot = elem(hot, q.key % hot.length, fallbackHot)
   const nextHot = elem(hot, q.nextKey % hot.length, fallbackHot)
@@ -340,12 +154,18 @@ export function paws(
     const t = viewerLeft ? 0 : cover
     if (!desk && !t) {
       m.grid(86, 46, (u, v) => fur(...folded(body, s, (u - 0.5) * tau, v)), viewerLeft)
+      m.occlude(body([s * 199, 749, 47]), body([s * 120, 905, 170]), 62)
       continue
     }
-    const xf = isKeyboard ? keyboard : mouse(q)
-    const cx = isKeyboard ? x - 6 : 0
-    const cy = isKeyboard ? y - 53 : -32
-    const h = isKeyboard ? 48 - 8 * q.press + 32 * q.lift : 74 - 2 * q.click
+    const xf = isKeyboard ? handBoard(board) : mouseFrame(q, mouse)
+    // Paw gestures (motion rows, desk only): pawL / pawR lift the viewer-left (mouse) or right (keyboard) paw up to
+    // 120 units clear of the board, and pawWave swings a lifted paw side to side at 2.5 Hz on the avatar clock.
+    const raise = desk ? (viewerLeft ? q.pawL ?? 0 : q.pawR ?? 0) : 0
+    const swing = 45 * (q.pawWave ?? 0) * smooth(0.3, 0.9, raise) * sin(tau * 2.5 * q.time)
+    const cx = (isKeyboard ? x - 6 : 0) + swing
+    const cy = isKeyboard ? y - 53 : mouse.palm[0]
+    // The pads rest on the key tops and the palm on the mouse; a press goes down by the key travel.
+    const h = (isKeyboard ? board.cap.top + 4 - board.cap.travel * q.press + 32 * q.lift : mouse.palm[1] - 2 * q.click) + 120 * raise
     const rest = desk ? xf([cx, cy, h + 42]) : body([148, 858, 171])
     // The camera is orthographic. Track the projected lip line under yaw,
     // keeping the full thickness of the curled toes in front of the cheek.

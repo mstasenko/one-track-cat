@@ -3,6 +3,7 @@ import { sculpt } from './character'
 import { Mesh, num } from './mesh'
 import { analyzeCatPhoto } from './photo'
 import type { CatProfile } from './types'
+import { sculptSuite } from '../../../../tests/sculpt-suite'
 
 const sample = analyzeCatPhoto({ width: 96, height: 96, data: new Uint8Array(96 * 96 * 4).fill(128) })
 
@@ -25,7 +26,7 @@ function teeth(m: Mesh) {
   // Follow one meridian of each crown from gum (v = 0) to tip (v = 1).
   const crowns: { x: number; height: number }[] = []
   let root = 0
-  for (const k of vertices(m, 12)) {
+  for (const k of vertices(m, 38)) {
     if (num(m.vertices, k + 6) !== 0) continue
     const v = num(m.vertices, k + 7)
     const y = num(m.vertices, k + 1)
@@ -47,7 +48,7 @@ function inspect(m: Mesh, cat: CatProfile, yaw = 0) {
   return { cornea, width: halfWidth(m, 420), guards }
 }
 
-describe('photo-driven sculpt', () => {
+describe('photo-driven sculpt', sculptSuite, () => {
   it('widens the cheeks without scaling either cornea', () => {
     const mesh = new Mesh()
     mesh.detail = 0.35

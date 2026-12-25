@@ -1,38 +1,20 @@
+import { avatarItem, avatarSlotIds, avatarSlotOptions, type AvatarSlotItem } from './avatar-items'
+import { pickRandom } from './random-pick'
 import type { MediaAnimationPreset, ProjectCanvas, ExportSource, SourceSegment, VisualOverlayBase } from './types'
 
-export const avatarHats = [
-  'none', 'beanie', 'cap', 'crown',
-  'witch', 'santa', 'antlers', 'party',
-  'wizard-sorting', 'stray-b12',
-  'stray-paperbag', 'stray-momo-hat', 'stray-sentinel',
-  'wizard-beanie-gryffindor', 'wizard-beanie-slytherin',
-  'wizard-beanie-ravenclaw', 'wizard-beanie-hufflepuff',
-  'wizard-diadem', 'wizard-snitch',
-  'angel-halo', 'demon-horns'
-] as const
+export const avatarHats = avatarSlotIds('hat')
+export const avatarGlasses = avatarSlotIds('glasses')
+export const avatarNeckwear = avatarSlotIds('neckwear')
+export const avatarPets = avatarSlotIds('pet')
 
-export const avatarGlasses = [
-  'none', 'round', 'shades', 'star',
-  'wizard-round', 'stray-visor', 'cyber-hud',
-  'stray-doc-goggles', 'wizard-spectrespecs', 'wizard-goggles'
-] as const
-
-export const avatarNeckwear = [
-  'none', 'bowtie', 'tie', 'bat-bowtie',
-  'scarf', 'gold-bowtie', 'wizard-scarf', 'wizard-tie', 'stray-harness',
-  'stray-defluxor', 'stray-outsider-scarf',
-  'wizard-scarf-slytherin', 'wizard-scarf-ravenclaw', 'wizard-scarf-hufflepuff',
-  'wizard-tie-slytherin', 'wizard-tie-ravenclaw', 'wizard-tie-hufflepuff',
-  'angel-wings', 'demon-wings', 'demon-collar', 'demon-wings-collar', 'angel-light-wings'
-] as const
-
-export const avatarDesks = ['gaming', 'none'] as const
-export const avatarLightings = ['studio', 'christmas', 'cyberpunk', 'wizard', 'stray-slums', 'angel-glow', 'demon-glow'] as const
+export const avatarDesks = ['gaming', 'compact', 'slim', 'retro', 'split', 'trackball', 'neon', 'none'] as const
+export const avatarLightings = ['studio', 'christmas', 'cyberpunk', 'wizard', 'alley-lights', 'angel-glow', 'demon-glow'] as const
 export const avatarSpeechModes = ['standard', 'ai'] as const
 
-export type AvatarHat = typeof avatarHats[number]
-export type AvatarGlasses = typeof avatarGlasses[number]
-export type AvatarNeckwear = typeof avatarNeckwear[number]
+export type AvatarHat = AvatarSlotItem<'hat'>
+export type AvatarGlasses = AvatarSlotItem<'glasses'>
+export type AvatarNeckwear = AvatarSlotItem<'neckwear'>
+export type AvatarPet = AvatarSlotItem<'pet'>
 export type AvatarDesk = typeof avatarDesks[number]
 export type AvatarLighting = typeof avatarLightings[number]
 export type AvatarSpeechMode = typeof avatarSpeechModes[number]
@@ -43,10 +25,9 @@ export interface AvatarCanvasExpansion {
 }
 
 const noCanvasExpansion: AvatarCanvasExpansion = { xPad: 0, topPad: 0 }
-const lightWingsExpansion: AvatarCanvasExpansion = { xPad: 0.42, topPad: 0.16 }
 
 export function avatarCanvasExpansion(neckwear: AvatarNeckwear): AvatarCanvasExpansion {
-  return neckwear === 'angel-light-wings' ? lightWingsExpansion : noCanvasExpansion
+  return avatarItem(neckwear)?.expand ?? noCanvasExpansion
 }
 
 function clampEvenSize(value: number): number {
@@ -82,70 +63,19 @@ export interface AvatarOption<T extends string> {
   label: string
 }
 
-export const avatarHatOptions: readonly AvatarOption<AvatarHat>[] = [
-  { value: 'none', label: 'None' },
-  { value: 'beanie', label: 'Knit Beanie' },
-  { value: 'cap', label: 'Baseball Cap' },
-  { value: 'crown', label: 'Royal Crown' },
-  { value: 'witch', label: 'Halloween Witch Hat' },
-  { value: 'santa', label: 'Christmas Santa Hat' },
-  { value: 'antlers', label: 'Christmas Reindeer Antlers' },
-  { value: 'party', label: 'New Year Party Hat' },
-  { value: 'wizard-sorting', label: 'Wizard Sorting Hat' },
-  { value: 'stray-b12', label: 'Stray B-12 Drone' },
-  { value: 'stray-paperbag', label: 'Stray Paper Bag' },
-  { value: 'stray-momo-hat', label: 'Stray Momo’s Straw Hat' },
-  { value: 'stray-sentinel', label: 'Stray Sentinel Drone' },
-  { value: 'wizard-beanie-gryffindor', label: 'Gryffindor Quidditch Beanie' },
-  { value: 'wizard-beanie-slytherin', label: 'Slytherin Quidditch Beanie' },
-  { value: 'wizard-beanie-ravenclaw', label: 'Ravenclaw Quidditch Beanie' },
-  { value: 'wizard-beanie-hufflepuff', label: 'Hufflepuff Quidditch Beanie' },
-  { value: 'wizard-diadem', label: 'Ravenclaw’s Diadem' },
-  { value: 'wizard-snitch', label: 'Golden Snitch' },
-  { value: 'angel-halo', label: 'Angel Halo' },
-  { value: 'demon-horns', label: 'Demon Horns' }
-]
-
-export const avatarGlassesOptions: readonly AvatarOption<AvatarGlasses>[] = [
-  { value: 'none', label: 'None' },
-  { value: 'round', label: 'Round Glasses' },
-  { value: 'shades', label: 'Dark Shades' },
-  { value: 'star', label: 'New Year Star Glasses' },
-  { value: 'wizard-round', label: 'Wizard Round & Scar' },
-  { value: 'stray-visor', label: 'Stray-Inspired Neon Visor' },
-  { value: 'cyber-hud', label: 'Cyberpunk AR HUD' },
-  { value: 'stray-doc-goggles', label: 'Stray Doc’s Workshop Goggles' },
-  { value: 'wizard-spectrespecs', label: 'Luna’s Spectrespecs' },
-  { value: 'wizard-goggles', label: 'Quidditch Flight Goggles' }
-]
-
-export const avatarNeckwearOptions: readonly AvatarOption<AvatarNeckwear>[] = [
-  { value: 'none', label: 'None' },
-  { value: 'bowtie', label: 'Red Bowtie' },
-  { value: 'tie', label: 'Silk Tie' },
-  { value: 'bat-bowtie', label: 'Halloween Bat Bowtie' },
-  { value: 'scarf', label: 'Winter Knit Scarf' },
-  { value: 'gold-bowtie', label: 'New Year Gold Bowtie' },
-  { value: 'wizard-scarf', label: 'Gryffindor Scarf' },
-  { value: 'wizard-tie', label: 'Gryffindor Tie' },
-  { value: 'stray-harness', label: 'Stray B-12 Harness & Backpack' },
-  { value: 'stray-defluxor', label: 'Stray Defluxor Backpack' },
-  { value: 'stray-outsider-scarf', label: 'Stray Outsider Bandana' },
-  { value: 'wizard-scarf-slytherin', label: 'Slytherin Scarf' },
-  { value: 'wizard-scarf-ravenclaw', label: 'Ravenclaw Scarf' },
-  { value: 'wizard-scarf-hufflepuff', label: 'Hufflepuff Scarf' },
-  { value: 'wizard-tie-slytherin', label: 'Slytherin Tie' },
-  { value: 'wizard-tie-ravenclaw', label: 'Ravenclaw Tie' },
-  { value: 'wizard-tie-hufflepuff', label: 'Hufflepuff Tie' },
-  { value: 'angel-wings', label: 'Angel Wings' },
-  { value: 'demon-wings', label: 'Demon Wings' },
-  { value: 'demon-collar', label: 'Demon Collar' },
-  { value: 'demon-wings-collar', label: 'Demon Wings + Collar' },
-  { value: 'angel-light-wings', label: 'Light Wings' }
-]
+export const avatarHatOptions: readonly AvatarOption<AvatarHat>[] = avatarSlotOptions('hat')
+export const avatarGlassesOptions: readonly AvatarOption<AvatarGlasses>[] = avatarSlotOptions('glasses')
+export const avatarNeckwearOptions: readonly AvatarOption<AvatarNeckwear>[] = avatarSlotOptions('neckwear')
+export const avatarPetOptions: readonly AvatarOption<AvatarPet>[] = avatarSlotOptions('pet')
 
 export const avatarDeskOptions: readonly AvatarOption<AvatarDesk>[] = [
   { value: 'gaming', label: 'Gaming Desk (Keyboard & Mouse)' },
+  { value: 'compact', label: 'Compact 60% Board & Small Mouse' },
+  { value: 'slim', label: 'Low-Profile Board & Flat Mouse' },
+  { value: 'retro', label: 'Retro Round Keys & Corded Mouse' },
+  { value: 'split', label: 'Split Ergonomic Board & Vertical Mouse' },
+  { value: 'trackball', label: 'Office Board & Trackball' },
+  { value: 'neon', label: 'Glow Board & Puck Mouse' },
   { value: 'none', label: 'No Desk' }
 ]
 
@@ -154,7 +84,7 @@ export const avatarLightingOptions: readonly AvatarOption<AvatarLighting>[] = [
   { value: 'christmas', label: 'Christmas Lights' },
   { value: 'cyberpunk', label: 'Cyberpunk Neon' },
   { value: 'wizard', label: 'Wizard Candlelight' },
-  { value: 'stray-slums', label: 'Stray Slums · Alley Lights' },
+  { value: 'alley-lights', label: 'Alley Lights' },
   { value: 'angel-glow', label: 'Heavenly Glow' },
   { value: 'demon-glow', label: 'Hellfire Glow' }
 ]
@@ -168,6 +98,7 @@ export interface AvatarSettings {
   hat: AvatarHat
   glasses: AvatarGlasses
   neckwear: AvatarNeckwear
+  pet: AvatarPet
   desk: AvatarDesk
   lighting: AvatarLighting
   expressionStrength: number
@@ -194,6 +125,7 @@ export const defaultAvatarSettings: AvatarSettings = {
   hat: 'none',
   glasses: 'none',
   neckwear: 'none',
+  pet: 'none',
   desk: 'gaming',
   lighting: 'studio',
   expressionStrength: 1,
@@ -203,10 +135,9 @@ export const defaultAvatarSettings: AvatarSettings = {
   speechMode: 'ai'
 }
 
-function pickRandom<T>(items: readonly T[], random: () => number): T {
-  const index = Math.min(items.length - 1, Math.max(0, Math.floor(random() * items.length)))
-  return items[index] as T
-}
+// Share of randomized looks with a pet, drawn apart from the hat: a pet stays a treat, most cats come without one. In
+// the hat slot pets were a quarter of the rows, so about a quarter of looks had one (and then no hat).
+const PET_CHANCE = 1 / 3
 
 function randomStepped(min: number, max: number, step: number, random: () => number): number {
   const steps = Math.max(1, Math.round((max - min) / step))
@@ -219,6 +150,9 @@ export function randomizeAvatarSettings(
   random: () => number = Math.random
 ): AvatarSettings {
   const nonEmptyHats = avatarHats.filter((item) => item !== 'none')
+  const pets = avatarPets.filter((item) => item !== 'none')
+  // The desk carries the paw animation, so Randomize swaps its style but never removes it; 'none' stays a manual choice.
+  const deskStyles = avatarDesks.filter((item) => item !== 'none')
   for (let attempt = 0; attempt < 4; attempt += 1) {
     let hat = pickRandom(avatarHats, random)
     const glasses = pickRandom(avatarGlasses, random)
@@ -226,12 +160,14 @@ export function randomizeAvatarSettings(
     if (hat === 'none' && glasses === 'none' && neckwear === 'none') {
       hat = pickRandom(nonEmptyHats, random)
     }
-    const desk = pickRandom(avatarDesks, random)
+    const desk = pickRandom(deskStyles, random)
     const lighting = pickRandom(avatarLightings, random)
+    const pet = random() < PET_CHANCE ? pickRandom(pets, random) : 'none'
     const sameLook =
       hat === current.hat &&
       glasses === current.glasses &&
       neckwear === current.neckwear &&
+      pet === current.pet &&
       desk === current.desk &&
       lighting === current.lighting
     if (sameLook && attempt < 3) continue
@@ -240,6 +176,7 @@ export function randomizeAvatarSettings(
       hat,
       glasses,
       neckwear,
+      pet,
       desk,
       lighting,
       expressionStrength: randomStepped(0.85, 1.3, 0.05, random),
@@ -279,6 +216,9 @@ export const BUILTIN_TILLY_ID = 'builtin:tilly'
 export function isBuiltinAvatarPhoto(path: string): boolean {
   return path === BUILTIN_TILLY_ID
 }
+
+/** Mean luma change per motion frame that reads as a flash: it startles the avatar and counts as a cut for its pose. */
+export const AVATAR_FLASH_DIFF = 72
 
 export interface AvatarMotionFrame {
   dx: number
@@ -362,6 +302,12 @@ export interface AvatarEncodeOptions {
   fps: number
 }
 
+export interface AvatarCacheOptions {
+  inputPaths?: string[]
+  leaseId?: string
+  includeAiStamp?: boolean
+}
+
 export interface AvatarApi {
   defaults: () => Promise<AvatarDefaults>
   pickPhoto: () => Promise<string | null>
@@ -375,5 +321,9 @@ export interface AvatarApi {
   encodeFinish: (encodeId: string) => Promise<string>
   encodeCancel: (encodeId: string) => Promise<void>
   pinPreview?: (path: string) => Promise<boolean>
+  unpinPreview?: (path: string) => Promise<void>
   releaseRendered?: (paths: string[]) => Promise<void>
+  lookupCached?: (key: string, options?: AvatarCacheOptions) => Promise<string | null>
+  storeCached?: (key: string, renderedPath: string, options?: AvatarCacheOptions) => Promise<string>
+  releaseCacheLease?: (leaseId: string) => Promise<void>
 }

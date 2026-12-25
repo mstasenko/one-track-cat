@@ -1,6 +1,9 @@
 import type { AvatarAiSpeechTrack, AvatarSettings, AvatarSpeechRawFrame, AvatarSwearSpan } from '@shared/types'
 import { directions, react, selectTurns, type DirectionKey, type ScheduledReaction, type TurnEvent } from './direction'
 import { applyDroneEvent, type DroneBox } from './drone-event'
+import { motionCatalogue } from './motion-cues'
+import { motionContext } from './motion-signals'
+import { sampleMotions, scheduleMotions, type ScheduledMotion } from './motions'
 import { aiVoiceSpans, collectReactionEvidence, mergeSpans, scheduleReactions, type TimeSpan } from './reactions'
 import { elem, mix, num, sat, smooth, sin, cos, PI, max, min, sqrt } from './mesh'
 import {
@@ -147,12 +150,17 @@ export interface AvatarPerformance {
   frames: SpeechFrame[]
   turns: TurnEvent[]
   reactions: ScheduledReaction[]
+  motions: ScheduledMotion[]
   pose: (t: number) => Partial<AvatarPose>
 }
 
 export interface AvatarPerformanceOptions {
   swearSpans?: readonly AvatarSwearSpan[]
   aiTrack?: AvatarAiSpeechTrack
+  /** Seed of the random idles; the same seed and inputs give the same frames. */
+  motionSeed?: number
+  /** False for desk 'none': no mouse is drawn, so the desk-click motion rows stay off. Default true. */
+  hasDesk?: boolean
 }
 
 /** Smooth snappy-attack (110 ms), hold (+450 ms), and gentle release (320 ms) envelope for paw-over-mouth. */
@@ -188,10 +196,6 @@ export function coverEnvelope(
     }
     return cover
   }
-}
-
-export function sampleCoverMouth(spans: readonly AvatarSwearSpan[] | undefined, t: number): number {
-  return coverEnvelope(spans)(t)
 }
 
 function blendAiSpeechPose(
@@ -242,7 +246,8 @@ export function performFromRawFrames(
     return gain >= 1 ? frame : { ...frame, energy: frame.energy * gain, f0: gain ? frame.f0 : 0 }
   }) : rawFrames)
   const { frames: f, median, high } = analysis
-  const { rests, cheers, blinks, spikes, accents, anchors } = detectEvents(f, median, high)
+  const detected = detectEvents(f, median, high)
+  const { rests, cheers, blinks, spikes, accents, anchors } = detected
   const at = (i: number): SpeechFrame => elem(f, max(0, min(f.length - 1, i)), emptyFrame)
   const mean = (i: number, r: number, k: 'speech' | 'jaw' | 'spread' | 'round' | 'tone' | 'focus' | 'power'): number => {
     let x = 0
@@ -268,6 +273,19 @@ export function performFromRawFrames(
   const coverAt = coverEnvelope(mergedSwears)
   const signals = collectReactionEvidence(f, controls, f.length / 100)
   const scheduledReactions = scheduleReactions(signals, mergedSwears, aiVoiceSpans(options.aiTrack), turns)
+  // Paw gestures need a drawn desk: without one the paws are folded under the chest.
+  const rows = options.hasDesk === false ? motionCatalogue.filter((r) => r.target !== 'paws') : motionCatalogue
+  // Clicks as the pose draws them: the mouth-cover paw keeps the button up, and without a desk no mouse is drawn,
+  // so neither leaves a click to answer.
+  const drawnControls = (t: number): Partial<GameControlPose> => {
+    const game = { ...controls(t) }
+    coverAt(t, game, controls)
+    return game
+  }
+  const motions = scheduleMotions(rows, motionContext({
+    duration: f.length / 100, detected, evidence: signals, reactions: scheduledReactions, turns, swears: mergedSwears, aiTrack: options.aiTrack,
+    controls: options.hasDesk === false ? undefined : drawnControls
+  }), options.motionSeed)
   const longRestEnds = rests.filter((r) => r.end - r.start > 21).map((r) => r.end)
   const anchorEnds = anchors.map((r) => r.end)
   const sortedCheers = [...cheers].sort((a, b) => a - b)
@@ -319,9 +337,9 @@ export function performFromRawFrames(
       bounce: fused.bounce,
       breath: 0.68 * pulse(anchorEnds, 22, -7) - 0.31 * mean(i, 25, 'power') + 0.12 * sin(t * 1.7)
     }
-    return react(q, t, scheduledReactions.find((e) => e.time <= t && t < e.end))
+    return sampleMotions(react(q, t, scheduledReactions.find((e) => e.time <= t && t < e.end)), t, motions)
   }
-  return { frames: f, turns, reactions: scheduledReactions, pose }
+  return { frames: f, turns, reactions: scheduledReactions, motions, pose }
 }
 
 export function perform(
@@ -337,11 +355,14 @@ export function applyAvatarSettings(base: Partial<AvatarPose>, settings: AvatarS
   const head = settings.headMotion
   const coverMouth = sat(base.coverMouth ?? 0)
   const rawYaw = (base.yaw ?? 0) * head
+  const pawL = (base.pawL ?? 0) * head
+  const pawR = (base.pawR ?? 0) * head
   return applyDroneEvent({
     ...base,
     hat: settings.hat,
     glasses: settings.glasses,
     neckwear: settings.neckwear,
+    pet: settings.pet,
     desk: settings.desk,
     lighting: settings.lighting,
     time,
@@ -366,6 +387,17 @@ export function applyAvatarSettings(base: Partial<AvatarPose>, settings: AvatarS
     roll: (base.roll ?? 0) * head,
     follow: (base.follow ?? 0) * head,
     bounce: (base.bounce ?? 0) * head,
-    crane: (base.crane ?? 0) * head
+    crane: (base.crane ?? 0) * head,
+    // Motion channels (motions.ts) follow the same sliders: the whisker quiver is expression, worn accessories move with the head.
+    ripple: (base.ripple ?? 0) * expr,
+    hatTilt: (base.hatTilt ?? 0) * head,
+    hatBob: (base.hatBob ?? 0) * head,
+    clothSway: (base.clothSway ?? 0) * head,
+    wingFlap: (base.wingFlap ?? 0) * head,
+    pawL,
+    pawR,
+    // A lifting paw lets go: the key under the keyboard paw (pawR) and the button under the mouse paw spring back.
+    press: (base.press ?? 0) * (1 - smooth(0, 0.1, pawR)),
+    click: (base.click ?? 0) * (1 - smooth(0, 0.1, pawL))
   }, settings, time, spanDuration, box)
 }

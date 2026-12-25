@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { sculpt } from './character'
+import { Mesh } from './mesh'
 import { createSculptQueue } from './sculpt-queue'
 import type { PreparedMesh, SculptRequest } from './sculpt-worker'
 import { analyzeCatPhoto } from './photo'
 import type { AvatarPose } from './types'
+import { sculptSuite } from '../../../../tests/sculpt-suite'
 
 function sampleCat() {
   const data = new Uint8ClampedArray(32 * 32 * 4).fill(180)
@@ -13,10 +16,10 @@ function fakeMesh(tag: number): PreparedMesh {
   const vertices = new Float32Array(32)
   vertices[0] = tag
   const indices = new Uint32Array(6)
-  return { vertices, indices, n: 2, count: 6, frame: new Float32Array(20), fur: 0, opaque: 6 }
+  return { vertices, indices, n: 2, count: 6, frame: new Float32Array(20), occluders: new Float32Array(48), lights: new Float32Array(32), fur: 0, opaque: 6 }
 }
 
-describe('sculpt-queue and sculpt-worker', () => {
+describe('sculpt-queue and sculpt-worker', sculptSuite, () => {
   const originalWorker = globalThis.Worker
 
   afterEach(() => {
@@ -108,7 +111,7 @@ describe('sculpt-queue and sculpt-worker', () => {
     await expect(q2.drawNext()).rejects.toThrow('Invalid avatar worker message')
     q2.dispose()
 
-    // Adaptive worker count scales up to 6 on >=12-core CPUs and caps at total frames.
+    // Adaptive worker count leaves two threads free, caps at 8 and at total frames.
     const originalConcurrency = navigator.hardwareConcurrency
     const countWorkers = (cores: number, total: number): number => {
       Object.defineProperty(navigator, 'hardwareConcurrency', { configurable: true, value: cores })
@@ -129,10 +132,12 @@ describe('sculpt-queue and sculpt-worker', () => {
     try {
       expect(countWorkers(24, 10)).toBe(8)
       expect(countWorkers(16, 10)).toBe(8)
-      expect(countWorkers(12, 10)).toBe(6)
+      expect(countWorkers(12, 10)).toBe(8)
       expect(countWorkers(12, 4)).toBe(4)
-      expect(countWorkers(8, 10)).toBe(4)
+      expect(countWorkers(8, 10)).toBe(6)
+      expect(countWorkers(6, 10)).toBe(4)
       expect(countWorkers(4, 10)).toBe(2)
+      expect(countWorkers(2, 10)).toBe(1)
       expect(countWorkers(1, 10)).toBe(1)
     } finally {
       Object.defineProperty(navigator, 'hardwareConcurrency', { configurable: true, value: originalConcurrency })
@@ -179,6 +184,12 @@ describe('sculpt-queue and sculpt-worker', () => {
       } as MessageEvent<SculptRequest>)
       expect(posted).toHaveLength(2)
       expect(posted[1]?.n ?? 0).toBeGreaterThan(1000)
+      // Export frames come from this worker, preview frames from the renderer's own sculpt: one frame, one light.
+      const pose: Partial<AvatarPose> = { pet: 'neon-jellyfish', time: 2.2, droneOffset: [-150, -20, 90] }
+      handler?.({ data: { pose, vertices: first.vertices.buffer, indices: first.indices.buffer } } as MessageEvent<SculptRequest>)
+      const preview = sculpt(new Mesh(), cat, pose).lights
+      expect(posted[2]?.lights[8 * 3 + 7]).toBeGreaterThan(0)
+      expect(Array.from(posted[2]?.lights ?? [])).toEqual(Array.from(preview))
     } finally {
       self.postMessage = originalPost
     }

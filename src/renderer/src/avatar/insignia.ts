@@ -2,18 +2,18 @@ import { cos, PI, sin, tau, type Mesh } from './mesh'
 import { dye, emitTri, flatDisc, polyFan, strokeStrip } from './tailoring'
 import type { Transform3, Vec2, Vec4 } from './types'
 
-export type CollectibleBadgeId = 'music' | 'outsider' | 'plant' | 'cat' | 'police' | 'neco'
-export type HouseCrest = 'lion' | 'serpent' | 'eagle' | 'badger'
+export type CollectibleBadgeId = 'music' | 'dotRing' | 'plant' | 'cat' | 'police' | 'tulip'
+export type ClubCrest = 'lion' | 'serpent' | 'eagle' | 'badger'
 
 export const collectibleOrder: readonly CollectibleBadgeId[] = [
-  'music', 'outsider', 'plant', 'cat', 'police', 'neco'
+  'music', 'dotRing', 'plant', 'cat', 'police', 'tulip'
 ]
 
 const nickel = dye('#baa995', 7)
 const darkEye = dye('#131922', 23)
 
-/** Shared two-dot + open-bottom ring Outsider sign centered at origin in local xy. */
-export function outsiderGlyph(m: Mesh, xf: Transform3, scale: number, fg: Vec4, z = 0): void {
+/** Shared two-dot + open-bottom ring sign centered at origin in local xy. */
+export function dotRingGlyph(m: Mesh, xf: Transform3, scale: number, fg: Vec4, z = 0): void {
   const dotR = 0.11 * scale
   flatDisc(m, xf, -0.34 * scale, -0.6 * scale, dotR, dotR, fg, 8, z)
   flatDisc(m, xf, 0.34 * scale, -0.6 * scale, dotR, dotR, fg, 8, z)
@@ -69,7 +69,7 @@ function drawPoliceGlyph(m: Mesh, xf: Transform3, r: number, z: number): void {
   polyFan(m, xf, pts, gold, z, [0, 0])
 }
 
-function drawNecoGlyph(m: Mesh, xf: Transform3, r: number, z: number): void {
+function drawTulipGlyph(m: Mesh, xf: Transform3, r: number, z: number): void {
   const tulip = dye('#f07f89', 18)
   const pts: Vec2[] = [
     [-0.55 * r, -0.6 * r], [-0.2 * r, -0.3 * r], [0, -0.65 * r], [0.2 * r, -0.3 * r],
@@ -81,20 +81,20 @@ function drawNecoGlyph(m: Mesh, xf: Transform3, r: number, z: number): void {
 
 const badgeFields: Record<CollectibleBadgeId, Vec4> = {
   music: dye('#182d43', 23),
-  outsider: dye('#eceadb', 23),
+  dotRing: dye('#eceadb', 23),
   plant: dye('#b84135', 23),
   cat: dye('#142e3b', 23),
   police: dye('#28405e', 23),
-  neco: dye('#276e55', 23)
+  tulip: dye('#276e55', 23)
 }
 
 const badgeGlyphs: Record<CollectibleBadgeId, (m: Mesh, xf: Transform3, r: number, z: number) => void> = {
   music: drawMusicGlyph,
-  outsider: (m, xf, r, z) => outsiderGlyph(m, xf, r, dye('#2771b7', 19), z),
+  dotRing: (m, xf, r, z) => dotRingGlyph(m, xf, r, dye('#2771b7', 19), z),
   plant: drawPlantGlyph,
   cat: drawCatGlyph,
   police: drawPoliceGlyph,
-  neco: drawNecoGlyph
+  tulip: drawTulipGlyph
 }
 
 /** 16-sided collectible pin with 1.5-unit backing, nickel border, and raised motif at z=2.4. */
@@ -162,16 +162,16 @@ function drawBadger(m: Mesh, xf: Transform3, s: number, hw: number, primary: Vec
   flatDisc(m, xf, 0, 0.37 * s, 0.11 * s, 0.11 * s, darkEye, 6, z + 0.55)
 }
 
-const crestDrawers: Record<HouseCrest, (m: Mesh, xf: Transform3, s: number, hw: number, primary: Vec4, trim: Vec4, z: number) => void> = {
+const crestDrawers: Record<ClubCrest, (m: Mesh, xf: Transform3, s: number, hw: number, primary: Vec4, trim: Vec4, z: number) => void> = {
   lion: drawLion,
   serpent: drawSerpent,
   eagle: drawEagle,
   badger: drawBadger
 }
 
-/** Seven-point house crest shield kept under 180 triangles with optional detail stitching. */
-export function drawHouseCrest(
-  m: Mesh, xf: Transform3, scale: number, crest: HouseCrest,
+/** Seven-point club crest shield kept under 180 triangles with optional detail stitching. */
+export function drawClubCrest(
+  m: Mesh, xf: Transform3, scale: number, crest: ClubCrest,
   primary: Vec4, trim: Vec4, metal: Vec4, tiePin = false
 ): void {
   const outer = scalePts(shieldOutline, scale)
@@ -208,15 +208,15 @@ export function drawHouseCrest(
   }
 }
 
-const b12Font: readonly (readonly string[])[] = [
+const unitFont: readonly (readonly string[])[] = [
   ['110', '101', '110', '101', '110'], // B
   ['001', '010', '010', '010', '100'], // /
   ['010', '110', '010', '010', '111'], // 1
   ['110', '001', '010', '100', '111']  // 2
 ]
 
-/** Crisp B/12 stroke badge; collapses to a slash and two ticks below 0.5 detail. */
-export function drawB12Label(m: Mesh, xf: Transform3, width: number, height: number, fg: Vec4, full: boolean): void {
+/** Crisp stroked unit badge; collapses to a slash and two ticks below 0.5 detail. */
+export function drawUnitLabel(m: Mesh, xf: Transform3, width: number, height: number, fg: Vec4, full: boolean): void {
   if (!full) {
     strokeStrip(m, xf, [[-width * 0.14, height * 0.32], [width * 0.14, -height * 0.32]], height * 0.11, fg, 0, false)
     strokeStrip(m, xf, [[-width * 0.38, -height * 0.18], [-width * 0.24, -height * 0.18]], height * 0.11, fg, 0, false)
@@ -227,7 +227,7 @@ export function drawB12Label(m: Mesh, xf: Transform3, width: number, height: num
   const ch = height / 5
   const hw = cw * 0.48
   const hh = ch * 0.48
-  b12Font.forEach((rows, ci) => {
+  unitFont.forEach((rows, ci) => {
     const ox = -width * 0.5 + ci * 4 * cw
     rows.forEach((row, ry) => {
       const cy = -height * 0.5 + (ry + 0.5) * ch

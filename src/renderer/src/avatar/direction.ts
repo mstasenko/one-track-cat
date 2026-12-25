@@ -216,6 +216,7 @@ export function directions(keys: readonly DirectionKey[], turns: readonly TurnEv
   }
 
   return (t, game, beat, exclaim, sass, coverAt): DirectionPose => {
+    const [jx, jy] = gazeJump(t)
     const [a, b, c, camera] = at(t)
     const [lx] = at(t - 0.105)
     const [gx, gy] = at(t + 0.083)
@@ -245,11 +246,27 @@ export function directions(keys: readonly DirectionKey[], turns: readonly TurnEv
       roll: roll * (1 - 0.82 * weight),
       follow,
       crane: focus * 0.72 + exclaim * 0.53 + 0.19 * beat,
-      gazeX: limit(((gx - a) * 0.022 + 0.0026 * tracking - 0.005 * a * camera) * (1 - weight) + Math.sign(target) * 0.32 * glance, 0.36),
-      gazeY: limit((gy - pitch) * 0.017 + 0.09 * screen - 0.11 * exclaim, 0.23),
+      gazeX: limit(((gx - a) * 0.022 + 0.0026 * tracking - 0.005 * a * camera + jx) * (1 - weight) + Math.sign(target) * 0.32 * glance, 0.36),
+      gazeY: limit((gy - pitch) * 0.017 + 0.09 * screen - 0.11 * exclaim + jy * (1 - weight), 0.23),
       droneX: hx + 1.16 * sx,
       droneY: hy + 0.94 * sy,
       droneZ: sx * 1.7
     }
   }
+}
+
+const jumpHash = (k: number, salt: number): number => {
+  const x = Math.sin(k * 127.1 + salt * 311.7) * 43758.5453
+  return x - Math.floor(x)
+}
+const jumpAt = (k: number): number => 1.55 * k + 0.95 * (jumpHash(k, 0) - 0.5)
+
+/** Idle gaze jumps: a small fixation offset that changes every 0.6 to 2.5 s (slots of 1.55 s, each jump moved by
+ * at most +-0.475 s) with a 40 ms saccade, read from the time alone so seeking and the workers agree. */
+export function gazeJump(t: number): [number, number] {
+  let k = Math.floor(t / 1.55 + 0.5)
+  if (jumpAt(k) > t) k -= 1
+  const offset = (j: number): [number, number] => [0.07 * (jumpHash(j, 1) - 0.5) * 2, 0.04 * (jumpHash(j, 2) - 0.5) * 2]
+  const [ax, ay] = offset(k - 1), [bx, by] = offset(k), w = smooth(0, 0.04, t - jumpAt(k))
+  return [mix(ax, bx, w), mix(ay, by, w)]
 }

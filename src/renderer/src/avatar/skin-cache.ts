@@ -1,10 +1,9 @@
 import { abs, bell, cos, max, mix, num, PI, profile, sat, sin, smooth } from './mesh'
+import { eyeW, eyeX, FACE_TERMS, faceRest } from './face'
 import { coatX, sampleMarking } from './furnishings'
 import { lip, lipFadeAt, muzzleShade, oralSteps, skull } from './profiles'
 import type { CatProfile, Vec3 } from './types'
 
-export const eyeX = 82
-export const eyeW = 36
 export const skinCuts = [0, Math.asin(46 / 180), Math.asin(118 / 180), PI / 2, PI] as const
 export const skinSteps = [oralSteps, 40, 26, 40] as const
 export const skinRegionRows = [38, 40, 48] as const
@@ -19,8 +18,8 @@ export interface SkinInvariant {
   readonly blend0: Float64Array
   readonly blend1: Float64Array
   readonly U: Float64Array
-  readonly sections: readonly (readonly number[])[]
-  readonly socket: Float64Array
+  /** faceRest() terms, FACE_TERMS per vertex. */
+  readonly face: Float64Array
   readonly lenNoLip: Float64Array
   readonly sweep: Float64Array
   readonly dirY: Float64Array
@@ -65,8 +64,7 @@ function buildSkinInvariant(tbl: SkinColumnTable, part: number, region: number):
   const blend0 = new Float64Array(len)
   const blend1 = new Float64Array(len)
   const U = new Float64Array(len)
-  const sections: (readonly number[])[] = Array.from({ length: len })
-  const socket = new Float64Array(len)
+  const face = new Float64Array(len * FACE_TERMS)
   const lenNoLip = new Float64Array(len)
   const sweep = new Float64Array(len)
   const dirY = new Float64Array(len)
@@ -96,6 +94,7 @@ function buildSkinInvariant(tbl: SkinColumnTable, part: number, region: number):
       const sec = profile(skull, yv)
       const uVal = coatX(num(tbl.baseA, i), yv, sec)
       const sk = back ? 100 : Math.hypot(max(0, abs(xx - eyeX) - eyeW), yv - edge)
+      faceRest(yv, hv - sm, sk, sec, num(tbl.sinA, i), cs, face, idx * FACE_TERMS)
       const nose = bell(xx / 38) * bell((yv - 440) / 27)
       h[idx] = hv
       y[idx] = yv
@@ -104,8 +103,6 @@ function buildSkinInvariant(tbl: SkinColumnTable, part: number, region: number):
       blend0[idx] = smooth(0, 1, tv0 + tv0 * (1 - tv0) * (1 - sd))
       blend1[idx] = smooth(0, 1, tv1 + tv1 * (1 - tv1) * (1 - sd))
       U[idx] = uVal
-      sections[idx] = sec
-      socket[idx] = sk
       lenNoLip[idx] = (5.2 + 1.1 * bell((yv - 426) / 50) + 1.95 * smooth(0.68, 0.26, cs)) * mix(0.11, 1, smooth(1, 13, sk)) * (1 - 0.98 * nose)
       sweep[idx] = 0.32 + 0.67 * bell((yv - 409) / 72)
       dirY[idx] = 0.69 * Math.tanh((yv - 350) / 48) + 0.34 * smooth(0.6, -0.7, cs)
@@ -114,7 +111,7 @@ function buildSkinInvariant(tbl: SkinColumnTable, part: number, region: number):
       lipFadeBase[idx] = back ? 0 : lipFadeAt(xx, yv - sm)
     }
   }
-  return { h, y, t0, t1, blend0, blend1, U, sections, socket, lenNoLip, sweep, dirY, X, shade, lipFadeBase }
+  return { h, y, t0, t1, blend0, blend1, U, face, lenNoLip, sweep, dirY, X, shade, lipFadeBase }
 }
 
 function buildSkinPartTable(part: number, detail: number): SkinColumnTable {

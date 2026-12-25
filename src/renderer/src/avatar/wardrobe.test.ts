@@ -8,21 +8,24 @@ import {
   avatarLightings,
   avatarNeckwear,
   avatarNeckwearOptions,
+  avatarPets,
   defaultAvatarSettings
 } from '@shared/avatar-types'
 import { validateAvatarSettings } from '../../../main/avatar-validation'
+import { avatarItems } from '@shared/avatar-items'
 import { Mesh, num, rgb } from './mesh'
 import { sculpt } from './character'
 import { analyzeCatPhoto } from './photo'
 import { lightCue } from './illumination'
-import { housePattern } from './finishes'
+import { clubPattern } from './finishes'
 import { fragment } from './shaders'
-import { floatingFrame, isFittedHat, isFloating, isNewEyewear, isPack, neckFit, opticalTransform, packFrame } from './fit'
-import { drawHouseCrest, drawPin, collectibleOrder, type HouseCrest } from './insignia'
-import { houses } from './hogwarts'
+import { floatingFrame, isFittedHat, isFloating, isPack, neckFit, opticalTransform, packFrame } from './fit'
+import { drawClubCrest, drawPin, collectibleOrder, type ClubCrest } from './insignia'
+import { clubs } from './wizard-club'
 import { neutralPose } from './profiles'
 import { outfit } from './outfit'
 import type { AvatarPose, Transform3, Vec3 } from './types'
+import { sculptSuite } from '../../../../tests/sculpt-suite'
 
 function sampleCat() {
   const data = new Uint8ClampedArray(96 * 96 * 4)
@@ -73,11 +76,13 @@ function isolateOutfitTris(pose: Partial<AvatarPose>, detail: number): { tris: n
   return { tris: m.count / 3, verts: m.n, m, opaqueEnd }
 }
 
-describe('Avatar wardrobe specification', () => {
+describe('Avatar wardrobe specification', sculptSuite, () => {
   it('registers exact option counts, unique IDs, updated labels, and validates legacy & new IDs', () => {
-    expect(avatarHats).toHaveLength(21)
-    expect(avatarGlasses).toHaveLength(10)
-    expect(avatarNeckwear).toHaveLength(22)
+    // Every catalogue row of a slot, plus 'none'; the shipped ids and their order are pinned by the picker golden.
+    const rows = (slot: string): number => avatarItems.filter((item) => item.slot === slot).length + 1
+    expect(avatarHats).toHaveLength(rows('hat'))
+    expect(avatarGlasses).toHaveLength(rows('glasses'))
+    expect(avatarNeckwear).toHaveLength(rows('neckwear'))
     expect(avatarLightings).toHaveLength(7)
 
     expect(avatarHatOptions.map((o) => o.value)).toEqual([...avatarHats])
@@ -91,11 +96,11 @@ describe('Avatar wardrobe specification', () => {
     expect(new Set(avatarLightings).size).toBe(avatarLightings.length)
 
     const labelOf = <T extends string>(opts: readonly { value: T; label: string }[], id: T) => opts.find((o) => o.value === id)?.label
-    expect(labelOf(avatarGlassesOptions, 'stray-visor')).toBe('Stray-Inspired Neon Visor')
-    expect(labelOf(avatarNeckwearOptions, 'stray-harness')).toBe('Stray B-12 Harness & Backpack')
-    expect(labelOf(avatarNeckwearOptions, 'wizard-scarf')).toBe('Gryffindor Scarf')
-    expect(labelOf(avatarNeckwearOptions, 'wizard-tie')).toBe('Gryffindor Tie')
-    expect(labelOf(avatarLightingOptions, 'stray-slums')).toBe('Stray Slums · Alley Lights')
+    expect(labelOf(avatarGlassesOptions, 'neon-band-visor')).toBe('Neon Band Visor')
+    expect(labelOf(avatarNeckwearOptions, 'alley-harness-pack')).toBe('Canvas Harness Pack')
+    expect(labelOf(avatarNeckwearOptions, 'wizard-club-scarf-red')).toBe('Club Scarf, Red & Gold')
+    expect(labelOf(avatarNeckwearOptions, 'wizard-club-tie-red')).toBe('Club Tie, Red & Gold')
+    expect(labelOf(avatarLightingOptions, 'alley-lights')).toBe('Alley Lights')
 
     expect(labelOf(avatarHatOptions, 'angel-halo')).toBe('Angel Halo')
     expect(labelOf(avatarHatOptions, 'demon-horns')).toBe('Demon Horns')
@@ -110,14 +115,12 @@ describe('Avatar wardrobe specification', () => {
     for (const hat of avatarHats) validateAvatarSettings({ ...defaultAvatarSettings, hat })
     for (const glasses of avatarGlasses) validateAvatarSettings({ ...defaultAvatarSettings, glasses })
     for (const neckwear of avatarNeckwear) validateAvatarSettings({ ...defaultAvatarSettings, neckwear })
+    for (const pet of avatarPets) validateAvatarSettings({ ...defaultAvatarSettings, pet })
     for (const lighting of avatarLightings) validateAvatarSettings({ ...defaultAvatarSettings, lighting })
   })
 
   it('keeps fit predicates, uncovered-root flag, lighting mode 4, and shader integration accurate', () => {
-    expect(isFloating('stray-b12')).toBe(true)
-    expect(isFloating('stray-sentinel')).toBe(true)
-    expect(isFloating('wizard-snitch')).toBe(true)
-    expect(isFloating('stray-paperbag')).toBe(false)
+    expect(isFloating('alley-paper-bag')).toBe(false)
     expect(isFloating('angel-halo')).toBe(true)
     expect(isFittedHat('demon-horns')).toBe(true)
     expect(isPack('angel-wings')).toBe(true)
@@ -125,41 +128,54 @@ describe('Avatar wardrobe specification', () => {
     expect(isPack('demon-wings')).toBe(true)
     expect(isPack('demon-wings-collar')).toBe(true)
     expect(isPack('demon-collar')).toBe(false)
-    expect(isPack('stray-harness')).toBe(true)
-    expect(isPack('stray-defluxor')).toBe(true)
-    expect(isPack('stray-outsider-scarf')).toBe(false)
-    expect(isFittedHat('stray-momo-hat')).toBe(true)
+    expect(isPack('alley-harness-pack')).toBe(true)
+    expect(isPack('neon-lamp-pack')).toBe(true)
+    expect(isPack('alley-pin-bandana')).toBe(false)
+    expect(isFittedHat('alley-straw-hat')).toBe(true)
     expect(isFittedHat('wizard-diadem')).toBe(true)
-    expect(isNewEyewear('stray-doc-goggles')).toBe(true)
-    expect(isNewEyewear('round')).toBe(false)
 
     const cat = sampleCat()
     const m = new Mesh()
     m.detail = 0.35
-    for (const hat of ['stray-b12', 'stray-sentinel', 'wizard-snitch', 'angel-halo'] as const) {
+    // A band (diadem), horns and a pet leave the ears up and uncovered; a pet leaves a covering hat as it is.
+    for (const pet of ['neon-helper-drone', 'neon-patrol-drone', 'wizard-winged-orb'] as const) {
+      sculpt(m, cat, { pet, desk: 'none' })
+      expect(m.frame[19]).toBe(1)
+      sculpt(m, cat, { pet, hat: 'alley-paper-bag', desk: 'none' })
+      expect(m.frame[19]).toBe(0)
+    }
+    for (const hat of ['angel-halo', 'wizard-diadem', 'demon-horns'] as const) {
       sculpt(m, cat, { hat, desk: 'none' })
       expect(m.frame[19]).toBe(1)
     }
-    for (const hat of ['stray-paperbag', 'stray-momo-hat', 'wizard-beanie-ravenclaw', 'wizard-diadem', 'demon-horns'] as const) {
+    for (const hat of ['alley-paper-bag', 'alley-straw-hat', 'wizard-club-beanie-blue'] as const) {
       sculpt(m, cat, { hat, desk: 'none' })
       expect(m.frame[19]).toBe(0)
     }
 
     const q0 = lightCue({ lighting: 'studio', time: 1 })
     expect(q0[0]).toBe(0)
-    const s0 = lightCue({ lighting: 'stray-slums', time: 0 })
-    const s10 = lightCue({ lighting: 'stray-slums', time: 10 })
+    const s0 = lightCue({ lighting: 'alley-lights', time: 0 })
+    const s10 = lightCue({ lighting: 'alley-lights', time: 10 })
     expect(s0[0]).toBe(4)
     expect(s10[0]).toBe(4)
     for (let i = 0; i < 24; i += 1) expect(s0[i]).toBeCloseTo(s10[i] ?? 0, 5)
     expect(lightCue({ lighting: 'angel-glow' })[0]).toBe(5)
     expect(lightCue({ lighting: 'demon-glow' })[0]).toBe(6)
-    expect(fragment).toContain(housePattern)
+    expect(fragment).toContain(clubPattern)
+  })
+
+  it('gives every material id one branch of the fragment shader', () => {
+    // A second branch further down the else-if chain is dead code: fleece (12) was shaded as tooth enamel.
+    const ids = [...fragment.matchAll(/\}else if\(((?:id==\d+\|\|)*id==\d+)\)\{/g)]
+      .flatMap((match) => [...(match[1] ?? '').matchAll(/\d+/g)].map(Number))
+    expect(ids).toContain(12)
+    expect(ids.length).toBe(new Set(ids).size)
   })
 
   it('separates the scanner and nimbus from their opaque mounts', () => {
-    for (const hat of ['stray-sentinel', 'angel-halo'] as const) {
-      const { m, opaqueEnd } = isolateOutfitTris({ hat }, 0.35)
+    for (const item of [{ pet: 'neon-patrol-drone' }, { hat: 'angel-halo' }] as const) {
+      const { m, opaqueEnd } = isolateOutfitTris(item, 0.35)
       expect(opaqueEnd).toBeGreaterThan(0)
       expect(m.count).toBeGreaterThan(opaqueEnd)
       const pass = (start: number, end: number) => new Set(
@@ -170,10 +186,10 @@ describe('Avatar wardrobe specification', () => {
     }
   })
 
-  it('matches the moving scanner to the patrol and alert LEDs', () => {
+  it('matches the moving scanner to the patrol LEDs, and to the amber ones facing the cat', () => {
     const beamX = new Set<number>()
-    for (const [time, hex] of [[0, '#28d7ff'], [2.5, '#ff9428']] as const) {
-      const { m, opaqueEnd } = isolateOutfitTris({ hat: 'stray-sentinel', time }, 0.35)
+    for (const [time, hex] of [[0, '#28d7ff'], [2.5, '#ffad42']] as const) {
+      const { m, opaqueEnd } = isolateOutfitTris({ pet: 'neon-patrol-drone', time }, 0.35)
       const first = 16 * (m.indices[opaqueEnd] ?? -1)
       const light = m.vertices.slice(first + 8, first + 11)
       expect(light).toEqual(new Float32Array(rgb(hex)))
@@ -292,7 +308,7 @@ describe('Avatar wardrobe specification', () => {
     m.detail = detail
     sculpt(m, sampleCat(), {
       hat: 'angel-halo', neckwear: 'angel-light-wings', lighting: 'angel-glow', desk: 'gaming',
-      yaw: 75, open: 0.8, glasses: 'stray-doc-goggles', fluffScale: 1.5, time: 0.625
+      yaw: 75, open: 0.8, glasses: 'alley-workshop-goggles', fluffScale: 1.5, time: 0.625
     })
     assertMeshValid(m)
   })
@@ -303,14 +319,14 @@ describe('Avatar wardrobe specification', () => {
     for (const [hat, neckwear] of [['angel-halo', 'angel-wings'], ['demon-horns', 'demon-wings-collar']] as const) {
       sculpt(m, cat, {
         hat, neckwear, desk: 'gaming', yaw: 75, pitch: 15, roll: -12, earL: 1, earR: -1,
-        hype: 1, open: 0.8, glasses: 'stray-doc-goggles', fluffScale: 1.5, time: 0.625
+        hype: 1, open: 0.8, glasses: 'alley-workshop-goggles', fluffScale: 1.5, time: 0.625
       })
       assertMeshValid(m)
     }
   })
 
-  it('emits exact house dyes, modes, stripe materials, crest budgets, and keeps winter scarf on id 14', () => {
-    for (const rec of Object.values(houses)) {
+  it('emits exact club dyes, modes, stripe materials, crest budgets, and keeps winter scarf on id 14', () => {
+    for (const rec of Object.values(clubs)) {
       const scarf = isolateOutfitTris({ neckwear: rec.scarf }, 0.5)
       const tie = isolateOutfitTris({ neckwear: rec.tie }, 0.5)
       const beanie = isolateOutfitTris({ hat: rec.beanie }, 0.5)
@@ -343,14 +359,14 @@ describe('Avatar wardrobe specification', () => {
     }
     expect(foundWinter).toBe(true)
 
-    const crests: readonly HouseCrest[] = ['lion', 'serpent', 'eagle', 'badger']
+    const crests: readonly ClubCrest[] = ['lion', 'serpent', 'eagle', 'badger']
     const base = rgb('#193f82')
     const trim = rgb('#be824a')
     for (const crest of crests) {
       for (const detail of [0.35, 1]) {
         const m = new Mesh()
         m.detail = detail
-        drawHouseCrest(m, (p) => p, 15, crest, [...base, 19], [...trim, 19], [...trim, 7], detail === 1)
+        drawClubCrest(m, (p) => p, 15, crest, [...base, 19], [...trim, 19], [...trim, 7], detail === 1)
         expect(m.count / 3).toBeLessThanOrEqual(180)
       }
     }
@@ -361,8 +377,15 @@ describe('Avatar wardrobe specification', () => {
     }
   })
 
-  it('keeps optical passes strictly separated, drives Snitch flutter deterministically, and stays within .35 budgets', () => {
-    for (const glasses of ['stray-visor', 'stray-doc-goggles', 'wizard-spectrespecs', 'wizard-goggles'] as const) {
+  it('slips loose lenses down the nose on a deep nod only', () => {
+    const at = (pitch: number, slides: boolean): Vec3 => opticalTransform({ ...neutralPose, pitch }, (p) => p, slides)([84, 366, 213])
+    expect(at(7, true)[1] - at(7, false)[1]).toBeCloseTo(12, 5)
+    expect(at(2, true)).toEqual(at(2, false))
+    expect(at(0, true)).toEqual(at(0, false))
+  })
+
+  it('keeps optical passes strictly separated, drives the winged orb flutter deterministically, and stays within .35 budgets', () => {
+    for (const glasses of ['neon-band-visor', 'alley-workshop-goggles', 'wizard-novelty-specs', 'wizard-goggles'] as const) {
       const { m, opaqueEnd } = isolateOutfitTris({ glasses }, 0.35)
       let opaqueGlass = 0
       let lensGlass = 0
@@ -381,13 +404,13 @@ describe('Avatar wardrobe specification', () => {
       }
       expect(opaqueGlass).toBe(0)
       expect(lensGlass).toBeGreaterThan(0)
-      expect(visorFlag > 0).toBe(glasses === 'stray-visor')
+      expect(visorFlag > 0).toBe(glasses === 'neon-band-visor')
     }
 
-    // Companion bounds & absolute-time flutter determinism.
-    const a = isolateOutfitTris({ hat: 'wizard-snitch', time: 0 }, 0.35)
-    const b = isolateOutfitTris({ hat: 'wizard-snitch', time: 0.04 }, 0.35)
-    const aAgain = isolateOutfitTris({ hat: 'wizard-snitch', time: 0 }, 0.35)
+    // Pet bounds & absolute-time flutter determinism.
+    const a = isolateOutfitTris({ pet: 'wizard-winged-orb', time: 0 }, 0.35)
+    const b = isolateOutfitTris({ pet: 'wizard-winged-orb', time: 0.04 }, 0.35)
+    const aAgain = isolateOutfitTris({ pet: 'wizard-winged-orb', time: 0 }, 0.35)
     expect(a.m.vertices[0]).toBe(aAgain.m.vertices[0])
     let moved = false
     for (let i = 0; i < Math.min(a.m.n, b.m.n) * 16; i += 16) {
@@ -397,10 +420,10 @@ describe('Avatar wardrobe specification', () => {
 
     const idBody = (p: Vec3): Vec3 => p
     const ff = floatingFrame({ ...neutralPose, droneX: 99, droneY: -99, droneZ: 99, yaw: 90, time: Number.NaN }, idBody)
-    expect(ff.center[0]).toBeGreaterThanOrEqual(892)
-    expect(ff.center[0]).toBeLessThanOrEqual(937)
+    expect(ff.center[0]).toBeGreaterThanOrEqual(825)
+    expect(ff.center[0]).toBeLessThanOrEqual(898)
     expect(ff.center[1]).toBeGreaterThanOrEqual(125)
-    expect(ff.center[1]).toBeLessThanOrEqual(212)
+    expect(ff.center[1]).toBeLessThanOrEqual(250)
     expect(Number.isFinite(ff.theta)).toBe(true)
     const gXf = opticalTransform({ ...neutralPose, yaw: 60, coverMouth: 1 }, (p) => p)
     expect(gXf([150, 350, 170]).every(Number.isFinite)).toBe(true)
@@ -409,24 +432,25 @@ describe('Avatar wardrobe specification', () => {
     expect(packFrame(idBody)([0, 0, 0]).every(Number.isFinite)).toBe(true)
 
     // Incremental .35 triangle ceilings from §9.
-    expect(isolateOutfitTris({ hat: 'stray-b12' }, 0.35).tris).toBeLessThanOrEqual(2400)
-    expect(isolateOutfitTris({ hat: 'stray-sentinel' }, 0.35).tris).toBeLessThanOrEqual(2400)
-    expect(isolateOutfitTris({ hat: 'wizard-snitch' }, 0.35).tris).toBeLessThanOrEqual(2400)
-    expect(isolateOutfitTris({ hat: 'stray-paperbag' }, 0.35).tris).toBeLessThanOrEqual(2400)
-    expect(isolateOutfitTris({ hat: 'stray-momo-hat' }, 0.35).tris).toBeLessThanOrEqual(2400)
+    expect(isolateOutfitTris({ pet: 'neon-helper-drone' }, 0.35).tris).toBeLessThanOrEqual(2400)
+    // Measured with the roundness floor (tubes of 2 units or more keep 6 sides): 2,150 before it.
+    expect(isolateOutfitTris({ pet: 'neon-patrol-drone' }, 0.35).tris).toBeLessThanOrEqual(2750)
+    expect(isolateOutfitTris({ pet: 'wizard-winged-orb' }, 0.35).tris).toBeLessThanOrEqual(2400)
+    expect(isolateOutfitTris({ hat: 'alley-paper-bag' }, 0.35).tris).toBeLessThanOrEqual(2400)
+    expect(isolateOutfitTris({ hat: 'alley-straw-hat' }, 0.35).tris).toBeLessThanOrEqual(2400)
     expect(isolateOutfitTris({ hat: 'wizard-diadem' }, 0.35).tris).toBeLessThanOrEqual(2400)
-    expect(isolateOutfitTris({ hat: 'wizard-beanie-gryffindor' }, 0.35).tris).toBeLessThanOrEqual(2400)
-    expect(isolateOutfitTris({ glasses: 'stray-visor' }, 0.35).tris).toBeLessThanOrEqual(2200)
-    expect(isolateOutfitTris({ glasses: 'stray-doc-goggles' }, 0.35).tris).toBeLessThanOrEqual(2200)
-    expect(isolateOutfitTris({ glasses: 'wizard-spectrespecs' }, 0.35).tris).toBeLessThanOrEqual(2200)
+    expect(isolateOutfitTris({ hat: 'wizard-club-beanie-red' }, 0.35).tris).toBeLessThanOrEqual(2400)
+    expect(isolateOutfitTris({ glasses: 'neon-band-visor' }, 0.35).tris).toBeLessThanOrEqual(2200)
+    expect(isolateOutfitTris({ glasses: 'alley-workshop-goggles' }, 0.35).tris).toBeLessThanOrEqual(2200)
+    expect(isolateOutfitTris({ glasses: 'wizard-novelty-specs' }, 0.35).tris).toBeLessThanOrEqual(2200)
     expect(isolateOutfitTris({ glasses: 'wizard-goggles' }, 0.35).tris).toBeLessThanOrEqual(2200)
-    expect(isolateOutfitTris({ neckwear: 'stray-outsider-scarf' }, 0.35).tris).toBeLessThanOrEqual(2500)
-    expect(isolateOutfitTris({ neckwear: 'wizard-scarf-ravenclaw' }, 0.35).tris).toBeLessThanOrEqual(2500)
-    expect(isolateOutfitTris({ neckwear: 'wizard-tie-hufflepuff' }, 0.35).tris).toBeLessThanOrEqual(2500)
-    expect(isolateOutfitTris({ neckwear: 'stray-harness' }, 0.35).tris).toBeLessThanOrEqual(3900)
-    expect(isolateOutfitTris({ neckwear: 'stray-defluxor' }, 0.35).tris).toBeLessThanOrEqual(4900)
+    expect(isolateOutfitTris({ neckwear: 'alley-pin-bandana' }, 0.35).tris).toBeLessThanOrEqual(2500)
+    expect(isolateOutfitTris({ neckwear: 'wizard-club-scarf-blue' }, 0.35).tris).toBeLessThanOrEqual(2500)
+    expect(isolateOutfitTris({ neckwear: 'wizard-club-tie-yellow' }, 0.35).tris).toBeLessThanOrEqual(2500)
+    expect(isolateOutfitTris({ neckwear: 'alley-harness-pack' }, 0.35).tris).toBeLessThanOrEqual(3900)
+    expect(isolateOutfitTris({ neckwear: 'neon-lamp-pack' }, 0.35).tris).toBeLessThanOrEqual(4900)
 
-    const combo = isolateOutfitTris({ hat: 'stray-sentinel', glasses: 'wizard-spectrespecs', neckwear: 'stray-defluxor' }, 0.35)
+    const combo = isolateOutfitTris({ pet: 'neon-patrol-drone', glasses: 'wizard-novelty-specs', neckwear: 'neon-lamp-pack' }, 0.35)
     expect(combo.tris).toBeLessThanOrEqual(9500)
     expect(combo.verts).toBeLessThanOrEqual(9000)
 
@@ -435,12 +459,13 @@ describe('Avatar wardrobe specification', () => {
     for (const detail of [0.15, 0.35, 0.42, 0.5, 1]) {
       full.detail = detail
       sculpt(full, cat, {
-        hat: detail === 1 ? 'stray-momo-hat' : 'stray-sentinel',
-        glasses: detail === 1 ? 'stray-doc-goggles' : 'wizard-spectrespecs',
-        neckwear: detail === 1 ? 'stray-defluxor' : 'stray-outsider-scarf',
+        hat: detail === 1 ? 'alley-straw-hat' : 'none',
+        pet: 'neon-patrol-drone',
+        glasses: detail === 1 ? 'alley-workshop-goggles' : 'wizard-novelty-specs',
+        neckwear: detail === 1 ? 'neon-lamp-pack' : 'alley-pin-bandana',
         desk: 'gaming', open: 0.9, yawn: detail === 0.5 ? 1 : 0, coverMouth: detail === 0.42 ? 1 : 0, yaw: 35, time: 2.5
       })
       assertMeshValid(full)
     }
-  }, 20_000)
+  })
 })

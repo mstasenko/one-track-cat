@@ -1,13 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest'
-import {
-  avatarDesks,
-  avatarGlasses,
-  avatarHats,
-  avatarLightings,
-  avatarNeckwear,
-  defaultAvatarSettings
-} from '@shared/avatar-types'
+import { avatarDesks, avatarLightings, defaultAvatarSettings } from '@shared/avatar-types'
 import { Mesh, profile } from './mesh'
 import { comb } from './groom'
 import { sculpt } from './character'
@@ -20,6 +13,7 @@ import { analyzeSpeech, applyAvatarSettings, perform } from './speech'
 import { mandible } from './articulation'
 import { createAvatarRenderer } from './webgl'
 import type { AvatarPose } from './types'
+import { sculptSuite } from '../../../../tests/sculpt-suite'
 
 function syntheticPortrait(width = 160, height = 160, brightEyes = true, oblique = false): {
   data: Uint8ClampedArray
@@ -86,7 +80,7 @@ function syntheticSpeech(seconds = 2.4, rate = 16000): Float32Array {
   return samples
 }
 
-describe('3D Cat Avatar engine', () => {
+describe('3D Cat Avatar engine', sculptSuite, () => {
   it('analyzes frontal, fallback, and oblique cat portraits and projects coat atlas', () => {
     const frontal = analyzeCatPhoto(syntheticPortrait(160, 160, true, false))
     expect(frontal.found).toBe(true)
@@ -108,7 +102,7 @@ describe('3D Cat Avatar engine', () => {
     const built = atlas({ data: baseCoat }, frontal)
     expect(built.length).toBe(1024 * 1024 * 4)
     expect(projectCoat(baseCoat, oblique).length).toBe(1024 * 1024 * 4)
-  }, 15_000)
+  })
 
   it('interpolates every section channel and keeps previous samples independent', () => {
     const sections = [[0, 1, 0], [1, 3, 4], [3, 7, 0], [4, 9, 0]]
@@ -139,24 +133,12 @@ describe('3D Cat Avatar engine', () => {
     }
   })
 
-  it('sculpts all wardrobe combinations, desks, expressions, and jaw articulation cleanly', () => {
+  // Every wardrobe item is sculpted, at full detail and checked exactly, by item-golden.test.ts.
+  it('sculpts all desks, expressions, and jaw articulation cleanly', () => {
     const cat = analyzeCatPhoto(syntheticPortrait(96, 96, true, false))
     const mesh = new Mesh()
     mesh.detail = 0.15
 
-    for (const hat of avatarHats) {
-      sculpt(mesh, cat, { hat, glasses: 'none', neckwear: 'none', desk: 'none', open: 0.4, yaw: 20 })
-      expect(mesh.n).toBeGreaterThan(100)
-      expect(mesh.count).toBeGreaterThan(100)
-    }
-    for (const glasses of avatarGlasses) {
-      sculpt(mesh, cat, { hat: 'none', glasses, neckwear: 'none', desk: 'none', open: 0.9, spread: 0.4, yaw: -35 })
-      expect(mesh.opaque).toBeGreaterThan(0)
-    }
-    for (const neckwear of avatarNeckwear) {
-      sculpt(mesh, cat, { hat: 'none', glasses: 'none', neckwear, desk: 'none', yaw: 55 })
-      expect(mesh.count).toBeGreaterThan(mesh.opaque)
-    }
     for (const desk of avatarDesks) {
       sculpt(mesh, cat, { desk, mouseX: 15, mouseY: -10, key: 2, nextKey: 3, press: 0.8, click: 0.6, fluffScale: 1.3 })
       expect(mesh.fur).toBeGreaterThan(0)
@@ -170,7 +152,7 @@ describe('3D Cat Avatar engine', () => {
       sculpt(mesh, cat, { hat: 'none', glasses: 'none', neckwear: 'none', desk: 'none', ...pose })
       let hits = 0
       for (let i = 0; i < mesh.n; i += 1) {
-        if (mesh.vertices[i * 16 + 11] === 12) hits += 1
+        if (mesh.vertices[i * 16 + 11] === 38) hits += 1
       }
       return hits
     }
@@ -179,7 +161,7 @@ describe('3D Cat Avatar engine', () => {
     const yawnTeeth = toothVerts({ open: 0.96, yawn: 1 })
     expect(canineTeeth).toBeGreaterThan(0)
     expect(yawnTeeth).toBeGreaterThan(canineTeeth)
-  }, 15_000)
+  })
 
   it('generates speech performance, gaming paw controls, settings scaling, and lighting cues', () => {
     const samples = syntheticSpeech(2.4, 16000)
@@ -379,6 +361,12 @@ describe('3D Cat Avatar engine', () => {
       )
       const out = new Uint8Array(64 * 64 * 4)
       renderer.readPixelsRgba(out, 64, 64)
+      // WebGL rows come bottom-up and premultiplied: opaque, clear, half and over-bright half alpha.
+      const rows = [10, 20, 30, 255, 9, 9, 9, 0, 64, 32, 16, 128, 200, 0, 0, 128]
+      Object.assign(mockGl, { readPixels: vi.fn((...args: unknown[]) => { (args[6] as Uint8Array).set(rows) }) })
+      expect([...renderer.readPixelsRgbaView(1, 4)]).toEqual([255, 0, 0, 128, 128, 64, 32, 128, 0, 0, 0, 0, 10, 20, 30, 255])
+      mockGl.isContextLost.mockReturnValueOnce(true)
+      expect(() => renderer.readPixelsRgbaView(1, 4)).toThrow('context was lost')
       renderer.dispose()
       expect(mockGl.deleteProgram).toHaveBeenCalledTimes(2)
       expect(mockGl.deleteTexture).toHaveBeenCalledTimes(1)
@@ -435,7 +423,9 @@ describe('3D Cat Avatar engine', () => {
     const cat = analyzeCatPhoto(syntheticPortrait(128, 128, true, false))
     const mesh = new Mesh()
     mesh.detail = 0.25
-    sculpt(mesh, cat, { ...swearPose, desk: 'gaming', coverMouth: 1, open: 0.8, hat: 'wizard-sorting', glasses: 'cyber-hud', neckwear: 'stray-harness', fluffScale: 1.5 })
+    sculpt(mesh, cat, {
+      ...swearPose, desk: 'gaming', coverMouth: 1, open: 0.8, hat: 'wizard-crooked-hat', glasses: 'cyber-hud', neckwear: 'alley-harness-pack', fluffScale: 1.5
+    })
     expect(mesh.n).toBeGreaterThan(1000)
     expect(mesh.n).toBeLessThan(285000)
     sculpt(mesh, cat, { ...swearPose, desk: 'none', coverMouth: 0.5 })

@@ -94,7 +94,7 @@ describe('Avatar v15 reactions, yawn, whiskers, and inner-ear hair', () => {
     mesh.detail = 0.25
     sculpt(mesh, cat, { yawn: 1, pitch: -8.4, breath: 0.91, yaw: 90, curious: 0, ripple: 0.4, click: 0.8, mouseX: 40 })
     expect(mesh.n).toBeGreaterThan(1000)
-    sculpt(mesh, cat, { curious: 1, roll: 14, round: 0.8, hype: 0.6, yaw: 30, hat: 'stray-b12' })
+    sculpt(mesh, cat, { curious: 1, roll: 14, round: 0.8, hype: 0.6, yaw: 30, pet: 'neon-helper-drone' })
     expect(mesh.n).toBeGreaterThan(1000)
   })
 })
