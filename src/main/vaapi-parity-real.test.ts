@@ -333,7 +333,8 @@ describe.skipIf(!systemFfmpeg || !renderNode)('hybrid VAAPI parity with the CPU 
 
   // The CPU graph always hands the encoder 8-bit 4:2:0; render() also encodes the hybrid output with h264_vaapi, which
   // accepts only that, so a 10-bit surface reaching the encoder fails here as it fails the H.264 candidate in an export.
-  it.skipIf(!run(systemFfmpeg ?? '', ['-hide_banner', '-encoders']).includes('libx265'))('hands 10-bit sources to the encoder as 8 bit', async () => {
+  const hasX265 = Boolean(systemFfmpeg && run(systemFfmpeg, ['-hide_banner', '-encoders']).includes('libx265'))
+  it.skipIf(!hasX265)('hands 10-bit sources to the encoder as 8 bit', async () => {
     ffmpeg([
       '-i', fixture('landscape.mp4'), '-c:v', 'libx265', '-pix_fmt', 'yuv420p10le', '-x265-params', 'log-level=error', '-c:a', 'copy',
       fixture('ten-bit.mp4')

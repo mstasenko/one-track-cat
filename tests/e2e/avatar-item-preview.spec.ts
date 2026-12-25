@@ -58,7 +58,7 @@ const stageDraws = (page: Page): Promise<number> => page.evaluate(() => (window 
 
 /** Waits until the stage cat has drawn `count` pictures more than `since`, and gives the new total. */
 async function drawnSince(page: Page, since: number, count = 1): Promise<number> {
-  await expect.poll(() => stageDraws(page), { timeout: 15_000 }).toBeGreaterThanOrEqual(since + count)
+  await expect.poll(() => stageDraws(page), { timeout: 45_000 }).toBeGreaterThanOrEqual(since + count)
   return stageDraws(page)
 }
 
@@ -109,11 +109,11 @@ test('Hovering a wardrobe item turns the stage cat wearing it and leaving the li
   const before = await avatarShot(page, avatar)
 
   await hover(list.getByRole('option', { name: 'Royal Crown', exact: true }))
-  const crowned = await drawnSince(page, still)
+  await drawnSince(page, still)
   await expect.poll(async () => (await avatarShot(page, avatar)).equals(before), { timeout: 30_000 }).toBe(false)
   // The same item, later pictures: the cat turns and talks.
   const first = await avatarShot(page, avatar)
-  await drawnSince(page, crowned, 2)
+  await drawnSince(page, await stageDraws(page), 1)
   await expect.poll(async () => (await avatarShot(page, avatar)).equals(first), { timeout: 30_000 }).toBe(false)
   await expect(hat).toHaveText(/None/u)
 

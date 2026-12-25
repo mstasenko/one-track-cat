@@ -20,11 +20,12 @@ for (const [project, option] of [['face-blur', 'FACE_BLUR_MATH_ONLY'], ['upscale
   const tests = run('ctest', ['--test-dir', build, '--output-on-failure', '--parallel', jobs], 'pipe')
   process.stdout.write(tests.stdout)
   process.stderr.write(tests.stderr)
-  const summary = /(\d+) tests failed out of (\d+)/.exec(tests.stdout)
+  const summary = /(?:(\d+) tests failed |passed )out of (\d+)/.exec(tests.stdout)
   if (!summary) failed += 1
   else {
-    failed += Number(summary[1])
-    passed += Number(summary[2]) - Number(summary[1])
+    const failCount = Number(summary[1] ?? 0)
+    failed += failCount || (tests.status === 0 ? 0 : 1)
+    passed += Number(summary[2]) - failCount
   }
 }
 

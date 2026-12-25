@@ -30,6 +30,7 @@ vi.mock('../src/main/binaries', () => ({
 vi.mock('../src/main/jobs', () => ({ jobs: { run: vi.fn() } }))
 
 export function run(executable: string, args: string[]): string {
+  if (!executable) return ''
   const result = spawnSync(executable, args, { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, ...runLimit })
   if (result.error || result.status !== 0) return ''
   return result.stdout.toString('latin1')
