@@ -1,8 +1,7 @@
 import { add, blend4, cos, norm, PI, sin, sub, tau } from '../mesh'
 import { dye, polyFan } from '../tailoring'
 import type { ItemContext, Vec2, Vec3 } from '../types'
-import { revolve } from './balloon'
-import { hover, lathe } from './kit'
+import { hover, lathe, revolve } from './kit'
 
 export function snowGlobe(c: ItemContext): void {
   const { m } = c

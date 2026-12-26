@@ -6,22 +6,16 @@ import { paws, peripherals } from './desk'
 import { deskStyle, deskStyles } from './desk-styles'
 import { dynamicKeys, tilt } from './keyboard'
 import { Mesh } from './mesh'
-import { analyzeCatPhoto } from './photo'
 import { mouseFoot, pointer } from './pointer'
 import { neutralPose } from './profiles'
 import type { AvatarPose, Vec3 } from './types'
+import { flatCat } from '../../../../tests/avatar-cats'
 
 // Golden record of every desk style with the cat at rest and mid-typing. A refactor of the desk code must leave
 // the shipped rows byte-identical; a deliberate look change regenerates the file with `vitest -u`.
 
 const typing: Partial<AvatarPose> = { mouseX: 15, mouseY: -10, bank: 0.1, click: 0.6, key: 2, nextKey: 3, reach: 0.4, press: 0.8, lift: 0.2, time: 1.5 }
 const covering: Partial<AvatarPose> = { yaw: 25, key: 1, press: 0.3, coverMouth: 0.7, time: 3 }
-
-function flatCat() {
-  const data = new Uint8ClampedArray(96 * 96 * 4)
-  for (let i = 0; i < data.length; i += 4) data.set([160, 120, 90, 255], i)
-  return analyzeCatPhoto({ width: 96, height: 96, data })
-}
 
 function digest(m: Mesh): string {
   const h = createHash('sha256')

@@ -288,6 +288,16 @@ function onScreen(value: number, home: number, margin: number): number {
   return softLimit(softLimit(value, min(margin, home - knee), knee), max(1 - margin, home + knee), -knee)
 }
 
+/** Pixels of the roaming companion's own square WebGL canvas (SoloDroneOverlay, drone-roam-export). */
+export const SOLO_DRONE_CANVAS_SIZE = 160
+
+/** The roaming sprite's [width, height] in fractions of the project canvas: SOLO_DRONE_FRACTION of the overlay high at
+ * `scale`, and square in pixels. */
+export function soloDroneSize(overlayHeight: number, scale: number, canvas: { width: number; height: number }): [number, number] {
+  const height = overlayHeight * SOLO_DRONE_FRACTION * scale
+  return [height * (canvas.height / Math.max(1, canvas.width)), height]
+}
+
 /** Evaluate active full-screen roam position, scale, banking, and screen-space cat tracking. */
 export function evaluateScreenRoam(
   time: number,

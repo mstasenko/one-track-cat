@@ -17,6 +17,7 @@ import {
   renderAvatarToWebm
 } from './avatar-overlay'
 import { prepareExportRequest } from './export-request'
+import { getAppliedAvatarPreview, setAppliedAvatarPreview } from './avatar-preview-cache'
 import * as avatarWebgl from '../avatar/webgl'
 
 function makeSession(duration = 12): EditSession {
@@ -192,5 +193,46 @@ describe('avatar persistent disk cache renderer flow', () => {
     const roam = (pet: AvatarPet): string => droneRoamDiskCacheKey('t', { ...withPet, avatar: { ...withPet.avatar, pet },
       duration: 900, x: 0.7, y: 0.6, width: 0.2, height: 0.3 }, box, { width: 1920, height: 1080 }, 30, 300, 10)
     expect(roam('alley-sparrow')).not.toBe(roam('alley-moth'))
+  })
+
+  it('holds one pin per applied cached file when the same file is applied again or hydrated meanwhile', async () => {
+    const session = makeSession()
+    const avatar = { ...defaultAvatarOverlay(session, '/tmp/tilly.jpg'), avatar: { ...defaultAvatarSettings, speechMode: 'standard' as const } }
+    const key = avatarFullPreviewKey(session, avatar)
+    let pins = 0
+    const pinPreview = vi.fn(() => { pins += 1; return Promise.resolve(true) })
+    const unpinPreview = vi.fn(() => { pins -= 1; return Promise.resolve() })
+    const releaseRendered = vi.fn().mockResolvedValue(undefined)
+    let resolveUrl: (url: string) => void = () => undefined
+    const prevWindow = (globalThis as unknown as { window?: unknown }).window
+    ;(globalThis as unknown as { window: unknown }).window = {
+      otc: {
+        // The hydration waits here while a render applies the same cached file.
+        getPathUrl: () => new Promise<string>((resolve) => { resolveUrl = resolve }),
+        avatar: { lookupCached: () => Promise.resolve('/cache/same.webm'), pinPreview, unpinPreview, releaseRendered }
+      }
+    }
+    try {
+      clearAvatarRendererCache()
+      const hydrating = hydrateCachedAvatarPreview(avatar, session)
+      await vi.waitFor(() => { expect(pinPreview).toHaveBeenCalledTimes(1) })
+      pins += 1
+      setAppliedAvatarPreview(avatar.id, { path: '/cache/same.webm', url: 'media:///cache/same.webm', key, fps: 24, persisted: true })
+      resolveUrl('media:///cache/same.webm')
+      expect((await hydrating)?.path).toBe('/cache/same.webm')
+      expect(pins).toBe(1)
+      pins += 1
+      setAppliedAvatarPreview(avatar.id, { path: '/cache/same.webm', url: 'media:///cache/same.webm', key, fps: 24, persisted: true })
+      expect(pins).toBe(1)
+      // A temp render shown again under a new entry is not released while it is still shown.
+      setAppliedAvatarPreview(avatar.id, { path: '/tmp/temp.webm', url: 'media:///tmp/temp.webm', key, fps: 24 })
+      setAppliedAvatarPreview(avatar.id, { path: '/tmp/temp.webm', url: 'media:///tmp/temp.webm', key, fps: 24 })
+      expect(releaseRendered).not.toHaveBeenCalled()
+      expect(pins).toBe(0)
+      expect(getAppliedAvatarPreview(avatar.id, key)?.path).toBe('/tmp/temp.webm')
+    } finally {
+      clearAvatarRendererCache()
+      ;(globalThis as unknown as { window: unknown }).window = prevWindow
+    }
   })
 })

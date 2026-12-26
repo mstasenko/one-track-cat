@@ -1,6 +1,5 @@
 import type { AvatarOverlay, EditSession } from '@shared/types'
-import { evaluateScreenRoam, scheduleScreenRoam, type DroneBox } from '../avatar/drone-event'
-import { SOLO_DRONE_FRACTION } from '../avatar/fit'
+import { evaluateScreenRoam, scheduleScreenRoam, SOLO_DRONE_CANVAS_SIZE, soloDroneSize, type DroneBox } from '../avatar/drone-event'
 import { createAvatarRenderer } from '../avatar/webgl'
 import {
   avatarInputPaths,
@@ -13,7 +12,6 @@ import {
 } from './avatar-preview-cache'
 import { persistAvatarRender, throwIfSignalAborted } from './avatar-disk-cache'
 
-const SOLO_DRONE_CANVAS_SIZE = 160
 const MAX_ROAM_LONG_EDGE = 960
 
 export interface DroneRoamBox extends DroneBox {
@@ -35,12 +33,6 @@ function evenDim(value: number): number {
   return Math.max(2, Math.round(value / 2) * 2)
 }
 
-function droneSpriteSize(overlayHeight: number, scale: number, canvasWidth: number, canvasHeight: number): [number, number] {
-  const height = overlayHeight * SOLO_DRONE_FRACTION * scale
-  const width = height * (canvasHeight / Math.max(1, canvasWidth))
-  return [width, height]
-}
-
 export function computeDroneRoamBox(overlay: AvatarOverlay, session: EditSession): DroneRoamBox | null {
   const box: DroneBox = { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height }
   const roam = scheduleScreenRoam(overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, box)
@@ -51,7 +43,7 @@ export function computeDroneRoamBox(overlay: AvatarOverlay, session: EditSession
   let minY = roam.homeY
   let maxY = roam.homeY
   const steps = 120
-  const [maxW, maxH] = droneSpriteSize(overlay.height, 1.15, session.canvas.width, session.canvas.height)
+  const [maxW, maxH] = soloDroneSize(overlay.height, 1.15, session.canvas)
   for (let i = 1; i < steps; i += 1) {
     const t = roam.start + (roam.duration * i) / steps
     const sample = evaluateScreenRoam(t, overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, box)
@@ -114,7 +106,7 @@ export async function renderDroneRoamToWebm(
     }
   }
 
-  const [defaults] = await Promise.all([api.defaults()])
+  const defaults = await api.defaults()
   const [photoUrl, coatUrl] = await Promise.all([
     window.otc.getPathUrl(overlay.path),
     window.otc.getPathUrl(defaults.coatPath)
@@ -138,7 +130,7 @@ export async function renderDroneRoamToWebm(
     const sample = evaluateScreenRoam(localTime, overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, box)
     if (!sample) return
     renderer.draw({ soloDrone: true, pet: overlay.avatar.pet, lighting: overlay.avatar.lighting, time: localTime, droneBank: sample.bank }, 0.5)
-    const [droneW, droneH] = droneSpriteSize(overlay.height, sample.scale, session.canvas.width, session.canvas.height)
+    const [droneW, droneH] = soloDroneSize(overlay.height, sample.scale, session.canvas)
     const drawW = (droneW / bbox.width) * bbox.pixelWidth
     const drawH = (droneH / bbox.height) * bbox.pixelHeight
     const cx = ((sample.x - bbox.x) / bbox.width) * bbox.pixelWidth

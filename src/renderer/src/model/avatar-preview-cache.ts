@@ -213,8 +213,10 @@ export function getAppliedAvatarPreview(
   return entry?.key === renderKey ? entry : null
 }
 
+const pinsCache = (entry: AppliedAvatarPreview): boolean => Boolean(entry.persisted) || persistedPaths.has(entry.path)
+
 function releaseEntry(entry: AppliedAvatarPreview): void {
-  if (entry.persisted || persistedPaths.has(entry.path)) {
+  if (pinsCache(entry)) {
     void window.otc.avatar?.unpinPreview?.(entry.path).catch(() => undefined)
     return
   }
@@ -228,7 +230,9 @@ export function setAppliedAvatarPreview(
   const previous = appliedByOverlayId.get(overlayId)
   appliedByOverlayId.set(overlayId, preview)
   emitChange()
-  if (previous && previous.path !== preview.path) releaseEntry(previous)
+  // Every applied entry holds a pin of its own. Cached files count their pins, so a new entry for the same cached file
+  // drops the old entry's pin; a temp render path is released only once no entry shows it.
+  if (previous && previous !== preview && (previous.path !== preview.path || pinsCache(previous))) releaseEntry(previous)
 }
 
 export function clearAppliedAvatarPreview(overlayId: string): void {

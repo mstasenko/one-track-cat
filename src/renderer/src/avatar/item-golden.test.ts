@@ -15,9 +15,9 @@ import { sculpt } from './character'
 import { isFittedHat, isFloating, isPack } from './fit'
 import { Mesh } from './mesh'
 import { outfit, sculptSoloDrone } from './outfit'
-import { analyzeCatPhoto } from './photo'
 import { neutralPose } from './profiles'
 import type { AvatarPose, Transform3, Vec3 } from './types'
+import { flatCat } from '../../../../tests/avatar-cats'
 
 // Golden record of every shipped item: geometry, materials and the item's effect on the cat. The item registry
 // refactor must leave this file byte-identical; a deliberate look change regenerates it with `vitest -u`.
@@ -26,12 +26,6 @@ const poseA: Partial<AvatarPose> = {
   yaw: 15, pitch: 4, roll: 6, bounce: 0.4, follow: 3, time: 2.5, open: 0.3, hype: 0.3, droneX: 4, droneY: -3, droneZ: 5
 }
 const poseB: Partial<AvatarPose> = { yaw: -38, roll: -9, bounce: -0.5, time: 7.25, coverMouth: 1, breath: 0.5 }
-
-function flatCat() {
-  const data = new Uint8ClampedArray(96 * 96 * 4)
-  for (let i = 0; i < data.length; i += 4) data.set([160, 120, 90, 255], i)
-  return analyzeCatPhoto({ width: 96, height: 96, data })
-}
 
 function digest(m: Mesh): string {
   const h = createHash('sha256')

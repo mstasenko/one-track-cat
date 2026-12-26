@@ -1,7 +1,7 @@
-import { bell, blend4, cos, PI, profile, rotate, sin, smooth, sub, tau, type Mesh } from '../mesh'
+import { bell, blend4, cos, PI, profile, rotate, sin, smooth, tau, type Mesh } from '../mesh'
 import { dye } from '../tailoring'
 import type { ItemContext, Transform3, Vec2, Vec3, Vec4 } from '../types'
-import { hover, plumage } from './kit'
+import { hover, plumage, unitOf } from './kit'
 import { bloom, tongue } from './wisp'
 
 const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, Number.isFinite(x) ? x : 0))
@@ -65,7 +65,7 @@ export function candleStub(c: ItemContext): void {
   const { m, q } = c
   const { at: up, theta } = hover(c, 1.4, 4)
   // Tube radii are output units, added after the transform: one local unit is `unit` of them.
-  const unit = Math.hypot(...sub(up([1, 0, 0]), up([0, 0, 0])))
+  const unit = unitOf(up)
   // The stub tips its top a little towards the camera, so the cup, the pool and the dish read; the flame stays upright.
   const turn = rotate(0, 0.38, 0)
   const at: Transform3 = (p) => up(turn(p))

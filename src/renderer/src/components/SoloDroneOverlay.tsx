@@ -1,12 +1,9 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { AvatarOverlay, ProjectCanvas } from '@shared/types'
-import { evaluateScreenRoam, roamsScreen, type ScreenRoamSample } from '../avatar/drone-event'
-import { SOLO_DRONE_FRACTION } from '../avatar/fit'
+import { evaluateScreenRoam, roamsScreen, SOLO_DRONE_CANVAS_SIZE, soloDroneSize, type ScreenRoamSample } from '../avatar/drone-event'
 import { createAvatarRenderer, type AvatarRenderer } from '../avatar/webgl'
 import { avatarItemPreview, subscribeAvatarItemPreview } from '../model/avatar-item-preview'
-import { useMediaUrl } from './useMediaUrl'
-
-const SOLO_DRONE_CANVAS_SIZE = 160
+import { useAvatarCoatUrl, useMediaUrl } from './useMediaUrl'
 
 function ActiveSoloDrone({
   overlay,
@@ -24,17 +21,8 @@ function ActiveSoloDrone({
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const rendererRef = useRef<AvatarRenderer | null>(null)
   const photoUrl = useMediaUrl(overlay.path)
-  const [coatPath, setCoatPath] = useState<string | undefined>(undefined)
-  const coatUrl = useMediaUrl(coatPath)
+  const coatUrl = useAvatarCoatUrl()
   const [renderEpoch, setRenderEpoch] = useState(0)
-
-  useEffect(() => {
-    let active = true
-    void window.otc.avatar?.defaults().then((defaults) => {
-      if (active) setCoatPath(defaults.coatPath)
-    }).catch(() => undefined)
-    return () => { active = false }
-  }, [])
 
   useEffect(() => {
     const el = canvasRef.current
@@ -68,8 +56,7 @@ function ActiveSoloDrone({
     }, 0.5)
   }, [renderEpoch, pet, overlay.avatar.lighting, localTime, sample.bank])
 
-  const droneHeight = overlay.height * SOLO_DRONE_FRACTION * sample.scale
-  const droneWidth = droneHeight * (canvas.height / Math.max(1, canvas.width))
+  const [droneWidth, droneHeight] = soloDroneSize(overlay.height, sample.scale, canvas)
   return (
     <canvas
       ref={canvasRef}

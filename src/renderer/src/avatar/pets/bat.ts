@@ -1,8 +1,7 @@
 import { blend4, cos, mix, PI, sin } from '../mesh'
 import { dye, polyFan } from '../tailoring'
 import type { ItemContext, Vec2, Vec3 } from '../types'
-import { unitOf } from './balloon'
-import { hover, plumage } from './kit'
+import { hover, plumage, unitOf } from './kit'
 
 /** Each web stretches from the wrist to a scallop between two fingers. The long tips follow the wrist on the downstroke. */
 export function bat(c: ItemContext): void {

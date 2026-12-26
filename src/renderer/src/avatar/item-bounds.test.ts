@@ -5,19 +5,13 @@ import { react } from './direction'
 import { materials } from './finishes'
 import { Mesh } from './mesh'
 import { outfit } from './outfit'
-import { analyzeCatPhoto } from './photo'
 import { neutralPose } from './profiles'
 import { crookedBrim, crown, witch, witchBand, wizard } from './seasonal'
-import type { AvatarPose, CatProfile, Vec3 } from './types'
+import type { AvatarPose, Vec3 } from './types'
 import { sculptSuite } from '../../../../tests/sculpt-suite'
+import { flatCat } from '../../../../tests/avatar-cats'
 
-function portrait(): CatProfile {
-  const size = 160, data = new Uint8ClampedArray(size * size * 4).fill(200)
-  for (let i = 0; i < size * size; i += 1) data[i * 4 + 3] = 255
-  return analyzeCatPhoto({ data, width: size, height: size })
-}
-
-const cat = portrait()
+const cat = flatCat([200, 200, 200], 160)
 const mesh = new Mesh()
 
 function sculptWith(pose: Partial<AvatarPose>, detail = 0.2): Mesh {

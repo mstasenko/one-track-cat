@@ -2,16 +2,12 @@ import { describe, expect, it } from 'vitest'
 import { hairRadius, Mesh } from './mesh'
 import { cushion } from './tailoring'
 import { sculpt } from './character'
-import { analyzeCatPhoto } from './photo'
 import { gazeJump } from './direction'
 import type { AvatarPose, CatProfile } from './types'
 import { sculptSuite } from '../../../../tests/sculpt-suite'
+import { flatCat } from '../../../../tests/avatar-cats'
 
-function portrait(): CatProfile {
-  const size = 160, data = new Uint8ClampedArray(size * size * 4).fill(200)
-  for (let i = 0; i < size * size; i += 1) data[i * 4 + 3] = 255
-  return analyzeCatPhoto({ data, width: size, height: size })
-}
+const portrait = (): CatProfile => flatCat([200, 200, 200], 160)
 
 // Unlit hair strands (id 4) other than the fixed whisker and brow-whisker colours.
 function hairColours(fur: string): number[][] {

@@ -1,24 +1,8 @@
-import { add, blend4, cos, mix, PI, rotate, sat, sin, smooth, sub, tau, type Mesh } from '../mesh'
+import { add, blend4, cos, mix, PI, rotate, sat, sin, smooth, tau } from '../mesh'
 import { palettes } from '../palettes'
 import { dye, rounded } from '../tailoring'
 import type { ItemContext, Transform3, Vec3 } from '../types'
-import { hover } from './kit'
-
-// revolve and unitOf are shared with the Soap Bubbles and the Goldfish Bag (candidates for kit.ts).
-
-/** Output units per local unit of the companion frame, attached or roaming: tube radii are in output units. */
-export const unitOf = (at: Transform3): number => Math.hypot(...sub(at([1, 0, 0]), at([0, 0, 0])))
-
-/** A surface of revolution about local y on a fixed `sides` x `rows` grid, since a companion is a quarter of the head
- * wide and a grid reduced to export detail shows facets on rubber, film or plastic; `ring(v)` gives [radius, y]. */
-export function revolve(
-  m: Mesh, ring: (v: number) => readonly [number, number], emit: (p: Vec3, u: number, v: number) => void, sides: number, rows: number
-): void {
-  m.grid(sides, rows, (u, v) => {
-    const [r, y] = ring(v)
-    emit([r * cos(tau * u), y, r * sin(tau * u)], u, v)
-  }, false, [sides, rows])
-}
+import { hover, revolve, unitOf } from './kit'
 
 // The studio key (shaders.ts K): latex lets it through, so the skin facing away from it glows warmer.
 const awayFromKey = ([x, y, z]: Vec3): number => sat(-(0.5 * x - 0.64 * y + 0.58 * z))

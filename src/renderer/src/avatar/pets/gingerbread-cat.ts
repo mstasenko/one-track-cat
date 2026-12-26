@@ -1,8 +1,7 @@
 import { add, cos, PI, rotate, sin } from '../mesh'
 import { dye, polyFan } from '../tailoring'
 import type { ItemContext, Transform3, Vec2, Vec3 } from '../types'
-import { unitOf } from './balloon'
-import { hover } from './kit'
+import { hover, unitOf } from './kit'
 
 // Half of the cutter, from the crown between the ears to the gap between the feet.
 const edge: readonly Vec2[] = [

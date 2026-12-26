@@ -8,11 +8,11 @@ import {
 } from './fit'
 import { Mesh, rgb } from './mesh'
 import { outfit } from './outfit'
-import { analyzeCatPhoto } from './photo'
 import { wigItems } from './wigs'
 import { neutralPose } from './profiles'
 import type { AvatarPose, ItemContext, Transform3, Vec3 } from './types'
 import { sculptSuite } from '../../../../tests/sculpt-suite'
+import { flatCat } from '../../../../tests/avatar-cats'
 
 describe('item fit', sculptSuite, () => {
   it('keeps the brow bare under a clown nose but not under glasses or an eye patch', () => {
@@ -26,9 +26,7 @@ describe('item fit', sculptSuite, () => {
   // The knot hangs at the throat: a talking cat's chin moved down over it (straight on and in the 15 degree talk view)
   // until the bow followed the jaw. Guard hairs (material 8) are thin strands, not cover.
   it('keeps the giant bow knot clear of the chin of a wide-open mouth', () => {
-    const data = new Uint8ClampedArray(96 * 96 * 4)
-    for (let i = 0; i < data.length; i += 4) data.set([60, 60, 64, 255], i)
-    const cat = analyzeCatPhoto({ width: 96, height: 96, data })
+    const cat = flatCat([60, 60, 64])
     for (const yaw of [0, 15]) {
       const m = new Mesh()
       m.detail = 0.42
@@ -57,12 +55,6 @@ const head: Transform3 = (p) => [512 + p[0], p[1], p[2]]
 const body = (p: Vec3): Vec3 => [512 + p[0], p[1], p[2]]
 const surface = (x: number, y: number, dz = 0): Vec3 => [512 + x, y, 160 + dz]
 const frameContext = (q: AvatarPose): ItemContext => ({ m: new Mesh(), q, head, body, surface, glass: false, light: () => undefined })
-function flatCat() {
-  const data = new Uint8ClampedArray(96 * 96 * 4)
-  for (let i = 0; i < data.length; i += 4) data.set([160, 120, 90, 255], i)
-  return analyzeCatPhoto({ width: 96, height: 96, data })
-}
-
 describe('hat motion channels', sculptSuite, () => {
   const q = { ...neutralPose, roll: 4, bounce: 0.3 }
 

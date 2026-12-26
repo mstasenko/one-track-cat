@@ -15,7 +15,6 @@ import { validateAvatarSettings } from '../../../main/avatar-validation'
 import { avatarItems } from '@shared/avatar-items'
 import { Mesh, num, rgb } from './mesh'
 import { sculpt } from './character'
-import { analyzeCatPhoto } from './photo'
 import { lightCue } from './illumination'
 import { clubPattern } from './finishes'
 import { fragment } from './shaders'
@@ -26,20 +25,7 @@ import { neutralPose } from './profiles'
 import { outfit } from './outfit'
 import type { AvatarPose, Transform3, Vec3 } from './types'
 import { sculptSuite } from '../../../../tests/sculpt-suite'
-
-function sampleCat() {
-  const data = new Uint8ClampedArray(96 * 96 * 4)
-  for (let y = 0; y < 96; y += 1) {
-    for (let x = 0; x < 96; x += 1) {
-      const i = (y * 96 + x) * 4
-      data[i] = 160
-      data[i + 1] = 120
-      data[i + 2] = 90
-      data[i + 3] = 255
-    }
-  }
-  return analyzeCatPhoto({ width: 96, height: 96, data })
-}
+import { flatCat } from '../../../../tests/avatar-cats'
 
 function assertMeshValid(m: Mesh): void {
   expect(m.fur).toBeGreaterThanOrEqual(0)
@@ -134,7 +120,7 @@ describe('Avatar wardrobe specification', sculptSuite, () => {
     expect(isFittedHat('alley-straw-hat')).toBe(true)
     expect(isFittedHat('wizard-diadem')).toBe(true)
 
-    const cat = sampleCat()
+    const cat = flatCat()
     const m = new Mesh()
     m.detail = 0.35
     // A band (diadem), horns and a pet leave the ears up and uncovered; a pet leaves a covering hat as it is.
@@ -306,7 +292,7 @@ describe('Avatar wardrobe specification', sculptSuite, () => {
   it.each([0.35, 0.5, 1])('fits Light Wings and a halo in the worker buffers at detail %s', (detail) => {
     const m = new Mesh()
     m.detail = detail
-    sculpt(m, sampleCat(), {
+    sculpt(m, flatCat(), {
       hat: 'angel-halo', neckwear: 'angel-light-wings', lighting: 'angel-glow', desk: 'gaming',
       yaw: 75, open: 0.8, glasses: 'alley-workshop-goggles', fluffScale: 1.5, time: 0.625
     })
@@ -315,7 +301,7 @@ describe('Avatar wardrobe specification', sculptSuite, () => {
 
   it('fits both collections inside the worker buffers in a raised-ear turn', () => {
     const m = new Mesh()
-    const cat = sampleCat()
+    const cat = flatCat()
     for (const [hat, neckwear] of [['angel-halo', 'angel-wings'], ['demon-horns', 'demon-wings-collar']] as const) {
       sculpt(m, cat, {
         hat, neckwear, desk: 'gaming', yaw: 75, pitch: 15, roll: -12, earL: 1, earR: -1,
@@ -454,7 +440,7 @@ describe('Avatar wardrobe specification', sculptSuite, () => {
     expect(combo.tris).toBeLessThanOrEqual(9500)
     expect(combo.verts).toBeLessThanOrEqual(9000)
 
-    const cat = sampleCat()
+    const cat = flatCat()
     const full = new Mesh()
     for (const detail of [0.15, 0.35, 0.42, 0.5, 1]) {
       full.detail = detail

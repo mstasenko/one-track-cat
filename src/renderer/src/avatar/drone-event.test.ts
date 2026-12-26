@@ -21,10 +21,10 @@ import { materials } from './finishes'
 import { floatingFrame, SOLO_DRONE_FRACTION } from './fit'
 import { Mesh } from './mesh'
 import { outfit, PET_HAT_DEPTH } from './outfit'
-import { analyzeCatPhoto } from './photo'
 import { neutralPose } from './profiles'
 import type { AvatarPose, BodyTransform } from './types'
 import { sculptSuite } from '../../../../tests/sculpt-suite'
+import { flatCat } from '../../../../tests/avatar-cats'
 
 const idBody: BodyTransform = (p) => [p[0], p[1], p[2]]
 const box = { x: 0.72, y: 0.58, width: 0.25, height: 0.38 }
@@ -53,14 +53,6 @@ function paperBehindSkin(m: Mesh, items = false): number {
     const w = ((at(c + 1) - at(a + 1)) * (at(k) - at(c)) + (at(a) - at(c)) * (at(k + 1) - at(c + 1))) / den
     return den !== 0 && u >= 0 && w >= 0 && u + w <= 1 && u * at(a + 2) + w * at(b + 2) + (1 - u - w) * at(c + 2) > at(k + 2) + 1
   })).length
-}
-
-function dummyCat() {
-  const data = new Uint8ClampedArray(64 * 64 * 4)
-  for (let i = 0; i < data.length; i += 4) {
-    data[i] = 160; data[i + 1] = 120; data[i + 2] = 90; data[i + 3] = 255
-  }
-  return analyzeCatPhoto({ data, width: 64, height: 64 })
 }
 
 describe('Companion drone head flybys and once-per-video full-screen roam', sculptSuite, () => {
@@ -226,7 +218,7 @@ describe('Companion drone head flybys and once-per-video full-screen roam', scul
   })
 
   it('hides attached drones when droneDetached is true and builds only the drone mesh in soloDrone mode', () => {
-    const cat = dummyCat()
+    const cat = flatCat(undefined, 64)
     const mesh = new Mesh()
     mesh.detail = 0.42
     for (const pet of ['neon-helper-drone', 'neon-patrol-drone', 'wizard-winged-orb'] as const) {
@@ -370,7 +362,7 @@ describe('Companion drone head flybys and once-per-video full-screen roam', scul
   // A loop flyby swings the companion across the head, from its rest beside the right ear: drone seeds 49 and 6 (45 s)
   // took the Paper Plane through the ear (review frames 387 and 440 at 24 fps).
   it('flies a companion across the head in front of the ears, not through them', () => {
-    const cat = dummyCat()
+    const cat = flatCat(undefined, 64)
     const m = new Mesh()
     m.detail = 0.42
     const pet = 'alley-paper-plane' as const
@@ -392,7 +384,7 @@ describe('Companion drone head flybys and once-per-video full-screen roam', scul
   // 25 degrees), and the Santa Hat's bobble and the brim took the plane in on its flight across the head (drone seeds
   // 301 and 49, 45 s), until a worn hat brought the pet PET_HAT_DEPTH nearer.
   it('keeps a pet in front of a worn hat at rest and across the head', () => {
-    const cat = dummyCat()
+    const cat = flatCat(undefined, 64)
     const m = new Mesh()
     m.detail = 0.42
     const pet = 'alley-paper-plane' as const

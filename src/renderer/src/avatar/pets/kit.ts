@@ -1,4 +1,4 @@
-import { abs, add, cos, mix, PI, scale, sin, tau, type Mesh } from '../mesh'
+import { abs, add, cos, mix, PI, scale, sin, sub, tau, type Mesh } from '../mesh'
 import { materials } from '../finishes'
 import { floatingFrame } from '../fit'
 import { dye } from '../tailoring'
@@ -12,6 +12,20 @@ import type { ItemContext, Transform3, Vec2, Vec3, Vec4 } from '../types'
 export function hover(c: ItemContext, size: number, bob = 5, turn: Transform3 = (p) => p): { at: Transform3; theta: number } {
   const { xf, theta } = floatingFrame(c.q, c.body)
   return { theta, at: (p) => xf(add([0, bob * sin(2 * theta), 0], turn(scale(p, size)))) }
+}
+
+/** Output units per local unit of the companion frame, attached or roaming: tube radii are in output units. */
+export const unitOf = (at: Transform3): number => Math.hypot(...sub(at([1, 0, 0]), at([0, 0, 0])))
+
+/** A surface of revolution about local y on a fixed `sides` x `rows` grid, since a companion is a quarter of the head
+ * wide and a grid reduced to export detail shows facets on rubber, film or plastic; `ring(v)` gives [radius, y]. */
+export function revolve(
+  m: Mesh, ring: (v: number) => readonly [number, number], emit: (p: Vec3, u: number, v: number) => void, sides: number, rows: number
+): void {
+  m.grid(sides, rows, (u, v) => {
+    const [r, y] = ring(v)
+    emit([r * cos(tau * u), y, r * sin(tau * u)], u, v)
+  }, false, [sides, rows])
 }
 
 export const glowOf = (hex: string, k: number): Vec4 => {

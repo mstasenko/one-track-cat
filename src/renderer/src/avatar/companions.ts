@@ -3,6 +3,7 @@ import { floatingFrame } from './fit'
 import { drawUnitLabel } from './insignia'
 import { cushion, dye, effectiveSegs, ruledRibbon } from './tailoring'
 import type { AvatarPose, BodyTransform, ItemContext, ItemDrawers, Transform3, Vec3, Vec4 } from './types'
+import { unitOf } from './pets/kit'
 import { wingedOrb } from './pets/winged-orb'
 
 /**
@@ -323,7 +324,7 @@ export function patrolDrone(c: ItemContext): void {
   const { xf, theta } = patrolFrame(c.q, c.body)
   // The ray crosses the cat twice a loop, starting away from it.
   const { ray, warm, red, color, power } = searchlight(c, xf([0, 4, 29]), 0.78 * cos(theta), patrolLamp)
-  const s = Math.hypot(...sub(xf([1, 0, 0]), xf([0, 0, 0])))
+  const s = unitOf(xf)
   const eye = lensAim(xf, ray)
   if (c.glass) {
     const tip = eye([0, 0, 26])

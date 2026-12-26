@@ -2,8 +2,7 @@ import { add, cos, mix, norm, PI, rotate, sin, smooth, sub, tau, type Mesh } fro
 import { materials } from '../finishes'
 import { dye } from '../tailoring'
 import type { ItemContext, Transform3, Vec3, Vec4 } from '../types'
-import { unitOf } from './balloon'
-import { hover } from './kit'
+import { hover, unitOf } from './kit'
 
 /** Thin-film colour of a soap film `h` band periods thick, `dark` where it has drained to a clear black film: a cosine
  * rainbow, paled as soap colours are. */

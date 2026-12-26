@@ -3,8 +3,8 @@ import type { AvatarGlasses } from '@shared/avatar-types'
 import { sculpt } from './character'
 import { heart } from './lenses'
 import { Mesh, rgb } from './mesh'
-import { analyzeCatPhoto } from './photo'
 import { sculptSuite } from '../../../../tests/sculpt-suite'
+import { flatCat } from '../../../../tests/avatar-cats'
 
 describe('lens outlines', () => {
   it('centres the heart lens area on the eye', () => {
@@ -28,11 +28,9 @@ describe('lens outlines', () => {
 // The cat's own geometry (drawn before the patch) that stands in front of the patch cloth, and the corneas beside it.
 // The lids of the covered eye once broke through the cloth at every blink, and the cornea slid out at yaw 30.
 function underPatch(glasses: AvatarGlasses, cloth: string, yaw: number, blink: number): { poking: number; corneasRight: number } {
-  const data = new Uint8ClampedArray(96 * 96 * 4)
-  for (let i = 0; i < data.length; i += 4) data.set([60, 60, 64, 255], i)
   const m = new Mesh()
   m.detail = 0.5
-  sculpt(m, analyzeCatPhoto({ width: 96, height: 96, data }), { glasses, hat: 'none', neckwear: 'none', desk: 'none', yaw, blink, time: 2.5 })
+  sculpt(m, flatCat([60, 60, 64]), { glasses, hat: 'none', neckwear: 'none', desk: 'none', yaw, blink, time: 2.5 })
   const v = m.vertices
   const ink = rgb(cloth)
   const at = (i: number): [number, number, number] => [v[i * 16] ?? 0, v[i * 16 + 1] ?? 0, v[i * 16 + 2] ?? 0]

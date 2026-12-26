@@ -1,8 +1,7 @@
 import { abs, add, blend4, cos, mix, norm, PI, profile, rotate, sin, smooth, sub, tau, type Mesh } from '../mesh'
 import { dye } from '../tailoring'
 import type { ItemContext, Transform3, Vec3, Vec4 } from '../types'
-import { revolve, unitOf } from './balloon'
-import { hover } from './kit'
+import { hover, revolve, unitOf } from './kit'
 
 // A fairground goldfish bag. The opaque pass draws the fish and the rubber band; the glass pass draws, back to front
 // as far as one pass allows, the fins, air bubbles, the water-filled bag with its meniscus and the ruffle above the band.

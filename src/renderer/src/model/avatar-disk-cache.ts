@@ -51,8 +51,10 @@ export async function hydratePreviewFromPath(
 ): Promise<AppliedAvatarPreview | null> {
   const url = await window.otc.getPathUrl(path).catch(() => '')
   if (!url || !isLatestOverlayKey(overlayId, fullKey, generation)) return null
+  // The caller pinned `path` for this entry. Another file applied for the key keeps its place (null: the caller unpins);
+  // the same file applied meanwhile is replaced, which releases that entry's pin (setAppliedAvatarPreview).
   const existing = getAppliedAvatarPreview(overlayId, fullKey)
-  if (existing) return existing.path === path ? existing : null
+  if (existing && existing.path !== path) return null
   const applied: AppliedAvatarPreview = { path, url, key: fullKey, fps, persisted }
   setAppliedAvatarPreview(overlayId, applied)
   return applied
