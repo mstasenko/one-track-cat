@@ -102,4 +102,17 @@ describe('freeze frame', () => {
     expect(timelineDuration(crossed)).toBe(9)
     expect(positionAtOutputTime(crossed, 3.75)?.sourceTime).toBeCloseTo(4.75)
   })
+
+  it('clamps an overlay inside a removed trailing freeze and refuses to remove the only segment', () => {
+    const trailing = insertFreezeFrame(createSession(source), 10, 2)
+    trailing.overlays = [text('tail', 10.5, 1)]
+    const freeze = trailing.segments.find(isFreezeSegment)
+    const removed = removeFreezeFrame(trailing, freeze?.id ?? '')
+    const kept = removed.overlays[0]
+    expect(kept).toBeDefined()
+    expect((kept?.start ?? 0) + (kept?.duration ?? 0)).toBeLessThanOrEqual(timelineDuration(removed.segments) + 0.0001)
+
+    const onlyFreeze = { ...trailing, segments: freeze ? [freeze] : [] }
+    expect(removeFreezeFrame(onlyFreeze, freeze?.id ?? '')).toBe(onlyFreeze)
+  })
 })

@@ -54,8 +54,9 @@ export interface PreviewProps {
   renderedPreviews?: RenderedFacePreview[]
 }
 
-function focusCameraStyle(session: EditSession, outputTime: number): React.CSSProperties | undefined {
-  const transform = focusCameraTransformAtTime(session.focusZooms, outputTime, shortFrameGuideRect(session, outputTime))
+function focusCameraStyle(session: EditSession, outputTime: number, cropLocal = false): React.CSSProperties | undefined {
+  const frame = cropLocal ? undefined : shortFrameGuideRect(session, outputTime)
+  const transform = focusCameraTransformAtTime(session.focusZooms, outputTime, frame)
   return transform ? { transform, transformOrigin: 'top left' } : undefined
 }
 
@@ -65,6 +66,7 @@ function handleStagePointer(event: React.PointerEvent<HTMLDivElement>, focus: Fo
       ? event.currentTarget.querySelector<HTMLElement>('.short-frame-guide')
       : null
     const rect = (guide ?? event.currentTarget).getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return
     if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) return
     const [x, y] = mapFocusPickToSource(
       props.session.focusZooms,
@@ -407,7 +409,7 @@ function SourcePreview(props: SourcePreviewProps): React.JSX.Element {
     </div>
     {!short && overlays}
     {short && shortFrameStyle && <div ref={shortFrameRef} className="short-frame-guide" style={shortFrameStyle}>
-      {transitionLayer}
+      <div className="short-transition-camera" style={focusCameraStyle(props.session, visualTime, true)}>{transitionLayer}</div>
       <FocusZoomCircle {...circleProps} />
       {overlays}
     </div>}
@@ -448,6 +450,18 @@ export function Preview(props: PreviewProps): React.JSX.Element {
     return () => window.removeEventListener('keydown', cancel)
   }, [focusPicking, onCancelFocusPick])
 
+  const renderedNode = rendered ? (
+    <RenderedPreview
+      preview={rendered}
+      playhead={props.session.playhead}
+      playing={props.playing}
+      total={total}
+      fps={props.session.canvas.fps}
+      onPlayhead={props.onPlayhead}
+      onPlayingChange={props.onPlayingChange}
+    />
+  ) : null
+
   return (
     <section className="preview-shell" aria-label="Video preview">
       <div
@@ -456,26 +470,10 @@ export function Preview(props: PreviewProps): React.JSX.Element {
         style={stageStyle}
         onPointerDown={(event) => handleStagePointer(event, props.focusPicking, props, props.onCancelFocusPick)}
       >
-        {rendered
+        {renderedNode
           ? (short && shortFrameStyle
-              ? <div className="short-frame-guide short-frame-rendered" style={shortFrameStyle}><RenderedPreview
-                  preview={rendered}
-                  playhead={props.session.playhead}
-                  playing={props.playing}
-                  total={total}
-                  fps={props.session.canvas.fps}
-                  onPlayhead={props.onPlayhead}
-                  onPlayingChange={props.onPlayingChange}
-                /></div>
-              : <RenderedPreview
-                  preview={rendered}
-                  playhead={props.session.playhead}
-                  playing={props.playing}
-                  total={total}
-                  fps={props.session.canvas.fps}
-                  onPlayhead={props.onPlayhead}
-                  onPlayingChange={props.onPlayingChange}
-                />)
+              ? <div className="short-frame-guide short-frame-rendered" style={shortFrameStyle}>{renderedNode}</div>
+              : renderedNode)
           : <SourcePreview stageRef={stageRef} mixer={mixer} total={total} {...props} />}
         {rendered && short && <ShortSourceBackdrop session={props.session} playing={props.playing} />}
         {props.focusPicking && <div className="focus-prompt">Click what to focus on<br /><small>Esc to cancel</small></div>}

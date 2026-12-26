@@ -52,7 +52,8 @@ export function mutation(
     const fitted = next.videoTransitions.map(fitVideoRangeTransition)
     if (fitted.some((effect, index) => effect !== next.videoTransitions?.[index])) next = { ...next, videoTransitions: fitted }
   }
-  const changed = next !== previous && (Object.keys(previous) as (keyof EditSession)[]).some((key) => {
+  const keys = new Set([...Object.keys(previous), ...Object.keys(next)]) as Set<keyof EditSession>
+  const changed = next !== previous && [...keys].some((key) => {
     const nextValue = next[key]
     const previousValue = previous[key]
     return nextValue !== previousValue && JSON.stringify(nextValue) !== JSON.stringify(previousValue)

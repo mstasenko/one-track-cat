@@ -306,11 +306,11 @@ function TimelineVideoSegment({ session, segment, duration, zoom, segmentStart, 
 }): React.JSX.Element {
   const source = sourceForSegment(session, segment)
   const segDuration = segmentOutputDuration(segment)
-  const sampleCount = Math.max(2, Math.ceil(WAVEFORM_POINTS_PER_TIMELINE * zoom * segDuration / duration))
+  const sampleCount = Math.max(2, Math.ceil(WAVEFORM_POINTS_PER_TIMELINE * zoom * (duration > 0 ? segDuration / duration : 0)))
   return <div
     className={`source-segment ${isFreezeSegment(segment) ? 'freeze-segment' : ''}`}
     data-transition={isFreezeSegment(segment) ? undefined : segment.transition?.effect}
-    style={{ width: `${(segDuration / duration) * 100}%` }}
+    style={{ width: `${percentage(segDuration, duration)}%` }}
     title={segmentTitle(segment, source?.metadata.name ?? 'Video')}
   >
     <TimelineSegmentContent session={session} segment={segment} sampleCount={sampleCount} segmentStart={segmentStart} segmentDuration={segDuration} onSelectSpeed={onSelectSpeed} />
@@ -341,6 +341,7 @@ export function Timeline({
 
   const pointerToTime = (event: React.PointerEvent<HTMLDivElement>): number => {
     const rectangle = event.currentTarget.getBoundingClientRect()
+    if (rectangle.width <= 0) return 0
     return Math.max(0, Math.min(duration, ((event.clientX - rectangle.left) / rectangle.width) * duration))
   }
 

@@ -4,6 +4,7 @@ import {
   resolveSelectedUpscale, runPackAvailabilityProbe
 } from './upscale-dialog-state'
 import { upscaleExportPresentation, type UpscaleSelection } from './upscale-export-presentation'
+import { formatEta, restoreFocus } from './dialog-helpers'
 import type { UpscaleMode, UpscaleOptions, UpscaleModelDownloadProgress, UpscalePackStatus, ExportRequest, FocusZoomEffect, ProjectCanvas } from '@shared/types'
 
 export type UpscaleModelDownloadProgressCallback = (progress: UpscaleModelDownloadProgress) => void
@@ -74,16 +75,6 @@ function formatSpeed(value: number | null): string {
     : 'Estimating speed…'
 }
 
-function formatEta(value: number | null): string {
-  if (value === null || !Number.isFinite(value) || value < 0) return 'Estimating time remaining…'
-  if (value < 1) return 'Less than a second remaining'
-  const seconds = Math.ceil(value)
-  if (seconds < 60) return `${seconds}s remaining`
-  const minutes = Math.floor(seconds / 60)
-  const remainder = seconds % 60
-  return remainder === 0 ? `${minutes}m remaining` : `${minutes}m ${remainder}s remaining`
-}
-
 function initialDownloadProgress(status: UpscalePackStatus): UpscaleModelDownloadProgress {
   const totalBytes = safeNumber(status.downloadBytes, 1) || 1
   return {
@@ -99,15 +90,6 @@ function initialDownloadProgress(status: UpscalePackStatus): UpscaleModelDownloa
 
 function pathErrorAttributes(pathError: string | null): { 'aria-invalid'?: true; 'aria-describedby'?: string } {
   return pathError ? { 'aria-invalid': true, 'aria-describedby': 'upscale-export-path-error' } : {}
-}
-
-function restoreFocus(target: HTMLElement | null): void {
-  if (!target?.isConnected) return
-  try {
-    target.focus({ preventScroll: true })
-  } catch {
-    target.focus()
-  }
 }
 
 export function UpscaleDialog({

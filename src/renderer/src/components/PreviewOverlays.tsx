@@ -141,6 +141,11 @@ function OverlayContent(props: {
   return <MediaContent {...props} overlay={props.overlay} />
 }
 
+function stageRect(element: HTMLDivElement | null): DOMRect | null {
+  const rectangle = element?.getBoundingClientRect()
+  return rectangle && rectangle.width > 0 && rectangle.height > 0 ? rectangle : null
+}
+
 function VisualItem({ overlay, children, selected, props, interactive = true }: {
   overlay: VisualOverlayBase
   children: React.ReactNode
@@ -152,7 +157,7 @@ function VisualItem({ overlay, children, selected, props, interactive = true }: 
   const resize = useRef<{ x: number; y: number; width: number; height: number } | null>(null)
   const onPointerMove = (event: React.PointerEvent): void => {
     if (!interactive) return
-    const rectangle = props.stageRef.current?.getBoundingClientRect()
+    const rectangle = stageRect(props.stageRef.current)
     if (!rectangle) return
     if (drag.current) props.onChange(overlay.id, {
       x: Math.max(0, Math.min(1 - overlay.width, drag.current.x + (event.clientX - drag.current.startX) / rectangle.width)),

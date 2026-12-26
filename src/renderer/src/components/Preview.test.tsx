@@ -448,6 +448,17 @@ describe('Preview', () => {
     expect(app.querySelector('.focus-zoom-circle')).toBeNull()
   })
 
+  it('applies crop-local focus zoom transform to the Short transition layer inside the guide', () => {
+    const session = createSession(metadata, true)
+    session.focusZooms = [{ id: 'zoom', start: 0, duration: 5, zoom: 2, focusX: 0.25, focusY: 0.25 }]
+    session.playhead = 2
+    const app = mount({ session })
+    const guide = app.querySelector('.short-frame-guide')
+    const shortCamera = guide?.querySelector('.short-transition-camera')
+    expect(shortCamera?.getAttribute('style')).toContain('scale(2)')
+    expect(app.querySelector('.camera-layer')?.getAttribute('style')).toContain('scale(2)')
+  })
+
   it('keeps paused source seeks side-effect free and handles freeze or missing sources', () => {
     const session = createSession(metadata)
     session.playhead = 2

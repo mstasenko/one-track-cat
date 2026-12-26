@@ -106,4 +106,21 @@ describe('saved project reload', () => {
       expect(item.playhead).toBe(10.5)
     }
   })
+
+  it('commits edits that add an optional property omitted on a restored session', async () => {
+    const base = createSession(metadata)
+    const saved = savedSession(base)
+    delete saved.faceBlurs
+    Object.defineProperty(window, 'otc', { configurable: true, value: { getPathUrl: vi.fn((path: string) => Promise.resolve(path)) } })
+    const restored = await restoredEditorState(saved)
+    expect('faceBlurs' in restored.session).toBe(false)
+
+    useEditorStore.setState({ session: restored.session, history: [], future: [] })
+    useEditorStore.getState().applyFaceBlur({
+      sensitivity: 0.5, detail: 'standard', holdSeconds: 0.3, strength: 0.7, style: 'pixelate'
+    })
+    const updated = useEditorStore.getState()
+    expect(updated.session?.faceBlurs).toHaveLength(1)
+    expect(updated.history).toHaveLength(1)
+  })
 })

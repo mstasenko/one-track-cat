@@ -200,6 +200,7 @@ export function removeReplayAtPlayhead(session: EditSession): EditSession {
   const start = timelineDuration(session.segments.slice(0, first))
   const end = start + timelineDuration(session.segments.slice(first, last + 1))
   const result = removeOutputRange(session.segments, session.overlays, start, end)
+  if (result.segments.length === 0) return session
   const duration = timelineDuration(result.segments)
   const faceBlurs = session.faceBlurs === undefined
     ? undefined

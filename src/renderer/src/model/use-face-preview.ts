@@ -111,6 +111,7 @@ export function useFacePreview(
   const previewOutputKey = useRef<string | null>(null)
   const previewContentKey = useRef(contentRenderKey(session))
   const activePreviewRange = useRef<[number, number] | null>(null)
+  const prepareAbort = useRef<AbortController | null>(null)
   const restoreTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const sessionRef = useRef(session)
   const jobRef = useRef(job)
@@ -160,6 +161,7 @@ export function useFacePreview(
     }
     if (cancelledGeneration.current === active) return
     cancelledGeneration.current = active
+    prepareAbort.current?.abort()
     if (previewJobId.current === jobRef.current?.id) cancelJob(jobRef.current)
   }, [clearRestoreTimer])
 
@@ -242,13 +244,17 @@ export function useFacePreview(
       .filter(({ result }) => !samePreviewRange(result, capturedRange)))
     setRendering(true)
     let disposePrepared: (() => Promise<void>) | undefined
+    const controller = new AbortController()
+    prepareAbort.current = controller
     try {
       const prepared = await prepareExportRequestWithCleanup(current, previewOutputPath, {
         materializeAvatars: true,
+        signal: controller.signal,
         ...(requestRange ? { previewRange: requestRange } : {})
       })
       disposePrepared = prepared.dispose
       if (currentGeneration !== generation.current) return
+      if (prepareAbort.current === controller) prepareAbort.current = null
       const mediaUrl = await window.otc.previewFaces({
         ...prepared.request,
         previewRange: requestRange
@@ -265,6 +271,7 @@ export function useFacePreview(
         errorRef.current(`OneTrackCat could not render the face-blur preview. ${String(error).slice(0, 800)}`)
       }
     } finally {
+      if (prepareAbort.current === controller) prepareAbort.current = null
       await disposePrepared?.()
       if (activeGeneration.current === currentGeneration) {
         activeGeneration.current = null
@@ -279,6 +286,8 @@ export function useFacePreview(
   useEffect(() => () => {
     generation.current += 1
     clearRestoreTimer()
+    prepareAbort.current?.abort()
+    prepareAbort.current = null
     activeGeneration.current = null
     activePreviewRange.current = null
   }, [clearRestoreTimer])

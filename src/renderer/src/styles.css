@@ -371,6 +371,7 @@ progress::-moz-progress-bar { border-radius: inherit; background: var(--accent);
 .transport button { min-height: 28px; padding: 4px 7px; font-size: 11px; }
 .transport .transport-step { min-width: 28px; padding-inline: 5px; }
 .camera-layer { position: absolute; inset: 0; overflow: clip; }
+.short-transition-camera { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 .focus-prompt { position: absolute; z-index: 10; inset: 45% auto auto 50%; transform: translateX(-50%); padding: 6px 12px; border-radius: var(--radius); background: rgb(10 13 11 / 82%); color: var(--text); pointer-events: none; white-space: nowrap; }
 .preview-stage.focus-picking { cursor: crosshair; }
 .preview-stage.focus-picking .visual-overlay { pointer-events: none; }

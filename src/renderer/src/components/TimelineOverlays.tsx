@@ -73,8 +73,8 @@ function OverlayButton({
       data-ducking={isAudioEnabledOverlay(overlay) && overlay.duckGameAudio ? 'true' : undefined}
       aria-pressed={selected}
       style={{
-        left: `${(overlay.start / duration) * 100}%`,
-        width: `${Math.max(0.5, (overlay.duration / duration) * 100)}%`
+        left: `${duration > 0 ? (overlay.start / duration) * 100 : 0}%`,
+        width: `${Math.max(0.5, duration > 0 ? (overlay.duration / duration) * 100 : 0)}%`
       }}
       onClick={(event) => {
         event.stopPropagation()
@@ -89,8 +89,9 @@ function OverlayButton({
         const originalStart = overlay.start
         const track = event.currentTarget.closest('.timeline')
         if (!track) return
-        onOverlayGestureStart()
         const rectangle = track.getBoundingClientRect()
+        if (rectangle.width <= 0) return
+        onOverlayGestureStart()
         const move = (moveEvent: PointerEvent): void => {
           const delta = (moveEvent.clientX - startX) / rectangle.width * duration
           onOverlayChange(overlay.id, { start: Math.max(0, Math.min(duration - overlay.duration, originalStart + delta)) })

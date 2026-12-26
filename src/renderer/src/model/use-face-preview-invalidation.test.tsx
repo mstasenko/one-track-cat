@@ -1,8 +1,9 @@
-import { act } from 'react'
+import { act, useLayoutEffect } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EditSession, FacePreviewResult } from '@shared/types'
-import { useFacePreview } from './use-face-preview'
+import { useFacePreview, type FacePreviewState } from './use-face-preview'
+import * as exportRequest from './export-request'
 
 const sourceSession: EditSession = {
   canvas: { width: 320, height: 180, fps: 30, fit: 'contain' },
@@ -33,17 +34,19 @@ const transitionedSession: EditSession = {
 
 let root: Root | undefined
 let container: HTMLDivElement | undefined
+let currentState: FacePreviewState | undefined
 
-function PreviewHarness({ session }: { session: EditSession }): React.JSX.Element {
-  const state = useFacePreview(session, null, vi.fn())
+function PreviewHarness({ session, onError = vi.fn() }: { session: EditSession; onError?: (message: string) => void }): React.JSX.Element {
+  const state = useFacePreview(session, null, onError)
+  useLayoutEffect(() => { currentState = state })
   return <output data-url={state.renderedPreview?.url ?? ''} />
 }
 
-function renderSession(currentSession: EditSession): void {
+function renderSession(currentSession: EditSession, onError?: (message: string) => void): void {
   container = document.createElement('div')
   document.body.append(container)
   root = createRoot(container)
-  act(() => { root?.render(<PreviewHarness session={currentSession} />) })
+  act(() => { root?.render(<PreviewHarness session={currentSession} onError={onError} />) })
 }
 
 function outputUrl(): string {
@@ -78,6 +81,7 @@ afterEach(() => {
   container?.remove()
   root = undefined
   container = undefined
+  currentState = undefined
   vi.restoreAllMocks()
   vi.useRealTimers()
 })
@@ -126,5 +130,34 @@ describe('useFacePreview transition invalidation', () => {
     newRestore.resolve([{ url: 'current-preview-url', start: 0, end: 10 }])
     await act(async () => { await newRestore.promise; await Promise.resolve() })
     expect(outputUrl()).toBe('current-preview-url')
+  })
+
+  it('aborts in-flight export preparation when invalidated before previewFaces starts', async () => {
+    let observedSignal: AbortSignal | undefined
+    let rejectPrepare!: (error: unknown) => void
+    const prepareSpy = vi.spyOn(exportRequest, 'prepareExportRequestWithCleanup').mockImplementation((_session, _out, opts) => {
+      observedSignal = opts?.signal
+      return new Promise((_resolve, reject) => { rejectPrepare = reject })
+    })
+    const previewFaces = vi.fn().mockResolvedValue('preview-url')
+    const showError = vi.fn()
+    window.otc.previewFaces = previewFaces
+    try {
+      renderSession(sourceSession, showError)
+      const start = currentState?.start
+      const invalidate = currentState?.invalidate
+      if (!start || !invalidate) throw new Error('preview state missing')
+      let pending: Promise<void> | undefined
+      act(() => { pending = start(sourceSession) })
+      expect(observedSignal?.aborted).toBe(false)
+      act(() => { invalidate() })
+      expect(observedSignal?.aborted).toBe(true)
+      rejectPrepare(new Error('Avatar rendering cancelled'))
+      await act(async () => { await pending })
+      expect(previewFaces).not.toHaveBeenCalled()
+      expect(showError).not.toHaveBeenCalled()
+    } finally {
+      prepareSpy.mockRestore()
+    }
   })
 })

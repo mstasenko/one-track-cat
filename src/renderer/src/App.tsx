@@ -147,9 +147,7 @@ export default function App(): React.JSX.Element {
   }, [])
 
   const onKeyDown = useCallback((event: KeyboardEvent): void => {
-    if (document.querySelector('[data-narration-busy="true"], [data-avatar-applying="true"]')) return
-    if (projectDialogOpen || exportDialogOpen || pickerOpen) return
-    if (exporting || previewActive || ignoresShortcut(event)) return
+    if (workspaceBusy() || ignoresShortcut(event)) return
     const currentStore = useEditorStore.getState()
     const actions: Record<string, () => void> = {
       '0:0:Space': () => setPlaying((value) => !value),
@@ -194,7 +192,7 @@ export default function App(): React.JSX.Element {
     // A held Delete would remove one marked section after another, a held Space toggle playback on and off.
     if (event.repeat && (event.code === 'Delete' || event.code === 'Space')) return
     action()
-  }, [exportDialogOpen, exporting, pickerOpen, previewActive, projectDialogOpen, selectedFaceBlurId])
+  }, [selectedFaceBlurId, workspaceBusy])
 
   useEffect(() => {
     window.addEventListener('keydown', onKeyDown)
@@ -256,7 +254,7 @@ export default function App(): React.JSX.Element {
 
   const dropVideo = async (event: React.DragEvent, short = false): Promise<void> => {
     event.preventDefault()
-    if (exporting || exportDialogOpen || pickerOpen || previewActive || projectDialogOpen) return
+    if (workspaceBusy()) return
     const file = event.dataTransfer.files[0]
     if (!file) return
     try {

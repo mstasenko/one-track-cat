@@ -88,7 +88,7 @@ export function insertFreezeFrame(session: EditSession, outputTime: number, dura
 export function removeFreezeFrame(session: EditSession, segmentId: string): EditSession {
   const index = session.segments.findIndex((segment) => segment.id === segmentId && isFreezeSegment(segment))
   const freeze = session.segments[index]
-  if (index < 0 || !freeze || !isFreezeSegment(freeze)) return session
+  if (index < 0 || !freeze || !isFreezeSegment(freeze) || session.segments.length <= 1) return session
   const start = timelineDuration(session.segments.slice(0, index))
   const duration = freeze.duration
   const end = start + duration
@@ -103,7 +103,9 @@ export function removeFreezeFrame(session: EditSession, segmentId: string): Edit
     overlays: session.overlays.flatMap((overlay): Overlay[] => {
       if (overlay.type !== 'avatar') {
         const shifted = timeAfterOutputRemoval(overlay.start, start, end)
-        return [{ ...overlay, start: shifted, duration: Math.min(overlay.duration, Math.max(0.001, total - shifted)) }]
+        const minDuration = Math.min(overlay.duration, 0.001, total)
+        const clampedStart = Math.max(0, Math.min(shifted, total - minDuration))
+        return [{ ...overlay, start: clampedStart, duration: Math.min(overlay.duration, Math.max(minDuration, total - clampedStart)) }]
       }
       return timedRangesAfterRemoval([overlay], start, end)
     }),

@@ -134,4 +134,15 @@ describe('gameplay replay', () => {
     const spanning = { ...first, playhead: 3.5, marks: [3, 9] }
     expect(replayEligibility(spanning).reason).toContain('already a replay')
   })
+
+  it('refuses to remove a replay when it is the only remaining footage on the timeline', () => {
+    const replayed = insertReplay(selected(2, 4), 2, 4)
+    const replay = required(replayRanges(replayed.segments)[0])
+    const replayOnly = {
+      ...replayed,
+      segments: replayed.segments.filter((segment) => segment.replayGroupId === replay.groupId),
+      playhead: 0.1
+    }
+    expect(removeReplayAtPlayhead(replayOnly)).toBe(replayOnly)
+  })
 })
