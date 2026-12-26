@@ -205,6 +205,8 @@ export async function createAvatarRenderer(
     viewScale[3] = -topPad / (1 + topPad)
   }
 
+  // The backdrop (glow, halo, bokeh) frames the cat; a roaming pet's own canvas keeps only the lamps on its mesh.
+  let backdropOn = true
   function relight(lighting?: AvatarLighting, time?: number): void {
     if (disposed || !uploaded?.count || gl.isContextLost()) return
     const { count, opaque, fur, staticDeskSplit } = uploaded
@@ -212,7 +214,7 @@ export async function createAvatarRenderer(
     if (activeExportSceneBind) activeExportSceneBind()
     else gl.viewport(0, 0, canvas.width, canvas.height)
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
-    if (cue[0]) {
+    if (cue[0] && backdropOn) {
       gl.useProgram(backdrop)
       gl.uniform4fv(glow, cue)
       gl.uniform4fv(backdropViewScaleLoc, viewScale)
@@ -361,6 +363,7 @@ export async function createAvatarRenderer(
     const { vertices, indices, n, count, opaque, fur, frame, occluders, lights, staticDeskSplit } = prepared
     uploaded = { count, opaque, fur, frame, occluders, lights, staticDeskSplit }
     updateViewScale(pose.soloDrone ? 'none' : pose.neckwear)
+    backdropOn = !pose.soloDrone
     gl.bindVertexArray(vao)
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo)
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo)

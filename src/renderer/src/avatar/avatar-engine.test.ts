@@ -353,6 +353,10 @@ describe('3D Cat Avatar engine', sculptSuite, () => {
       canvas.height = 128
       const renderer = await createAvatarRenderer(canvas, { photoUrl: 'media:///tilly.jpg', coatUrl: 'media:///coat.jpg' })
       expect(renderer.cat?.found).toBe(true)
+      // A roaming pet's canvas draws no backdrop (glow, halo, bokeh) under any lighting; the cat's does.
+      renderer.draw({ soloDrone: true, pet: 'alley-balloon', lighting: 'cyberpunk', time: 1 }, true)
+      expect(mockGl.drawArraysInstanced).not.toHaveBeenCalled()
+      mockGl.uniform1i.mockClear()
       renderer.draw({ lighting: 'cyberpunk', time: 1, desk: 'none' }, true)
       expect(mockGl.drawArraysInstanced).toHaveBeenCalled()
       expect(mockGl.uniform1i.mock.calls).toEqual([[{}, 1], [{}, 0]])

@@ -85,8 +85,10 @@
  *    Witch Hat's foot clears the skull there, its band has a level top on the crown and its buckle sits on the band.
  *    Flat discs carry their rim's texture units to the centre, so a brushed, metal or cloth finish on one no longer
  *    pinches towards it (Mended Straw Hat sign, collectible pin glyphs, club crests, Pinned Bandana medallion rim).
+ * 4: the Quill and Ink-Blot Berets sit on the crown clear of the temple and ears; a roaming pet's clip draws no
+ *    lighting backdrop (glow, halo, bokeh) around it.
  */
-export const avatarRenderRevision = 3
+export const avatarRenderRevision = 4
 
 /**
  * Face preview media and face detection rows: anything that changes the frames the export draws or seeks to
