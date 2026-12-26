@@ -14,7 +14,7 @@ vi.mock('./face-process', () => ({
 }))
 
 import { buildFilterGraph, prepareTimelineInputs } from './exporter'
-import { runnerJoinFilters } from './video-filter-graph'
+import { buildVideoOnlyFilterGraph, runnerJoinFilters } from './video-filter-graph'
 import { buildHybridVaapiFilterGraph } from './vaapi-filter-graph'
 import { ensureJoinSpace, renderRunnerTransitions, runnerJoins, setTransitionFrameRenderer } from './transition-render'
 import { clipRequestToSpan } from './upscale-spans'
@@ -57,6 +57,39 @@ function exported(request: ExportRequest): Buffer {
     '-an', '-fps_mode', 'passthrough', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', 'pipe:1'])
 }
 
+/** Count frames produced for a single output frame, even when another concat input goes first. */
+function runnerReadAhead(prefixSeconds: number, delayed: boolean): number {
+  const half = prefixSeconds / 2
+  const format = `s=${width}x${height}:r=${fps}`
+  const input = (id: string, duration: number) => ({
+    id, metadata: { path: '', name: '', size: 0, modifiedAt: 0, duration, width, height, fps, videoCodec: 'rawvideo', hasAudio: false }
+  })
+  const sources = [input('a', half + 0.5), input('b', half + 0.5), input('c', 1), input('export-transition-three', 0.5)]
+  const { graph, videoLabel } = buildVideoOnlyFilterGraph({
+    canvas: { width, height, fps, fit: 'contain' }, sources,
+    segments: [
+      a(0, half), bWith({ effect: 'fade', duration: 0.5 }, half),
+      { id: 'three', sourceId: 'c', sourceStart: 0, sourceEnd: 1, transition: { effect: 'blinds', duration: 0.5 } }
+    ],
+    overlays: [], outputPath: '/unused.mp4'
+  }, [])
+  const measured = `${graph};[${videoLabel}]showinfo@runner=checksum=0[measured]`
+  const delay = `;color=${format}:d=1,settb=AVTB[lead];[lead][measured]concat=n=2:v=1:a=0[out]`
+  const result = spawnSync(ffmpeg, [
+    '-hide_banner', '-nostdin', '-filter_complex_threads', '1',
+    ...sources.flatMap(({ metadata }) => ['-threads', '1', '-f', 'lavfi', '-i', `testsrc2=${format}:d=${metadata.duration}`]),
+    '-filter_complex', delayed ? measured + delay : measured, '-map', delayed ? '[out]' : '[measured]',
+    '-frames:v', '1', '-threads', '1', '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'
+  ], {
+    stdio: ['ignore', 'pipe', 'pipe'], timeout: 5_000, killSignal: 'SIGKILL',
+    env: { ...process.env, otc_CPU_ONLY: '1' }
+  })
+  if (result.error) throw result.error
+  if (result.status !== 0) throw new Error(result.stderr.toString())
+  expect(result.stdout).toHaveLength(frameBytes)
+  return result.stderr.toString().match(/showinfo@runner.* n:\s*\d+/g)?.length ?? 0
+}
+
 /** One yuv420p picture of the stacked pair, as NV12. */
 function pictureAsNv12(frame: TransitionFrameRequest, side: 0 | 1): Uint8Array {
   const { width: w, height: h, pictures } = frame
@@ -74,11 +107,11 @@ function pictureAsNv12(frame: TransitionFrameRequest, side: 0 | 1): Uint8Array {
 }
 
 const a = (sourceStart: number, sourceEnd: number): SourceSegment => ({ id: 'one', sourceId: 'a', sourceStart, sourceEnd })
-const bWith = (transition?: VideoTransition): SourceSegment =>
-  ({ id: 'two', sourceId: 'b', sourceStart: 0, sourceEnd: 1, ...(transition ? { transition } : {}) })
+const bWith = (transition?: VideoTransition, sourceEnd = 1): SourceSegment =>
+  ({ id: 'two', sourceId: 'b', sourceStart: 0, sourceEnd, ...(transition ? { transition } : {}) })
 
-async function renderedExport(side: 0 | 1): Promise<{ raw: Buffer; progress: number[] }> {
-  const request = project([a(0, 1), bWith({ effect: 'iris-blades', duration: 0.5 })])
+async function renderedExport(side: 0 | 1, duration = 0.5): Promise<{ raw: Buffer; progress: number[] }> {
+  const request = project([a(0, 1), bWith({ effect: 'iris-blades', duration })])
   const progress: number[] = []
   setTransitionFrameRenderer((frame) => {
     progress.push(frame.progress)
@@ -98,6 +131,14 @@ beforeAll(() => {
 afterAll(() => rmSync(directory, { recursive: true, force: true }))
 
 describe('runner transitions in export', () => {
+  it.each([false, true])('bounds read-ahead as the joined prefix grows (delayed output: %s)', (delayed) => {
+    const short = runnerReadAhead(2, delayed)
+    const long = runnerReadAhead(20, delayed)
+    if (!delayed) expect(short).toBeGreaterThan(0)
+    // Allow a second of scheduling slack. Draining the handles would queue the extra 540 frames.
+    expect(long).toBeLessThanOrEqual(short + fps)
+  })
+
   it('gives the runner the incoming handle frame by frame on the export frame grid', async () => {
     const { raw, progress } = await renderedExport(1)
     expect(progress).toEqual(Array.from({ length: 15 }, (_, index) => index / 15))
@@ -110,6 +151,13 @@ describe('runner transitions in export', () => {
     const held = exported(project([a(0, 1.5)]))
     expect(raw.length).toBe(60 * frameBytes)
     expect(raw.subarray(0, 45 * frameBytes).equals(held)).toBe(true)
+  })
+
+  it('ends with the rendered mix when it fills the entire incoming clip', async () => {
+    const { raw } = await renderedExport(0, 1)
+    const outgoing = run(['-i', join(directory, 'a.mkv'), '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'])
+    expect(raw).toHaveLength(60 * frameBytes)
+    expect(raw.equals(outgoing)).toBe(true)
   })
 
   it('refuses runner joins whose segments share an id, which keys their rendered clips', async () => {
@@ -199,7 +247,7 @@ describe('runner joins', () => {
     const metadata = { path: '/job/transition-1.mkv', name: '', size: 0, modifiedAt: 0, duration: 0, width, height, fps, videoCodec: 'ffv1', hasAudio: false }
     const rendered = { ...plain, sources: [{ id: 'export-transition-two', metadata }] }
     expect(runnerJoinFilters(rendered, 1, '[o]', '[i]', '[m]', 0.5))
-      .toEqual(['[o]nullsink', '[i]nullsink', '[0:v:0]setpts=PTS-STARTPTS,settb=AVTB,fps=30,format=yuv420p[m]'])
+      .toEqual(['[0:v:0]setpts=PTS-STARTPTS,settb=AVTB,fps=30,format=yuv420p[m]'])
   })
 
   it('draws as many frames as the export graph snaps the join to', () => {
@@ -232,11 +280,16 @@ describe('runner joins', () => {
     const prepared = prepareTimelineInputs({ ...plain, renderedTransitions: [{ segmentId: 'four', path: '/job/transition-3.mkv' }] }, inputArgs)
     expect(prepared.sources.map((item) => item.id).slice(-1)).toEqual(['export-transition-four'])
     expect(inputArgs.slice(-2)).toEqual(['-i', '/job/transition-3.mkv'])
-    expect(buildFilterGraph(prepared, []).graph).toContain('[4:v:0]setpts=PTS-STARTPTS,settb=AVTB,fps=30,format=yuv420p[vmixed3]')
+    const cpu = buildFilterGraph(prepared, []).graph
     const vaapi = buildHybridVaapiFilterGraph(prepared, []).graph
+    for (const graph of [cpu, vaapi]) {
+      expect(graph).not.toMatch(/voutgoing3|vincoming3/)
+      expect(graph).toContain('[vjoin2]trim=end_frame=120,setpts=PTS-STARTPTS,settb=AVTB[vprefix3trimmed]')
+      expect(graph).toContain('[vseg3]trim=start_frame=8:end_frame=30,setpts=PTS-STARTPTS,settb=AVTB[vremainder3trimmed]')
+    }
+    expect(cpu).toContain('[4:v:0]setpts=PTS-STARTPTS,settb=AVTB,fps=30,format=yuv420p[vmixed3]')
     expect(vaapi).toContain('[4:v:0]setpts=PTS-STARTPTS,settb=AVTB,fps=30,format=yuv420p[vmixedraw3]')
-    // The discarded handles of the rendered join stay on the GPU; the join mixed in the graph still reads its handles back.
-    expect(vaapi).toMatch(/fps=30\[voutgoing3trimmed\]/)
+    expect(vaapi).toContain('[vmixedraw3]format=nv12,hwupload[vmixed3]')
     expect(vaapi).toMatch(/fps=30,hwmap=mode=read,format=nv12,format=yuv420p\[voutgoing1trimmed\]/)
   })
 })

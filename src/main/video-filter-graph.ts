@@ -83,7 +83,7 @@ export function renderedJoinInput(request: ExportRequest, index: number): number
 }
 
 /**
- * The mix of a runner join: its rendered frames replace both handles, which are discarded. The rendered clip has exactly
+ * The mix of a runner join: its rendered frames replace both handles. The rendered clip has exactly
  * the frames the handles had, so concat timing is as with a filter-graph transition. A join outside a preview range is
  * not rendered; a crossfade of the snapped `duration` fills it, and the range trim drops those frames. Undefined for
  * filter-graph effects.
@@ -96,10 +96,7 @@ export function runnerJoinFilters(
   const transition = segment?.kind === 'freeze' ? undefined : segment?.transition
   if (!segment || !transition || !isRunnerTransition(transition.effect)) return undefined
   if (input < 0) return [`${outgoing}${incoming}${clipFadeFilter(`vrunner${index}`, duration, request.canvas.fps)}${mixed}`]
-  return [
-    `${outgoing}nullsink`, `${incoming}nullsink`,
-    `[${input}:v:0]setpts=PTS-STARTPTS,settb=AVTB,fps=${request.canvas.fps},format=yuv420p${mixed}`
-  ]
+  return [`[${input}:v:0]setpts=PTS-STARTPTS,settb=AVTB,fps=${request.canvas.fps},format=yuv420p${mixed}`]
 }
 
 export interface VideoJoinBackend {
@@ -141,26 +138,35 @@ export function addVideoBaseFilters(
       const incomingRemainder = `vremainder${index}`
       const hasRemainder = incomingFrames > transFrames
       const resetTs = 'setpts=PTS-STARTPTS,settb=AVTB'
-      const readback = backend.handleReadback ? backend.handleReadback(request, index) : ''
       const rendered = renderedJoinInput(request, index)
-
-      filters.push(
-        `${currentLabel}split=2[${prefix}][${outgoing}]`,
-        `[${prefix}]trim=end_frame=${prefixFrames},${resetTs}[${prefix}trimmed]`,
-        `[${outgoing}]trim=start_frame=${prefixFrames}:end_frame=${prefixFrames + transFrames},${resetTs},fps=${fps}${readback}[${outgoing}trimmed]`
-      )
-      if (hasRemainder) {
-        filters.push(
-          `${nextLabel}split=2[${incomingHead}][${incomingRemainder}]`,
-          `[${incomingHead}]trim=end_frame=${transFrames},${resetTs},fps=${fps}${readback}[${incomingHead}trimmed]`,
-          `[${incomingRemainder}]trim=start_frame=${transFrames}:end_frame=${incomingFrames},${resetTs}[${incomingRemainder}trimmed]`
-        )
-      } else {
-        filters.push(`${nextLabel}trim=end_frame=${transFrames},${resetTs},fps=${fps}${readback}[${incomingHead}trimmed]`)
-      }
-      const creative = runnerJoinFilters(
+      const runner = runnerJoinFilters(
         request, index, `[${outgoing}trimmed]`, `[${incomingHead}trimmed]`, mixedOut, duration, rendered
-      ) ?? creativeTransitionFilters(
+      )
+      const trimPrefix = `trim=end_frame=${prefixFrames},${resetTs}[${prefix}trimmed]`
+      const trimRemainder = `trim=start_frame=${transFrames}:end_frame=${incomingFrames},${resetTs}[${incomingRemainder}trimmed]`
+
+      if (runner && rendered >= 0) {
+        // A nullsink on a split handle can pull the entire joined prefix ahead of the output.
+        // Only a wholly replaced incoming segment needs a sink, with no split to buffer its frames.
+        filters.push(`${currentLabel}${trimPrefix}`, `${nextLabel}${hasRemainder ? trimRemainder : 'nullsink'}`)
+      } else {
+        const readback = backend.handleReadback ? backend.handleReadback(request, index) : ''
+        filters.push(
+          `${currentLabel}split=2[${prefix}][${outgoing}]`,
+          `[${prefix}]${trimPrefix}`,
+          `[${outgoing}]trim=start_frame=${prefixFrames}:end_frame=${prefixFrames + transFrames},${resetTs},fps=${fps}${readback}[${outgoing}trimmed]`
+        )
+        if (hasRemainder) {
+          filters.push(
+            `${nextLabel}split=2[${incomingHead}][${incomingRemainder}]`,
+            `[${incomingHead}]trim=end_frame=${transFrames},${resetTs},fps=${fps}${readback}[${incomingHead}trimmed]`,
+            `[${incomingRemainder}]${trimRemainder}`
+          )
+        } else {
+          filters.push(`${nextLabel}trim=end_frame=${transFrames},${resetTs},fps=${fps}${readback}[${incomingHead}trimmed]`)
+        }
+      }
+      const creative = runner ?? creativeTransitionFilters(
         segment.transition.effect, `[${outgoing}trimmed]`, `[${incomingHead}trimmed]`,
         outgoing, incomingHead, mixedOut, fps, duration, request.canvas.width, request.canvas.height
       )
