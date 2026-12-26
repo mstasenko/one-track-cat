@@ -17,6 +17,7 @@ import {
   releaseAvatarRenderPaths,
   shutdownAvatarEncoders as shutdownEncoders,
   startAvatarEncode,
+  unpinAvatarRenderPath as unpinTempAvatarRenderPath,
   writeAvatarFrame
 } from './avatar-encoder'
 import {
@@ -122,7 +123,7 @@ export async function shutdownAvatarEncoders(): Promise<void> {
 
 function broadcastAiDownload(progress: AvatarModelDownloadProgress): void {
   for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send('avatar:ai-download:progress', progress)
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('avatar:ai-download:progress', progress)
   }
 }
 
@@ -211,6 +212,10 @@ export function registerAvatarIpc(
 
   ipcMain.handle('avatar:unpin-preview', (_event, value: unknown) => {
     if (typeof value !== 'string' || !value || value.length > 4096) return
+    if (isTempAvatarRender(value)) {
+      unpinTempAvatarRenderPath(value)
+      return
+    }
     return unpinCachedAvatarRender(value)
   })
 

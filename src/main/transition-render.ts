@@ -145,6 +145,7 @@ async function renderJoin(request: ExportRequest, join: RunnerJoin, output: stri
     await encoded
   } catch (error) {
     stop()
+    await Promise.allSettled([decoded, encoded])
     throw error
   } finally {
     job.signal.removeEventListener('abort', stop)

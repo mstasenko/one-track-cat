@@ -1,7 +1,7 @@
 import { app } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, rename, rm, stat, symlink } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import type { ExportRequest, FacePreviewResult } from '../types'
 import { timelineDuration } from '../segment-time'
 import { exportVideo } from './exporter'
@@ -142,11 +142,16 @@ export async function previewFaces(
     const directory = join(app.getPath('userData'), 'face-preview')
     await mkdir(directory, { recursive: true })
     const latestPath = await paths.allowWrite(join(directory, 'preview.mp4'))
+    const canonicalDirectory = dirname(latestPath)
     const input = value as Record<string, unknown>
     const trustedRequest = await trustedExport({ ...input, outputPath: latestPath }, paths)
     const range = validatedPreviewRange(input.previewRange, trustedRequest)
     const storedRange = range ?? fullPreviewRange(trustedRequest)
-    const outputPath = await paths.allowWrite(outputPathForRange(directory, trustedRequest, storedRange))
+    const outputPath = outputPathForRange(canonicalDirectory, trustedRequest, storedRange)
+    if (trustedRequest.sources.some((source) => source.metadata.path === outputPath) ||
+        trustedRequest.overlays.some((overlay) => 'path' in overlay && overlay.path === outputPath)) {
+      throw new Error('Choose a different output file — exporting cannot overwrite a source file.')
+    }
     const request = { ...trustedRequest, outputPath }
     if (!request.faceBlurs?.length) throw new Error('Apply a Blur faces effect before previewing')
     const key = await snapshotFacePreview(request)
@@ -156,7 +161,7 @@ export async function previewFaces(
       const cachedRange = existing ? validStoredRange(existing.range, request) : undefined
       if (cachedRange && rangeMatchesFrames(cachedRange, Math.round(storedRange[0] * request.canvas.fps),
         Math.round(storedRange[1] * request.canvas.fps), request.canvas.fps) &&
-        outputPathForRange(directory, request, cachedRange) === outputPath) {
+        outputPathForRange(canonicalDirectory, request, cachedRange) === outputPath) {
         if (key && await publishLatestPreview(outputPath, latestPath)) {
           await rememberFacePreview(key, latestPath, cachedRange)
         }
@@ -177,7 +182,7 @@ export async function previewFaces(
       if (completedKey === key && completedRangeKey === rangeKey && await publishLatestPreview(outputPath, latestPath)) {
         await rememberFacePreview(key, latestPath, storedRange)
         await rememberFacePreviewRange(rangeKey, outputPath, storedRange)
-        await pruneRangePreviews(await rangePreviewCandidates(directory))
+        await pruneRangePreviews(await rangePreviewCandidates(canonicalDirectory))
       }
     }
     return `${mediaUrl(await paths.allowRead(outputPath))}?preview=${randomUUID()}`
@@ -195,10 +200,11 @@ export async function restoreFaces(
   try {
     const directory = join(app.getPath('userData'), 'face-preview')
     const outputPath = await paths.allowWrite(join(directory, 'preview.mp4'))
+    const canonicalDirectory = dirname(outputPath)
     const request = { ...(await trustedExport({ ...(value as Record<string, unknown>), outputPath }, paths)), outputPath }
     if (!request.faceBlurs?.length) return []
     const restored: FacePreviewResult[] = []
-    for (const candidate of (await rangePreviewCandidates(directory)).slice(0, maximumRangePreviews)) {
+    for (const candidate of (await rangePreviewCandidates(canonicalDirectory)).slice(0, maximumRangePreviews)) {
       const fps = request.canvas.fps
       const fileRange = validStoredRange([candidate.startFrame / fps, candidate.endFrame / fps], request)
       if (!fileRange || !rangeMatchesFrames(fileRange, candidate.startFrame, candidate.endFrame, fps)) continue
@@ -208,7 +214,7 @@ export async function restoreFaces(
       if (!record) continue
       const range = validStoredRange(record.range, request)
       if (!range || !rangeMatchesFrames(range, candidate.startFrame, candidate.endFrame, fps)
-        || outputPathForRange(directory, request, range) !== candidate.path) continue
+        || outputPathForRange(canonicalDirectory, request, range) !== candidate.path) continue
       restored.push({ url: `${mediaUrl(await paths.allowRead(candidate.path))}?preview=${randomUUID()}`, start: range[0], end: range[1] })
     }
     return restored

@@ -116,4 +116,18 @@ describe('Narration IPC preview superseding', () => {
     releaseJob?.(new Error('Narration cancelled'))
     await expect(activeJob).rejects.toThrow('cancelled')
   })
+
+  it('skips progress IPC sends after the requesting sender is destroyed', async () => {
+    mock.request.mockImplementation((value: Record<string, unknown>) => {
+      if (value.action === 'separate') return Promise.resolve({ speechPath: value.speech, backgroundPath: value.background })
+      if (value.action === 'transcribe') return Promise.resolve([{ start: 1, end: 3, text: 'Hello.' }])
+      return Promise.resolve([JSON.stringify({ segments: [{ id: 'phrase-0', text: 'Hello.' }] })])
+    })
+    const destroyedSend = vi.fn(() => { throw new Error('Object has been destroyed') })
+    const handler = mock.handlers.get('narration:analyze')
+    if (!handler) throw new Error('Missing handler')
+    const draft = await handler({ sender: { send: destroyedSend, isDestroyed: () => true } }, project, [0, 10], 'en') as NarrationReview
+    expect(draft.stage).toBe('cleaned')
+    expect(destroyedSend).not.toHaveBeenCalled()
+  })
 })

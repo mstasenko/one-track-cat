@@ -29,6 +29,7 @@ import {
   pinAvatarRenderPath,
   releaseAvatarRenderPaths,
   startAvatarEncode,
+  unpinAvatarRenderPath,
   writeAvatarFrame
 } from './avatar-encoder'
 import { SessionPathRegistry } from './path-registry'
@@ -433,11 +434,16 @@ describe('avatar main-process validation, motion, and alpha export', () => {
     expect(concurrent.filter((r) => r.status === 'rejected')).toHaveLength(1)
     await Promise.all(startedIds.map((encId) => cancelAvatarEncode(encId)))
 
-    // Pinned preview renders survive ordinary export cleanup until force-released.
+    // Pinned preview renders survive ordinary export cleanup until unpinned or force-released.
+    expect(pinAvatarRenderPath(webmPath)).toBe(true)
     expect(pinAvatarRenderPath(webmPath)).toBe(true)
     await releaseAvatarRenderPaths([webmPath])
     expect(isOwnedAvatarRender(webmPath)).toBe(true)
-    await releaseAvatarRenderPaths([webmPath], true)
+    unpinAvatarRenderPath(webmPath)
+    await releaseAvatarRenderPaths([webmPath])
+    expect(isOwnedAvatarRender(webmPath)).toBe(true)
+    unpinAvatarRenderPath(webmPath)
+    await releaseAvatarRenderPaths([webmPath])
     expect(isOwnedAvatarRender(webmPath)).toBe(false)
     await clearAvatarTempDirectories()
   })

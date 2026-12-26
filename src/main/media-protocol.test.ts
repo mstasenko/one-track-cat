@@ -78,4 +78,13 @@ describe('media streaming protocol', () => {
     expect(response.status).toBe(405)
     expect(response.headers.get('allow')).toBe('GET, HEAD')
   })
+
+  it('returns 404 when an authorized file no longer exists on disk and 400 for malformed URLs', async () => {
+    const missing = '/selected/deleted-video.mp4'
+    const notFound = await mediaResponse(new Request(mediaUrl(missing)), () => true)
+    expect(notFound.status).toBe(404)
+
+    const badRequest = await mediaResponse({ url: 'not-a-valid-url', method: 'GET', headers: new Headers() } as unknown as Request, () => true)
+    expect(badRequest.status).toBe(400)
+  })
 })

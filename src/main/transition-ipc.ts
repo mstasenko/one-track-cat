@@ -28,7 +28,7 @@ export function registerTransitionIpc(window: BrowserWindow): void {
   ipcMain.on('transition:frame-done', done)
   ipcMain.on('transition:frame-failed', failed)
   setTransitionFrameRenderer((frame: TransitionFrameRequest, signal?: AbortSignal) => new Promise<Uint8Array>((resolve, reject) => {
-    if (window.isDestroyed()) {
+    if (window.isDestroyed() || (window.webContents as { isDestroyed?: () => boolean }).isDestroyed?.()) {
       reject(new Error('The app window closed while rendering a transition'))
       return
     }

@@ -80,10 +80,24 @@ export async function mediaResponse(
   request: Request,
   canRead: (path: string) => boolean
 ): Promise<Response> {
-  const path = decodeMediaUrl(request.url)
+  let path: string
+  try {
+    path = decodeMediaUrl(request.url)
+  } catch {
+    return new Response(null, { status: 400 })
+  }
   const denied = accessError(request, path, canRead)
   if (denied) return denied
-  const size = (await stat(path)).size
+  let size: number
+  try {
+    const info = await stat(path)
+    if (!info.isFile()) return new Response(null, { status: 404 })
+    size = info.size
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return new Response(null, { status: 404 })
+    throw error
+  }
   const rangeHeader = request.headers.get('range')
   const range = byteRange(rangeHeader, size)
   if (!range) {

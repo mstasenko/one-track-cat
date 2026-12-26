@@ -68,8 +68,14 @@ const active = new Map<string, () => void>()
 const pending = new Map<string, Promise<void>>()
 let shutdownRequested = false
 
+function isAlive(target: { isDestroyed?: () => boolean }): boolean {
+  return !target.isDestroyed?.()
+}
+
 function report(progress: JobProgress): void {
-  for (const window of BrowserWindow.getAllWindows()) window.webContents.send('job:progress', progress)
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (isAlive(window) && isAlive(window.webContents)) window.webContents.send('job:progress', progress)
+  }
 }
 
 export function cancelFaceExport(id: string): boolean {

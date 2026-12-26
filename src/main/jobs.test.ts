@@ -4,17 +4,22 @@ import { tmpdir } from 'node:os'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const send = vi.fn()
+const destroyedSend = vi.fn(() => { throw new Error('Object has been destroyed') })
 
 vi.mock('electron', () => ({
   BrowserWindow: {
-    getAllWindows: () => [{ webContents: { send } }]
+    getAllWindows: () => [
+      { isDestroyed: () => true, webContents: { send: destroyedSend } },
+      { isDestroyed: () => false, webContents: { isDestroyed: () => true, send: destroyedSend } },
+      { webContents: { send } }
+    ]
   }
 }))
 
 import { JobManager } from './jobs'
 import { muxStallLimitMs, stallLimitForBytes } from './export-bitrate'
 
-beforeEach(() => send.mockClear())
+beforeEach(() => { send.mockClear(); destroyedSend.mockClear() })
 
 describe('media job progress', () => {
   it('isolates frame allocator settings to FFmpeg children', async () => {
@@ -42,6 +47,7 @@ describe('media job progress', () => {
     const updates = send.mock.calls.map((call) => call[1] as { progress: number; message: string })
     expect(updates.map(({ message }) => message)).toEqual(['Queued', 'Starting', '50%', 'Complete'])
     expect(updates.every(({ progress }) => Number.isFinite(progress))).toBe(true)
+    expect(destroyedSend).not.toHaveBeenCalled()
   })
 
   it('keeps a fallback note on lifecycle and progress updates, but not errors', async () => {

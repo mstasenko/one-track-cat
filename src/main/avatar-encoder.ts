@@ -24,7 +24,7 @@ interface ActiveEncoder {
 const activeEncoders = new Map<string, ActiveEncoder>()
 const completedTempDirs = new Map<string, string>() // outputPath -> temp directory
 const completedResetGenerations = new Map<string, number>()
-const pinnedPreviewPaths = new Set<string>()
+const pinnedPreviewCounts = new Map<string, number>()
 let reservedSlots = 0
 const MAX_CONCURRENT_ENCODERS = 4
 
@@ -42,8 +42,14 @@ export function getAvatarRenderGeneration(path: string): number | undefined {
 
 export function pinAvatarRenderPath(path: string): boolean {
   if (!completedTempDirs.has(path)) return false
-  pinnedPreviewPaths.add(path)
+  pinnedPreviewCounts.set(path, (pinnedPreviewCounts.get(path) ?? 0) + 1)
   return true
+}
+
+export function unpinAvatarRenderPath(path: string): void {
+  const count = pinnedPreviewCounts.get(path) ?? 0
+  if (count <= 1) pinnedPreviewCounts.delete(path)
+  else pinnedPreviewCounts.set(path, count - 1)
 }
 
 export function buildAvatarEncodeArgs(width: number, height: number, fps: number, outputPath: string): string[] {
@@ -202,8 +208,8 @@ export async function cancelAvatarEncode(id: string): Promise<void> {
 
 export async function releaseAvatarRenderPaths(renderPaths: readonly string[], force = false): Promise<void> {
   await Promise.all(renderPaths.map(async (renderPath) => {
-    if (!force && pinnedPreviewPaths.has(renderPath)) return
-    pinnedPreviewPaths.delete(renderPath)
+    if (!force && (pinnedPreviewCounts.get(renderPath) ?? 0) > 0) return
+    pinnedPreviewCounts.delete(renderPath)
     const dir = completedTempDirs.get(renderPath)
     if (!dir) return
     completedTempDirs.delete(renderPath)
@@ -219,7 +225,7 @@ export async function shutdownAvatarEncoders(): Promise<void> {
 
 export async function clearAvatarTempDirectories(): Promise<void> {
   if (hasActiveAvatarEncoders()) return
-  pinnedPreviewPaths.clear()
+  pinnedPreviewCounts.clear()
   const entries = [...completedTempDirs.entries()]
   completedTempDirs.clear()
   completedResetGenerations.clear()

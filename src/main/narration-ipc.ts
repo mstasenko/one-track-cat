@@ -96,6 +96,17 @@ async function prepareGenerateVoiceAnchor(
   return voiceSpec ? ensureVoiceAnchor(worker, narrationRoot, voiceSpec, signal) : undefined
 }
 
+interface ProgressSender {
+  send(channel: string, progress: NarrationProgress): void
+  isDestroyed?: () => boolean
+}
+
+function progressSender(sender: ProgressSender): (progress: NarrationProgress) => void {
+  return (progress) => {
+    if (!sender.isDestroyed?.()) sender.send('narration:progress', progress)
+  }
+}
+
 export function registerNarrationIpc(paths: SessionPathRegistry,
   trusted: (value: unknown, paths: SessionPathRegistry) => Promise<ExportRequest>): void {
   const load = async (value: unknown): Promise<NarrationReview> => {
@@ -169,7 +180,7 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
     const checkCurrent = (): void => { if (seq !== previewRequestSeq) throw abortError() }
     const pack = await requireVoicePack()
     checkCurrent()
-    return run('preview', (progress) => event.sender.send('narration:progress', progress), pack, async (worker, signal, modelDirectory) => {
+    return run('preview', progressSender(event.sender), pack, async (worker, signal, modelDirectory) => {
       await worker.start(pack, false, await modelDirectory())
       checkCurrent()
       const anchor = await ensureVoiceAnchor(worker, root(), spec, signal)
@@ -188,8 +199,9 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
     const current = await request(value)
     const pack = await requireVoicePack()
     let createdDirectory: string | undefined
+    const send = progressSender(event.sender)
     try {
-      return await run('job', (progress) => event.sender.send('narration:progress', progress), pack, async (worker, signal, ensureModels) => {
+      return await run('job', send, pack, async (worker, signal, ensureModels) => {
         const modelDirectory = await ensureModels()
         const id = randomUUID()
         const directory = join(root(), id)
@@ -197,7 +209,7 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
         createdDirectory = directory
         const draft = await analyzeNarration(current, range, { language, strength: 'balanced', translateToEnglish, improveTranscript, recognition: recognitionSettings }, models, {
           renderAudio: async (input, selection) => {
-            event.sender.send('narration:progress', { stage: 'Preparing selected audio', fraction: 0 })
+            send({ stage: 'Preparing selected audio', fraction: 0 })
             const output = join(directory, 'original.wav')
             await narrationFfmpeg(narrationInputArgs(input, selection, output), signal)
             await worker.start(pack, false, modelDirectory)
@@ -247,7 +259,8 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
       item.id === overlayId && item.type === 'audio' && item.narration?.draftId === saved.id)
     if (overlayId !== undefined && selectedOverlay?.type !== 'audio') throw new Error('This Re-voice section changed; reopen it')
     const pack = await requireVoicePack()
-    return run('job', (progress) => event.sender.send('narration:progress', progress), pack, async (worker, signal, modelDirectory) => {
+    const send = progressSender(event.sender)
+    return run('job', send, pack, async (worker, signal, modelDirectory) => {
       const selected = selectedOverlay?.type === 'audio'
         ? await prepareNarrationSlice(saved, current, selectedOverlay, models, root(), signal) : saved
       const draft = { ...approveNarrationDraft(selected, reviewed), voiceStyle, ...settings }
@@ -260,7 +273,7 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
       if (!voiceAnchor) {
         draft.voiceReference = await projectReference(current, saved)
         if (speaks && !draft.voiceReference) {
-          event.sender.send('narration:progress', { stage: 'Preparing shared voice sample', fraction: 0 })
+          send({ stage: 'Preparing shared voice sample', fraction: 0 })
           draft.voiceReference = await prepareNarrationVoiceReference(current, draft, worker, signal)
         }
       }
@@ -268,7 +281,7 @@ export function registerNarrationIpc(paths: SessionPathRegistry,
       let subtitleLines: NarrationSubtitleLine[] | undefined
       const tempos = new Map<string, number>()
       try {
-        const onProgress = (stage: string, fraction: number): void => event.sender.send('narration:progress', { stage, fraction })
+        const onProgress = (stage: string, fraction: number): void => send({ stage, fraction })
         const onWords = settings.subtitles ? (words: unknown, placements: Parameters<typeof narrationSubtitleLines>[4]) => {
           subtitleLines = narrationSubtitleLines(draft.phrases, words, draft.range[1] - draft.range[0],
             current.canvas.width < current.canvas.height ? 24 : 44, placements)

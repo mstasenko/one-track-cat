@@ -114,23 +114,29 @@ function createWindow(paths: SessionPathRegistry, requestedPath?: string): Brows
     submenu: [
       { label: `OneTrackCat ${packageMetadata.version}`, enabled: false },
       { type: 'separator' },
-      { label: 'Reset project', click: () => window.webContents.send('project:reset-request') }
+      {
+        label: 'Reset project',
+        click: () => {
+          if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('project:reset-request')
+        }
+      }
     ]
   }]))
   let closeReady = false
   let savePending = false
+  const canMessageWindow = (): boolean => !window.isDestroyed() && !window.webContents.isDestroyed()
   const requestCloseSave = (): void => {
-    if (savePending) return
+    if (savePending || !canMessageWindow()) return
     savePending = true
     window.webContents.send('session:save-request')
   }
   window.on('close', (event) => {
-    if (closeReady) return
+    if (closeReady || !canMessageWindow()) return
     event.preventDefault()
     requestCloseSave()
   })
   const onCloseReady = (event: Electron.IpcMainEvent): void => {
-    if (event.sender !== window.webContents) return
+    if (window.isDestroyed() || event.sender !== window.webContents) return
     closeReady = true
     window.close()
   }
@@ -138,14 +144,14 @@ function createWindow(paths: SessionPathRegistry, requestedPath?: string): Brows
   const applyCloseChoice = (response: number): void => {
     if (response === 2) {
       closeReady = true
-      window.close()
+      if (!window.isDestroyed()) window.close()
       return
     }
     savePending = false
     if (response === 0) requestCloseSave()
   }
   const onCloseFailed = (event: Electron.IpcMainEvent, value: unknown): void => {
-    if (event.sender !== window.webContents) return
+    if (window.isDestroyed() || event.sender !== window.webContents) return
     if (!savePending) return
     const response = dialog.showMessageBoxSync(window, {
       type: 'error',
@@ -171,7 +177,9 @@ function createWindow(paths: SessionPathRegistry, requestedPath?: string): Brows
   void renderer.catch((error: unknown) => console.error('Renderer failed to load:', error))
   window.webContents.on('did-start-loading', () => launchOpens.forget(window.webContents))
   if (requestedPath) {
-    void paths.allowRead(resolve(requestedPath)).then((path) => launchOpens.offer(window.webContents, path)).catch(() => undefined)
+    void paths.allowRead(resolve(requestedPath)).then((path) => {
+      if (canMessageWindow()) launchOpens.offer(window.webContents, path)
+    }).catch(() => undefined)
   }
   return window
 }
@@ -383,7 +391,9 @@ async function startApplication(): Promise<void> {
   }, paths)
   const removeModelDownloadProgress = subscribeUpscaleModelDownload((progress) => {
     for (const window of BrowserWindow.getAllWindows()) {
-      if (!window.isDestroyed()) window.webContents.send('upscale:model-download:progress', progress)
+      if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+        window.webContents.send('upscale:model-download:progress', progress)
+      }
     }
   })
   app.once('will-quit', removeModelDownloadProgress)

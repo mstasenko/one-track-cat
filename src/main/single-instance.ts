@@ -7,6 +7,7 @@ interface InstanceApp {
 
 interface OpenTarget {
   send(channel: string, path: string): void
+  isDestroyed?: () => boolean
 }
 
 interface LaunchWindow {
@@ -18,6 +19,7 @@ interface LaunchWindow {
 }
 
 interface HiddenWindow {
+  isDestroyed?: () => boolean
   isVisible(): boolean
   show(): void
   once(event: 'ready-to-show', listener: () => void): unknown
@@ -44,6 +46,10 @@ export class LaunchOpens {
   private listener: OpenTarget | undefined
 
   offer(target: OpenTarget, path: string): void {
+    if (target.isDestroyed?.()) {
+      this.forget(target)
+      return
+    }
     if (this.listener === target) target.send('app:open-path', path)
     else this.pending = path
   }
@@ -73,7 +79,10 @@ export async function openSecondLaunch(
   if (!window || window.isDestroyed()) return
   if (window.isMinimized()) window.restore()
   window.focus()
-  if (video) opens.offer(window.webContents, await allowRead(resolve(workingDirectory, video)))
+  if (video) {
+    const authorized = await allowRead(resolve(workingDirectory, video))
+    if (!window.isDestroyed() && !window.webContents.isDestroyed?.()) opens.offer(window.webContents, authorized)
+  }
 }
 
 /**
@@ -83,7 +92,7 @@ export async function openSecondLaunch(
  * not paint, ready-to-show never came and the window never appeared (in 11 of 240 launches of an e2e test).
  */
 export function showWhenReady(window: HiddenWindow): void {
-  const show = (): void => { if (!window.isVisible()) window.show() }
+  const show = (): void => { if (!window.isDestroyed?.() && !window.isVisible()) window.show() }
   window.once('ready-to-show', show)
   window.webContents.once('did-finish-load', show)
 }

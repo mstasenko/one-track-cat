@@ -44,9 +44,13 @@ export interface JobRunOptions {
   stallLimitMs?: number
 }
 
+function isAlive(target: { isDestroyed?: () => boolean }): boolean {
+  return !target.isDestroyed?.()
+}
+
 function broadcast(progress: JobProgress): void {
   for (const window of BrowserWindow.getAllWindows()) {
-    window.webContents.send('job:progress', progress)
+    if (isAlive(window) && isAlive(window.webContents)) window.webContents.send('job:progress', progress)
   }
 }
 

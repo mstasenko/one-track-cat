@@ -80,9 +80,20 @@ describe('transition frame IPC', () => {
     expect(webContents.send).toHaveBeenCalledTimes(1)
   })
 
-  it('refuses frames once the window is destroyed', async () => {
-    const { window } = fakeWindow()
+  it('refuses frames once the window or its webContents is destroyed', async () => {
+    const { window, webContents } = fakeWindow()
     window.isDestroyed.mockReturnValue(true)
+    Object.defineProperty(window, 'webContents', {
+      configurable: true,
+      get: () => {
+        if (window.isDestroyed()) throw new TypeError('Object has been destroyed')
+        return webContents
+      }
+    })
     await expect(draw().result).rejects.toThrow('closed')
+    window.isDestroyed.mockReturnValue(false)
+    Object.assign(webContents, { isDestroyed: () => true })
+    await expect(draw().result).rejects.toThrow('closed')
+    expect(webContents.send).not.toHaveBeenCalled()
   })
 })

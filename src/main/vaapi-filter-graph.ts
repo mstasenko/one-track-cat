@@ -6,7 +6,7 @@ import { addFocusZoomFilters } from './focus-zoom'
 import { addWindowedFilters, frameWindow, mergeFrameWindows, VAAPI_READBACK } from './vaapi-window'
 import { addAudioOverlayFilters } from './audio-filters'
 import { addSegmentAudioFilter } from './segment-audio'
-import { addVideoBaseFilters, renderedJoinInput, segmentHold } from './video-filter-graph'
+import { addVideoBaseFilters, exportSegmentSource, renderedJoinInput, segmentHold } from './video-filter-graph'
 import { addVideoRangeTransitionFilters } from './video-range-transition'
 import { fitVideoRangeTransition } from '../video-range-transition'
 import type { PreparedInput } from './visual-filters'
@@ -23,13 +23,6 @@ function seconds(value: number): string {
 // Hardware frames skip FFmpeg's autorotation, which the CPU graph gets from its decoder inputs; these match it exactly.
 const uprightFilters: Readonly<Record<number, string>> = {
   90: ',transpose_vaapi=dir=cclock', 180: ',transpose_vaapi=dir=reversal', 270: ',transpose_vaapi=dir=clock'
-}
-
-function segmentSource(request: ExportRequest, segment: SourceSegment): { inputIndex: number; source: ExportRequest['sources'][number]['metadata'] } {
-  const inputIndex = request.sources.findIndex((source) => source.id === segment.sourceId)
-  const source = request.sources[inputIndex]?.metadata
-  if (inputIndex < 0 || !source) throw new Error('A timeline video source is missing')
-  return { inputIndex, source }
 }
 
 /** Returns true when the timeline can keep video surfaces resident on the encoding VAAPI device. */
@@ -84,7 +77,7 @@ function addHybridSegmentFilters(
   const audioSegments: string[] = []
   let outputStart = 0
   request.segments.forEach((segment, index) => {
-    const { inputIndex, source } = segmentSource(request, segment)
+    const { inputIndex, source } = exportSegmentSource(request, segment)
     const segmentDuration = segmentOutputDuration(segment)
     const next = request.segments[index + 1]
     if (includeVideo) {

@@ -89,8 +89,8 @@ describe('rendered face preview', () => {
     const latest = '/app-data/face-preview/preview.mp4'
     const destination = '/app-data/face-preview/preview-0-300.mp4'
     expect(trusted).toHaveBeenCalledWith({ ...request, outputPath: latest }, paths)
-    expect(allowWrite).toHaveBeenNthCalledWith(1, latest)
-    expect(allowWrite).toHaveBeenNthCalledWith(2, destination)
+    expect(allowWrite).toHaveBeenCalledExactlyOnceWith(latest)
+    expect(allowWrite).not.toHaveBeenCalledWith(destination)
     expect(allowWrite).not.toHaveBeenCalledWith(request.outputPath)
     expect(trusted.mock.calls.map(([value]) => (value as { outputPath?: unknown }).outputPath))
       .not.toContain(request.outputPath)
@@ -247,6 +247,54 @@ describe('rendered face preview', () => {
     expect(mocks.invalidateFacePreview).not.toHaveBeenCalled()
     expect(mocks.exportVideo).not.toHaveBeenCalled()
     expect(mocks.rememberFacePreview).toHaveBeenCalledWith('preview-key', '/app-data/face-preview/preview.mp4', [1, 2])
+  })
+
+  it('allows repeated previews and cache hits on the same range when readable paths cannot be allowWrite-registered', async () => {
+    const readable = new Set<string>()
+    const writable = new Set<string>()
+    const strictPaths = {
+      allowRead: vi.fn((path: string) => { readable.add(path); return Promise.resolve(path) }),
+      allowWrite: vi.fn((path: string) => {
+        if (readable.has(path)) {
+          return Promise.reject(new Error('Choose a different output file — exporting cannot overwrite a source file.'))
+        }
+        writable.add(path)
+        return Promise.resolve(path)
+      })
+    } as unknown as SessionPathRegistry
+    const strictTrusted = vi.fn((value: unknown): Promise<ExportRequest> => {
+      const sanitized = { ...(value as Record<string, unknown>) }
+      if (typeof sanitized.outputPath !== 'string' || !writable.has(sanitized.outputPath)) {
+        return Promise.reject(new Error('unregistered output path'))
+      }
+      delete sanitized.previewRange
+      return Promise.resolve(sanitized as unknown as ExportRequest)
+    })
+
+    const destination = '/app-data/face-preview/preview-30-60.mp4'
+    await expect(previewFaces({ ...timelineRequest(), previewRange: [1, 2] }, strictPaths, strictTrusted))
+      .resolves.toContain('media:')
+    expect(readable.has(destination)).toBe(true)
+
+    // Second preview of the same range (e.g. after editing blur strength) succeeds without allowWrite collision.
+    await expect(previewFaces({ ...timelineRequest(), previewRange: [1, 2] }, strictPaths, strictTrusted))
+      .resolves.toContain('media:')
+    expect(mocks.exportVideo).toHaveBeenCalledTimes(2)
+
+    // Third preview hitting cache also succeeds.
+    mocks.loadFacePreviewRange.mockResolvedValueOnce({
+      key: 'range-preview-key', range: [1, 2],
+      outputStamp: { size: 10, mtimeMs: 1, ctimeMs: 1, ino: 1, dev: 1 }
+    })
+    await expect(previewFaces({ ...timelineRequest(), previewRange: [1, 2] }, strictPaths, strictTrusted))
+      .resolves.toContain('media:')
+    expect(mocks.exportVideo).toHaveBeenCalledTimes(2)
+
+    // Still refuses if a preview file itself is used as an input source.
+    const selfSource = timelineRequest()
+    if (selfSource.sources[0]) selfSource.sources[0].metadata.path = destination
+    await expect(previewFaces({ ...selfSource, previewRange: [1, 2] }, strictPaths, strictTrusted))
+      .rejects.toThrow('cannot overwrite a source file')
   })
 
 })

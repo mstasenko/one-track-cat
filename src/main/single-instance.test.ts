@@ -64,6 +64,23 @@ describe('single application instance', () => {
     await openSecondLaunch({ ...closed, isDestroyed: () => true }, '/game.mp4', '/', allowRead, opens)
     expect(allowRead).not.toHaveBeenCalled()
   })
+
+  it('does not send to a window or webContents destroyed before or during allowRead', async () => {
+    let destroyed = false
+    const { window, send } = launchWindow()
+    const target = { ...window.webContents, isDestroyed: () => destroyed }
+    const closingWindow = { ...window, isDestroyed: () => destroyed, webContents: target }
+    const opens = new LaunchOpens()
+    opens.take(target)
+    await openSecondLaunch(closingWindow, '/clip.mp4', '/', (path) => {
+      destroyed = true
+      return Promise.resolve(path)
+    }, opens)
+    expect(send).not.toHaveBeenCalled()
+    opens.offer(target, '/later.mp4')
+    expect(send).not.toHaveBeenCalled()
+    expect(opens.take(launchWindow().window.webContents)).toBeNull()
+  })
 })
 
 describe('the window of the first launch', () => {
@@ -91,5 +108,12 @@ describe('the window of the first launch', () => {
     contents.emit('did-finish-load')
     contents.emit('did-finish-load')
     expect(show).toHaveBeenCalledOnce()
+  })
+
+  it('does not show a window that was destroyed before loading finished', () => {
+    const { window, show, contents } = hiddenWindow()
+    showWhenReady(Object.assign(window, { isDestroyed: () => true }))
+    contents.emit('did-finish-load')
+    expect(show).not.toHaveBeenCalled()
   })
 })
