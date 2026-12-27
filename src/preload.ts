@@ -59,7 +59,8 @@ const api: otcApi = {
     releaseRendered: (paths) => ipcRenderer.invoke('avatar:release-rendered', paths),
     lookupCached: (key, options) => ipcRenderer.invoke('avatar:cache:lookup', key, options),
     storeCached: (key, renderedPath, options) => ipcRenderer.invoke('avatar:cache:store', key, renderedPath, options),
-    releaseCacheLease: (leaseId) => ipcRenderer.invoke('avatar:cache:release-lease', leaseId)
+    releaseCacheLease: (leaseId) => ipcRenderer.invoke('avatar:cache:release-lease', leaseId),
+    saveThumbnail: (png, preset) => invokeDefined('avatar:save-thumbnail', png, preset) as Promise<string | null>
   },
   openVideo: () => ipcRenderer.invoke('dialog:open-video') as Promise<string | null>,
   openVideoPath: (path: string) =>

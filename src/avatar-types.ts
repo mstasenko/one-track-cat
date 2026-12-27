@@ -10,6 +10,8 @@ export const avatarPets = avatarSlotIds('pet')
 export const avatarDesks = ['gaming', 'compact', 'slim', 'retro', 'split', 'trackball', 'neon', 'none'] as const
 export const avatarLightings = ['studio', 'christmas', 'cyberpunk', 'wizard', 'alley-lights', 'angel-glow', 'demon-glow'] as const
 export const avatarSpeechModes = ['standard', 'ai'] as const
+export const avatarPresences = ['steady', 'dynamic', 'auto-duck'] as const
+export const avatarThumbnailPresets = ['shocked', 'rage', 'smug', 'hyped', 'sweaty'] as const
 
 export type AvatarHat = AvatarSlotItem<'hat'>
 export type AvatarGlasses = AvatarSlotItem<'glasses'>
@@ -18,6 +20,8 @@ export type AvatarPet = AvatarSlotItem<'pet'>
 export type AvatarDesk = typeof avatarDesks[number]
 export type AvatarLighting = typeof avatarLightings[number]
 export type AvatarSpeechMode = typeof avatarSpeechModes[number]
+export type AvatarPresence = typeof avatarPresences[number]
+export type AvatarThumbnailPreset = typeof avatarThumbnailPresets[number]
 
 export interface AvatarCanvasExpansion {
   xPad: number
@@ -94,6 +98,20 @@ export const avatarSpeechModeOptions: readonly AvatarOption<AvatarSpeechMode>[] 
   { value: 'standard', label: 'Basic' }
 ]
 
+export const avatarPresenceOptions: readonly AvatarOption<AvatarPresence>[] = [
+  { value: 'steady', label: 'Steady' },
+  { value: 'dynamic', label: 'Dynamic Pop-In' },
+  { value: 'auto-duck', label: 'Auto-Duck in Silence' }
+]
+
+export const avatarThumbnailPresetOptions: readonly AvatarOption<AvatarThumbnailPreset>[] = [
+  { value: 'shocked', label: 'Shocked' },
+  { value: 'rage', label: 'Rage' },
+  { value: 'smug', label: 'Smug' },
+  { value: 'hyped', label: 'Hyped' },
+  { value: 'sweaty', label: 'Sweaty' }
+]
+
 export interface AvatarSettings {
   hat: AvatarHat
   glasses: AvatarGlasses
@@ -107,6 +125,8 @@ export interface AvatarSettings {
   fluffiness: number
   /** Use optional local OpenVINO speech models (Silero VAD + Wav2Vec2 + SUPERB SER). */
   speechMode?: AvatarSpeechMode
+  /** Automatic framing dynamics: steady, reaction pop-ins, or pop-ins plus silence ducking. */
+  presence?: AvatarPresence
   /** Internal uint32 seed keeping the automatic once-per-video drone flight synced between preview and export. */
   droneSeed?: number
 }
@@ -326,4 +346,5 @@ export interface AvatarApi {
   lookupCached?: (key: string, options?: AvatarCacheOptions) => Promise<string | null>
   storeCached?: (key: string, renderedPath: string, options?: AvatarCacheOptions) => Promise<string>
   releaseCacheLease?: (leaseId: string) => Promise<void>
+  saveThumbnail?: (png: Uint8Array, preset?: AvatarThumbnailPreset) => Promise<string | null>
 }

@@ -1,7 +1,7 @@
 import type { PreparedMesh } from './sculpt-worker'
 import { avatarCanvasExpansion } from '@shared/avatar-types'
 import type { AvatarDesk, AvatarLighting, AvatarNeckwear } from '@shared/types'
-import { Mesh } from './mesh'
+import { Mesh, sat } from './mesh'
 import { sculpt } from './character'
 import { atlas, shells, vertex, fragment } from './shaders'
 import { backdropVertex, backdropFragment, lightCue, sprites } from './illumination'
@@ -144,8 +144,11 @@ export async function createAvatarRenderer(
   let occludersLoc: WebGLUniformLocation | null = null
   let lightsLoc: WebGLUniformLocation | null = null
   let viewScaleLoc: WebGLUniformLocation | null = null
+  let impactLoc: WebGLUniformLocation | null = null
   let backdropViewScaleLoc: WebGLUniformLocation | null = null
   const viewScale = new Float32Array([1, 1, 0, 0])
+  const unitViewScale = new Float32Array([1, 1, 0, 0])
+  const impactVec = new Float32Array(4)
   let coat: ImageData
   try {
     backdrop = compileProgram(gl, backdropVertex, backdropFragment)
@@ -156,6 +159,7 @@ export async function createAvatarRenderer(
     lightsLoc = gl.getUniformLocation(program, 'itemLights[0]')
     firstLayer = gl.getUniformLocation(program, 'firstLayer')
     viewScaleLoc = gl.getUniformLocation(program, 'viewScale')
+    impactLoc = gl.getUniformLocation(program, 'impact')
     backdropViewScaleLoc = gl.getUniformLocation(backdrop, 'viewScale')
     vao = gl.createVertexArray()
     vbo = gl.createBuffer()
@@ -210,10 +214,31 @@ export async function createAvatarRenderer(
 
   // The backdrop (glow, halo, bokeh) frames the cat; a roaming pet's own canvas keeps only the lamps on its mesh.
   let backdropOn = true
+  let activeRageRim = 0
+  let activeHypeRim = 0
+  let activeStretch = 0
+  let activeFade = 0
+
+  function applyStageFadePass(): void {
+    if (activeFade <= 0 || typeof gl.blendColor !== 'function') return
+    gl.disable(gl.DEPTH_TEST)
+    gl.depthMask(false)
+    gl.enable(gl.BLEND)
+    gl.blendColor(0, 0, 0, 1 - activeFade)
+    gl.blendFuncSeparate(gl.ZERO, gl.CONSTANT_ALPHA, gl.ZERO, gl.CONSTANT_ALPHA)
+    gl.useProgram(backdrop)
+    gl.uniform4fv(backdropViewScaleLoc, unitViewScale)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+    gl.disable(gl.BLEND)
+    gl.depthMask(true)
+    gl.enable(gl.DEPTH_TEST)
+  }
+
   function relight(lighting?: AvatarLighting, time?: number): void {
     if (disposed || !uploaded?.count || gl.isContextLost()) return
     const { count, opaque, fur, staticDeskSplit } = uploaded
-    const cue = lightCue({ lighting, time })
+    const cue = lightCue({ lighting, time, rageRim: activeRageRim, hypeRim: activeHypeRim })
     if (activeExportSceneBind) activeExportSceneBind()
     else gl.viewport(0, 0, canvas.width, canvas.height)
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
@@ -236,6 +261,8 @@ export async function createAvatarRenderer(
     gl.uniform4fv(occludersLoc, uploaded.occluders)
     gl.uniform4fv(lightsLoc, uploaded.lights)
     gl.uniform4fv(viewScaleLoc, viewScale)
+    impactVec[0] = activeStretch
+    gl.uniform4fv(impactLoc, impactVec)
     if (staticDeskSplit !== undefined && staticDeskVao && staticDeskCount > 0) {
       gl.drawElements(gl.TRIANGLES, staticDeskSplit, gl.UNSIGNED_INT, 0)
       gl.bindVertexArray(staticDeskVao)
@@ -254,6 +281,7 @@ export async function createAvatarRenderer(
     gl.drawElements(gl.TRIANGLES, count - opaque, gl.UNSIGNED_INT, opaque * 4)
     gl.disable(gl.BLEND)
     gl.depthMask(true)
+    applyStageFadePass()
   }
 
   function dropStaticDesk(): void {
@@ -365,8 +393,12 @@ export async function createAvatarRenderer(
     if (disposed || gl.isContextLost()) throw new Error('WebGL2 context was lost during avatar render')
     const { vertices, indices, n, count, opaque, fur, frame, occluders, lights, staticDeskSplit } = prepared
     uploaded = { count, opaque, fur, frame, occluders, lights, staticDeskSplit }
-    updateViewScale(pose.soloDrone ? 'none' : pose.neckwear)
-    backdropOn = !pose.soloDrone
+    updateViewScale(pose.soloDrone || pose.thumbnailFrame ? 'none' : pose.neckwear)
+    backdropOn = !pose.soloDrone && !pose.disableBackdrop
+    activeRageRim = sat(pose.rageRim ?? 0)
+    activeHypeRim = sat(pose.hypeRim ?? 0)
+    activeStretch = Number.isFinite(pose.stretch) ? (pose.stretch ?? 0) : 0
+    activeFade = sat(Number.isFinite(pose.stageFade) ? (pose.stageFade ?? 0) : 0)
     gl.bindVertexArray(vao)
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo)
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo)

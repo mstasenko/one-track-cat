@@ -375,14 +375,19 @@ export function sculptSoloDrone(m: Mesh, q: AvatarPose): Mesh {
   return m
 }
 
-export function outfit(m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform, surface: SurfaceFn, glass: boolean): void {
+export function outfit(
+  m: Mesh, q: AvatarPose, head: Transform3, body: BodyTransform, surface: SurfaceFn, glass: boolean,
+  headRanges?: [number, number][]
+): void {
   const c: Worn = { m, q, head, body, surface, glass }
+  const start = m.n
   drawItem(c, q.glasses, lightSlot.glasses)
   drawItem(c, q.hat, lightSlot.hat)
   // Right after the hat: a look whose pet was its hat before pets had their own slot draws the same mesh as then.
   const pet = m.n
   drawItem(c, q.pet, lightSlot.pet, q.droneDetached)
   if (q.hat !== 'none') for (let i = pet; i < m.n; i += 1) m.vertices[i * 16 + 2] = (m.vertices[i * 16 + 2] ?? 0) + PET_HAT_DEPTH
+  if (headRanges && m.n > start) headRanges.push([start, m.n])
   drawItem(c, q.neckwear, lightSlot.neckwear)
   if (glass) endTranslucent(m)
 }

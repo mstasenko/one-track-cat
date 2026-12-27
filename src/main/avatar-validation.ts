@@ -7,6 +7,7 @@ import {
   avatarLightings,
   avatarNeckwear,
   avatarPets,
+  avatarPresences,
   avatarSpeechModes,
   defaultAvatarSettings,
   type AvatarNeckwear
@@ -45,6 +46,12 @@ export function validateAvatarSettings(value: unknown): void {
   number(input.pawReactivity, 'Paw reactivity', 0, 1.5)
   number(input.fluffiness, 'Fur fluffiness', 0.5, 1.5)
   if (input.speechMode !== undefined) oneOf(input.speechMode, avatarSpeechModes, 'Avatar speech mode')
+  if (input.presence !== undefined) {
+    if (typeof input.presence === 'string' && !(avatarPresences as readonly string[]).includes(input.presence)) {
+      input.presence = 'steady'
+    }
+    oneOf(input.presence, avatarPresences, 'Avatar presence')
+  }
   if (input.droneSeed !== undefined) {
     number(input.droneSeed, 'Drone seed', 0, 0xffffffff)
     if (!Number.isInteger(input.droneSeed)) throw new Error('Drone seed must be an integer')

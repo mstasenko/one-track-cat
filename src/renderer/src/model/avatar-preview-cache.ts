@@ -133,6 +133,7 @@ export function avatarRenderKey(
     pawReactivity: a.pawReactivity,
     fluffiness: a.fluffiness,
     speechMode: a.speechMode ?? 'ai',
+    ...(a.presence && a.presence !== 'steady' ? { presence: a.presence } : {}),
     droneSeed: a.droneSeed,
     ...(includeRoamBox ? { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height } : {})
   })

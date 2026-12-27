@@ -9,10 +9,15 @@ import {
   avatarLightingOptions,
   avatarNeckwearOptions,
   avatarPetOptions,
+  avatarPresenceOptions,
   avatarSpeechModeOptions,
-  randomizeAvatarSettings
+  avatarThumbnailPresetOptions,
+  randomizeAvatarSettings,
+  type AvatarPresence,
+  type AvatarThumbnailPreset
 } from '@shared/avatar-types'
 import type { AvatarAiStatus, AvatarOverlay, AvatarSettings, EditSession, Overlay } from '@shared/types'
+import { renderAvatarThumbnailPng } from '../avatar/thumbnail'
 import {
   applyAvatarPreview,
   avatarFullPreviewKey,
@@ -121,10 +126,15 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
   const [applyProgress, setApplyProgress] = useState<AvatarRenderProgress | null>(null)
   const [applyError, setApplyError] = useState<string | null>(null)
   const [cancellingApply, setCancellingApply] = useState(false)
+  const [thumbnailPreset, setThumbnailPreset] = useState<AvatarThumbnailPreset>('shocked')
+  const [savingThumbnail, setSavingThumbnail] = useState(false)
+  const [thumbnailError, setThumbnailError] = useState<string | null>(null)
   const [aiStatus, setAiStatus] = useState<AvatarAiStatus | null>(null)
   const [aiCheckNonce, setAiCheckNonce] = useState(0)
   const abortRef = useRef<AbortController | null>(null)
+  const thumbAbortRef = useRef<AbortController | null>(null)
   const speechMode = overlay.avatar.speechMode ?? 'ai'
+  const presence: AvatarPresence = overlay.avatar.presence ?? 'steady'
 
   const renderKey = session ? avatarFullPreviewKey(session, overlay) : ''
   const applied = useSyncExternalStore(
@@ -140,6 +150,7 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
   }, [applied, overlay, session, renderKey])
 
   useEffect(() => () => { abortRef.current?.abort() }, [])
+  useEffect(() => () => { thumbAbortRef.current?.abort() }, [overlay.id])
 
   useEffect(() => {
     if (speechMode !== 'ai') return
@@ -219,6 +230,44 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
     onChange({ avatar: randomizeAvatarSettings(overlay.avatar) })
   }
 
+  const saveThumbnail = async (): Promise<void> => {
+    const api = window.otc.avatar
+    if (!api?.saveThumbnail || savingThumbnail || applyProgress) return
+    const controller = new AbortController()
+    const isAborted = (): boolean => controller.signal.aborted
+    thumbAbortRef.current?.abort()
+    thumbAbortRef.current = controller
+    setThumbnailError(null)
+    setSavingThumbnail(true)
+    try {
+      const defaults = await api.defaults()
+      if (isAborted()) return
+      const [resolvedPhoto, coatUrl] = await Promise.all([
+        window.otc.getPathUrl(overlay.path),
+        window.otc.getPathUrl(defaults.coatPath)
+      ])
+      if (isAborted()) return
+      const png = await renderAvatarThumbnailPng({
+        photoUrl: resolvedPhoto,
+        coatUrl,
+        settings: overlay.avatar,
+        preset: thumbnailPreset,
+        signal: controller.signal
+      })
+      if (isAborted()) return
+      await api.saveThumbnail(png, thumbnailPreset)
+    } catch (error) {
+      if (!isAborted()) {
+        setThumbnailError(error instanceof Error ? error.message : String(error))
+      }
+    } finally {
+      if (thumbAbortRef.current === controller) {
+        thumbAbortRef.current = null
+        setSavingThumbnail(false)
+      }
+    }
+  }
+
   return (
     <div className="avatar-inspector" data-avatar-applying={applyProgress ? 'true' : undefined}>
       <div className="avatar-photo-card">
@@ -246,6 +295,25 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
 
       <button type="button" className="wide-button" onClick={randomizeAvatar}>Randomize avatar</button>
 
+      <div className="avatar-thumbnail-row">
+        <select
+          aria-label="Thumbnail pose"
+          value={thumbnailPreset}
+          disabled={savingThumbnail}
+          onChange={(e) => setThumbnailPreset(e.target.value as AvatarThumbnailPreset)}
+        >
+          {avatarThumbnailPresetOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+        </select>
+        <button
+          type="button"
+          disabled={savingThumbnail || Boolean(applyProgress) || !window.otc.avatar?.saveThumbnail}
+          onClick={() => void saveThumbnail()}
+        >
+          {savingThumbnail ? 'Saving…' : 'Save Thumbnail PNG…'}
+        </button>
+      </div>
+      {thumbnailError && <p className="avatar-apply-error" role="alert">{thumbnailError}</p>}
+
       <AvatarItemPicker label="Hat" value={overlay.avatar.hat} options={avatarHatOptions} groups={hatGroups}
         onChoose={(hat) => updateAvatar({ hat })} onPreview={(hat) => previewItem(hat === null ? null : { hat })} />
       <AvatarItemPicker label="Glasses" value={overlay.avatar.glasses} options={avatarGlassesOptions} groups={glassesGroups}
@@ -263,6 +331,13 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
       <AvatarRange label="Head motion" value={overlay.avatar.headMotion} min={0} max={1.5} step={0.05} onChange={(headMotion) => updateAvatar({ headMotion })} />
       <AvatarRange label="Paw activity" value={overlay.avatar.pawReactivity} min={0} max={1.5} step={0.05} onChange={(pawReactivity) => updateAvatar({ pawReactivity })} />
       <AvatarRange label="Fur fluffiness" value={overlay.avatar.fluffiness} min={0.5} max={1.5} step={0.05} onChange={(fluffiness) => updateAvatar({ fluffiness })} />
+
+      <label className="control-row">
+        <span>Stage presence</span>
+        <select aria-label="Stage presence" value={presence} onChange={(e) => updateAvatar({ presence: e.target.value as AvatarPresence })}>
+          {avatarPresenceOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+        </select>
+      </label>
 
       <label className="control-row">
         <span>Speech sync</span>

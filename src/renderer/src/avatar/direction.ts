@@ -1,15 +1,20 @@
+import { applyComedyReaction, isComedyKind } from './comedy-pose'
 import { elem, min, max, mix, sat, smooth, profile } from './mesh'
 import type { AvatarPose, GameControlPose } from './types'
 
 const limit = (x: number, n: number): number => min(n, max(-n, x))
 
-export type ReactionKind = 'yawn' | 'question' | 'startle' | 'slowBlink' | 'radar'
+export type ReactionKind =
+  | 'yawn' | 'question' | 'startle' | 'slowBlink' | 'radar'
+  | 'rage' | 'sweat' | 'cheer' | 'laugh' | 'defeat' | 'sneak'
 
 export interface ReactionCue {
   time: number
   kind: ReactionKind
   side?: number
   source: string
+  featured?: boolean
+  strength?: number
 }
 
 export interface ScheduledReaction extends ReactionCue {
@@ -61,6 +66,7 @@ export function react(q: Partial<AvatarPose>, t: number, cue: ScheduledReaction 
   q.yawn = 0
   q.curious = 0
   if (!cue || q.coverMouth) return q
+  if (cue.featured || isComedyKind(cue.kind)) return applyComedyReaction(q, t, cue)
   const { time, kind } = cue
   const side = cue.side ?? 1
   const d = t - time

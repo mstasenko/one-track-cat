@@ -12,6 +12,7 @@ import { coatX, earCollar, earTuft, sampleMarking, sculptEars, sculptWhiskersAnd
 import { lip, lipFadeAt, muzzleShade, neutralPose, skull } from './profiles'
 import { eyeRest, eyeTurn, eyeW, eyeX, FACE_TERMS, faceAt, facePoint, faceRest, type FacePose } from './face'
 import { lip180, skinRegionRows, skinSteps, skinTablesFor, skinTintsFor, type SkinColumnTable, type SkinInvariant } from './skin-cache'
+import { finishComedyFrame } from './stage-view'
 import type { AvatarPose, BodyTransform, CatProfile, Transform3, Vec2, Vec3, Vec4 } from './types'
 
 export { neutralPose } from './profiles'
@@ -474,17 +475,22 @@ export function sculpt(m: Mesh, cat: CatProfile, pose: Partial<AvatarPose>): Mes
     m, cat, q, width, lift, turn, yaw, shoulderYaw, pitch, spin, head, body, fur, breast, jaw, lid, eyeZ, face, facePose,
     coat, cheek, earTint, white, eh, es, hatOn, tuck, coatScale
   }
+  const headRanges: [number, number][] = []
   const extra = sculptTorsoAndArms(ctx)
   const earStart = sculptEars(ctx)
   sculptFaceSkin(ctx, extra)
+  headRanges.push([earStart, m.n])
   m.fur = m.count
   peripherals(m, q)
   sculptEyes(ctx)
   const surface = sculptMouthAndNose(ctx)
-  outfit(m, q, head, body, surface, false)
+  outfit(m, q, head, body, surface, false, headRanges)
   m.opaque = m.count
+  const guardStart = m.n
   comb(m, cat.density * fluffScale, extra, cat.coat)
-  outfit(m, q, head, body, surface, true)
+  const guardEnd = m.n
+  outfit(m, q, head, body, surface, true, headRanges)
   sculptWhiskersAndFurnishings(ctx, earStart, cat.lengthScale * fluffScale)
+  finishComedyFrame(ctx, headRanges, [guardStart, guardEnd])
   return m
 }

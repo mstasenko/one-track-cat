@@ -14,7 +14,17 @@ const sets: Record<Exclude<AvatarLighting, 'studio'>, readonly [number, number, 
 const modeOrder: readonly Exclude<AvatarLighting, 'studio'>[] = ['christmas', 'cyberpunk', 'wizard', 'alley-lights', 'angel-glow', 'demon-glow']
 export const sprites = 96
 
-export function lightCue({ lighting, time }: { lighting?: AvatarLighting; time?: number }): Float32Array {
+const clamp01 = (v: number | undefined): number =>
+  v !== undefined && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0
+
+export function lightCue({
+  lighting, time, rageRim, hypeRim
+}: {
+  lighting?: AvatarLighting
+  time?: number
+  rageRim?: number
+  hypeRim?: number
+}): Float32Array {
   const mode = lighting && lighting !== 'studio' ? modeOrder.indexOf(lighting) + 1 : 0
   const cue = new Float32Array(24)
   if (mode > 0 && lighting && lighting !== 'studio') {
@@ -25,6 +35,8 @@ export function lightCue({ lighting, time }: { lighting?: AvatarLighting; time?:
       cue.set([...rgb, power], 4 * i + 4)
     })
   }
+  cue[2] = clamp01(rageRim)
+  cue[3] = clamp01(hypeRim)
   return cue
 }
 

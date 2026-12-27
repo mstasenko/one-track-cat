@@ -7,6 +7,7 @@ export type Vec3 = [number, number, number]
 export type Vec4 = [number, number, number, number]
 export type Transform3 = (point: Vec3) => Vec3
 export type BodyTransform = (point: Vec3, mount?: number, hover?: boolean) => Vec3
+export type AvatarGag = 0 | 'drop' | 'bang' | 'question' | 'vein' | 'stars'
 /**
  * A point dz units out of the face skin at head-space (x, y). `socket` is the distance from the eye opening as the face
  * skin uses it: under 22 the skin rises onto the eyeball; the default (100) is the skull without the eye bulge.
@@ -180,6 +181,19 @@ export interface AvatarPose {
   turn?: number
   fluffScale?: number
   detail?: boolean
+  gag?: AvatarGag
+  gagU?: number
+  gagSize?: number
+  gagSide?: number
+  stretch?: number
+  shakeX?: number
+  shakeY?: number
+  stageZoom?: number
+  stageFade?: number
+  rageRim?: number
+  hypeRim?: number
+  thumbnailFrame?: boolean
+  disableBackdrop?: boolean
 }
 
 export interface GameControlPose {

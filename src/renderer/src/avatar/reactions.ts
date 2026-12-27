@@ -152,25 +152,132 @@ export function aiVoiceSpans(aiTrack: AvatarAiSpeechTrack | undefined): TimeSpan
 
 // Seconds to peak, total duration, minimum interval between onsets.
 const timing: Record<ReactionKind, readonly [number, number, number]> = {
+  rage: [0.14, 1.1, 18],
+  sweat: [0.3, 1.8, 22],
   startle: [0.1, 0.79, 8],
   question: [0.39, 1.14, 4],
+  cheer: [0.18, 1.28, 14],
+  laugh: [0.18, 1.28, 14],
+  defeat: [0.75, 2.2, 25],
+  sneak: [0.4, 1.65, 20],
   radar: [0.08, 0.42, 2],
   slowBlink: [0.33, 0.78, 10],
   yawn: [1.5, 3, 50]
+}
+
+export const FEATURED_PRIORITY: readonly ReactionKind[] = [
+  'rage', 'startle', 'cheer', 'laugh', 'defeat', 'sweat', 'question', 'sneak'
+]
+
+export interface ReactionScheduleOptions {
+  comedyCues?: readonly ReactionCue[]
+  excludedSpans?: readonly TimeSpan[]
+}
+
+const cooldownOf = (cue: ReactionCue): number =>
+  cue.featured && cue.kind === 'question' ? 10 : timing[cue.kind][2]
+
+function effectiveFeaturedRank(cue: ReactionCue, hasHappyCelebration: boolean): number {
+  if (hasHappyCelebration && cue.kind === 'rage' && cue.source === 'dsp') return 3.5
+  const idx = FEATURED_PRIORITY.indexOf(cue.kind)
+  return idx >= 0 ? idx : 99
+}
+
+function pickBestInWindow(candidates: readonly ReactionCue[]): ReactionCue | undefined {
+  const hasHappy = candidates.some(
+    (c) => (c.kind === 'cheer' || c.kind === 'laugh') && c.source.includes('happy')
+  )
+  let best: ReactionCue | undefined
+  let bestRank = Infinity
+  for (const c of candidates) {
+    const rank = effectiveFeaturedRank(c, hasHappy)
+    const better =
+      rank < bestRank ||
+      (rank === bestRank && best !== undefined && (
+        (c.strength ?? 0) > (best.strength ?? 0) ||
+        ((c.strength ?? 0) === (best.strength ?? 0) && c.time < best.time)
+      ))
+    if (!best || better) {
+      best = c
+      bestRank = rank
+    }
+  }
+  return best
+}
+
+function scheduleFeaturedReactions(
+  rawCandidates: readonly ReactionCue[],
+  featuredBlocked: readonly TimeSpan[],
+  cameraTurns: readonly TurnEvent[],
+  events: ScheduledReaction[],
+  last: Partial<Record<ReactionKind, number>>,
+  overlaps: (a: number, b: number, spans: readonly TimeSpan[]) => boolean
+): void {
+  if (rawCandidates.length === 0) return
+  const pool = rawCandidates.map((c) => ({ ...c, featured: true })).sort((a, b) => a.time - b.time)
+  const accepted: ScheduledReaction[] = []
+  let lastFeatured = -Infinity
+
+  const eligible = (cue: ReactionCue): boolean => {
+    const [, duration] = timing[cue.kind]
+    const end = cue.time + duration
+    if (cue.time < 0 || cue.time < lastFeatured + 5.5) return false
+    if (cue.time < (last[cue.kind] ?? -Infinity) + cooldownOf(cue)) return false
+    if (accepted.filter((e) => cue.time - e.time < 60).length >= 4) return false
+    if (overlaps(cue.time, end, featuredBlocked)) return false
+    if (events.some((e) => cue.time < e.end + 0.12 && end + 0.12 > e.time)) return false
+    return !(cue.kind !== 'startle' && cameraTurns.some((e) => cue.time < e.time + 1.6 && end > e.time))
+  }
+
+  let cursor = 0
+  while (cursor < pool.length) {
+    while (cursor < pool.length) {
+      const candidate = pool[cursor]
+      if (!candidate || eligible(candidate)) break
+      cursor += 1
+    }
+    const first = pool[cursor]
+    if (!first) break
+    const windowCands = pool.slice(cursor).filter((c) => c.time <= first.time + 0.65 && eligible(c))
+    let winner = pickBestInWindow(windowCands)
+    for (let hop = 0; hop < 7 && winner; hop += 1) {
+      const wTime = winner.time
+      const around = pool.slice(cursor).filter((c) => Math.abs(c.time - wTime) <= 0.65 && eligible(c))
+      const next = pickBestInWindow(around)
+      if (!next || next === winner || next.time <= wTime) break
+      winner = next
+    }
+    if (!winner) break
+    const [rise, duration] = timing[winner.kind]
+    const scheduled: ScheduledReaction = {
+      ...winner, featured: true, peak: winner.time + rise, end: winner.time + duration
+    }
+    events.push(scheduled)
+    accepted.push(scheduled)
+    last[winner.kind] = winner.time
+    lastFeatured = winner.time
+    while (cursor < pool.length && (pool[cursor]?.time ?? Infinity) <= winner.time) cursor += 1
+  }
 }
 
 export function scheduleReactions(
   { lulls, cues }: ReactionEvidence,
   swears: readonly TimeSpan[],
   words: readonly TimeSpan[],
-  turns: readonly TurnEvent[]
+  turns: readonly TurnEvent[],
+  options: ReactionScheduleOptions = {}
 ): ScheduledReaction[] {
   const holds = swears.map(({ start, end }) => ({ start, end: end + 0.97 }))
   const blocked = mergeSpans([...words, ...holds], 0)
+  const featuredBlocked = mergeSpans([...holds, ...(options.excludedSpans ?? [])], 0)
+  const cameraTurns = turns.filter((e) => e.kind !== 'exclamation')
   const events: ScheduledReaction[] = []
   const last: Partial<Record<ReactionKind, number>> = {}
   const overlaps = (a: number, b: number, spans: readonly TimeSpan[]): boolean =>
     spans.some((s) => a < s.end && s.start < b)
+
+  const featuredCues = [...(options.comedyCues ?? []), ...cues.filter((c) => Boolean(c.featured))]
+  scheduleFeaturedReactions(featuredCues, featuredBlocked, cameraTurns, events, last, overlaps)
 
   const add = (cue: ReactionCue, pad = 0.12): boolean => {
     const { time, kind } = cue
@@ -186,7 +293,7 @@ export function scheduleReactions(
 
   for (const kind of ['startle', 'question', 'radar'] as const) {
     for (const cue of cues) {
-      if (cue.kind !== kind) continue
+      if (cue.featured || cue.kind !== kind) continue
       if (cue.source === 'blip' && overlaps(cue.time, cue.time + 0.15, words)) continue
       add(cue)
     }

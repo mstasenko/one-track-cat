@@ -230,4 +230,11 @@ describe('main-process events', () => {
     listeners.get('project:reset-request')?.({ sender: 'event' })
     expect(callback.mock.calls).toEqual([[]])
   })
+
+  it('forwards avatar thumbnail saves with optional preset', async () => {
+    const bytes = new Uint8Array([0x89, 0x50])
+    invoke.mockResolvedValueOnce('/tmp/cat.png')
+    await expect(exposedApi.avatar?.saveThumbnail?.(bytes, 'rage')).resolves.toBe('/tmp/cat.png')
+    expect(invoke).toHaveBeenCalledWith('avatar:save-thumbnail', bytes, 'rage')
+  })
 })

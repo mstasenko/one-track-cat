@@ -15,6 +15,7 @@ import {
 import type { AvatarOverlay } from '@shared/types'
 import { AvatarInspector } from './AvatarInspector'
 import { AvatarCanvas } from './AvatarCanvas'
+import * as thumbnailModule from '../avatar/thumbnail'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -132,6 +133,39 @@ describe('AvatarInspector', () => {
       avatar: expect.objectContaining({ speechMode: 'standard' }) as unknown
     })
 
+    const presenceSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Stage presence"]')
+    expect(presenceSelect?.value).toBe('steady')
+    act(() => {
+      if (!presenceSelect) return
+      presenceSelect.value = 'auto-duck'
+      presenceSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(onChange).toHaveBeenCalledWith({
+      avatar: expect.objectContaining({ presence: 'auto-duck' }) as unknown
+    })
+
+    const saveThumbnail = vi.fn().mockResolvedValue('/tmp/cat-thumbnail-rage.png')
+    const renderThumbSpy = vi.spyOn(thumbnailModule, 'renderAvatarThumbnailPng').mockResolvedValue(new Uint8Array([1, 2, 3]))
+    ;(window as unknown as { otc: { avatar: Record<string, unknown> } }).otc.avatar.saveThumbnail = saveThumbnail
+    await act(async () => { root?.render(<AvatarInspector overlay={sampleOverlay()} onChange={onChange} />); await Promise.resolve() })
+    const poseSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Thumbnail pose"]')
+    expect(poseSelect?.value).toBe('shocked')
+    act(() => {
+      if (!poseSelect) return
+      poseSelect.value = 'rage'
+      poseSelect.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    const saveBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Save Thumbnail PNG'))
+    expect(saveBtn).toBeTruthy()
+    await act(async () => { saveBtn?.click(); await Promise.resolve(); await Promise.resolve() })
+    expect(renderThumbSpy).toHaveBeenCalledWith(expect.objectContaining({ preset: 'rage', signal: expect.any(AbortSignal) as unknown }))
+    expect(saveThumbnail).toHaveBeenCalledWith(new Uint8Array([1, 2, 3]), 'rage')
+
+    // Error display during a failed thumbnail render.
+    renderThumbSpy.mockRejectedValueOnce(new Error('WebGL busy'))
+    await act(async () => { saveBtn?.click(); await Promise.resolve(); await Promise.resolve() })
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe('WebGL busy')
+
     const randomizeBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Randomize avatar'))
     expect(randomizeBtn).toBeTruthy()
     act(() => { randomizeBtn?.click() })
@@ -144,6 +178,18 @@ describe('AvatarInspector', () => {
     expect(avatarDesks).toContain(lastCall?.avatar?.desk)
     expect(avatarLightings).toContain(lastCall?.avatar?.lighting)
     expect(lastCall?.avatar?.speechMode).toBe('ai')
+
+    // Switching overlays aborts an in-flight thumbnail render, skips saveThumbnail, and re-enables the button.
+    let aborted = false
+    renderThumbSpy.mockImplementationOnce(({ signal }) => new Promise((_res, rej) => {
+      signal?.addEventListener('abort', () => { aborted = true; rej(new Error('cancelled')) })
+    }))
+    await act(async () => { saveBtn?.click(); await Promise.resolve() })
+    await act(async () => { root?.render(<AvatarInspector overlay={{ ...sampleOverlay(), id: 'avatar-2' }} onChange={onChange} />); await Promise.resolve() })
+    expect(aborted).toBe(true)
+    expect(saveThumbnail).toHaveBeenCalledTimes(1)
+    expect(saveBtn?.disabled).toBe(false)
+    expect(saveBtn?.textContent).toBe('Save Thumbnail PNG…')
 
     // Deterministic randomize helper never leaves all accessories empty and preserves speechMode.
     const forcedZero = randomizeAvatarSettings({ ...defaultAvatarSettings, speechMode: 'standard' }, () => 0)

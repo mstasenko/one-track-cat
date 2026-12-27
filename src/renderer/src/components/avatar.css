@@ -49,6 +49,27 @@
   gap: 4px;
 }
 
+.avatar-thumbnail-row {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+
+.avatar-thumbnail-row select {
+  flex: 0 0 92px;
+  min-width: 0;
+  padding: 4px 5px;
+  font-size: 11px;
+}
+
+.avatar-thumbnail-row button {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 6px;
+  font-size: 11px;
+  text-align: center;
+}
+
 .avatar-apply-error {
   margin: 0;
   font-size: 11px;

@@ -20,11 +20,13 @@ export type {
   AvatarNeckwear,
   AvatarOverlay,
   AvatarPet,
+  AvatarPresence,
   AvatarSettings,
   AvatarSpeechMode,
   AvatarSpeechRawFrame,
   AvatarSpeechTier,
-  AvatarSwearSpan
+  AvatarSwearSpan,
+  AvatarThumbnailPreset
 } from './avatar-types'
 
 export interface MediaMetadata {

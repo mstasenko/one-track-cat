@@ -108,6 +108,18 @@ describe('avatar main-process validation, motion, and alpha export', () => {
     expect(() => parseExportRequest(sampleRequest([
       { ...sampleAvatar(), sourceIn: 0 } as unknown as AvatarOverlay
     ]))).toThrow(/sourceIn/)
+
+    expect((parseSavedSession({
+      ...sampleRequest([sampleAvatar({ avatar: { ...defaultAvatarSettings, presence: 'auto-duck' } })]),
+      selectedOverlayId: null, playhead: 0, marks: []
+    }).overlays[0] as AvatarOverlay).avatar.presence).toBe('auto-duck')
+    expect((parseSavedSession({
+      ...sampleRequest([sampleAvatar({ avatar: { ...defaultAvatarSettings, presence: 'future-mode' as never } })]),
+      selectedOverlayId: null, playhead: 0, marks: []
+    }).overlays[0] as AvatarOverlay).avatar.presence).toBe('steady')
+    expect(() => parseExportRequest(sampleRequest([
+      sampleAvatar({ avatar: { ...defaultAvatarSettings, presence: 99 as never } })
+    ]))).toThrow(/Avatar presence/)
   })
 
   it('validates expanded Light Wings geometry strictly for materialized renders and avoids full-screen cover', () => {

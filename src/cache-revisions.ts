@@ -89,8 +89,10 @@
  *    lighting backdrop (glow, halo, bokeh) around it.
  * 5: round crowns and cuffs on the Santa, Witch and Crooked Leather hats, Wizard School cones and berets.
  *    Santa and the low Wizard School caps, cones and berets press the fur flat under their bands.
+ * 6: automatic comedy reactions (rage, sweat, cheer, laugh, defeat, sneak, upgraded startle/question), squash-stretch
+ *    and micro-shake physics, procedural 3D visual gags, reaction rim glow, and automatic dynamic stage presence.
  */
-export const avatarRenderRevision = 5
+export const avatarRenderRevision = 6
 
 /**
  * Face preview media and face detection rows: anything that changes the frames the export draws or seeks to

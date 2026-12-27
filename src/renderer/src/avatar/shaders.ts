@@ -14,6 +14,7 @@ layout(location=3) in vec4 material;
 layout(location=4) in vec4 detail;
 uniform vec4 frame[5];
 uniform vec4 viewScale;
+uniform vec4 impact;
 out vec3 N,local,world;
 out vec2 st,screen;
 out float contact;
@@ -49,6 +50,13 @@ void main(){
   float loft=max(0.,frame[0].w);
   vec3 p=position+layer*(normal*length(detail.xyz)*(.57+.24*loft)+detail.xyz*(.37+.3*layer));
   contact=keyShadow(p,normal);
+  if(impact.x!=0.){
+    float w=1.-smoothstep(475.,620.,p.y);
+    float sy=max(.25,1.+impact.x*w);
+    float sx=inversesqrt(sy);
+    p=frame[3].xyz+(p-frame[3].xyz)*vec3(sx,sy,sx);
+    N=normalize(normal/vec3(sx,sy,sx));
+  }
   world=p;
   screen=(p.xy-512.)/512.;
   p.xy=512.+(p.xy-frame[4].xy)*frame[4].z;
@@ -356,6 +364,11 @@ ${finishes}
   if(cue[0].x>0.)c=illuminate(c,n,id,alpha);
   // The studio has no lamps to grade the colour: the light of lit items is only added to it.
   else if(itemLit()){float a=alpha;c+=illuminate(vec3(0.),n,id,a);}
+  if((cue[0].z>0.||cue[0].w>0.)&&(id==0||id==8)){
+    float rim=sq(1.-abs(n.z));
+    float upper=1.-smoothstep(510.,680.,world.y);
+    c+=upper*rim*(vec3(.72,.035,.018)*cue[0].z+vec3(.48,.25,.045)*cue[0].w);
+  }
   if(id==5&&D.w>0.){
     float mask=D.z>.5?length(vec2((abs(st.x)-.49)*2.,st.y)):length(st);
     alpha=min(alpha,mix(.24,.84,smoothstep(.46,.92,mask)));

@@ -1,10 +1,16 @@
+import type { AvatarPet, AvatarPresence } from '@shared/avatar-types'
 import type { AvatarAiSpeechTrack, AvatarSettings, AvatarSpeechRawFrame, AvatarSwearSpan } from '@shared/types'
+import { franticTypingTime, roamMotionGuard, scaleComedyChannels } from './comedy-pose'
+import { collectComedyCues } from './comedy-signals'
 import { directions, react, selectTurns, type DirectionKey, type ScheduledReaction, type TurnEvent } from './direction'
-import { applyDroneEvent, type DroneBox } from './drone-event'
+import {
+  applyDroneEvent, DRONE_CATCH_SECONDS, scheduleDroneCatches, scheduleHeadFlybys, scheduleScreenRoam, type DroneBox
+} from './drone-event'
 import { motionCatalogue } from './motion-cues'
 import { motionContext } from './motion-signals'
 import { sampleMotions, scheduleMotions, type ScheduledMotion } from './motions'
 import { aiVoiceSpans, collectReactionEvidence, mergeSpans, scheduleReactions, type TimeSpan } from './reactions'
+import { buildStagePresence, sampleStagePresence, type StagePresencePlan } from './stage-presence'
 import { elem, mix, num, sat, smooth, sin, cos, PI, max, min, sqrt } from './mesh'
 import {
   collectExclamationTurns,
@@ -14,7 +20,7 @@ import {
   type SpeechAnalysis,
   type SpeechFrame
 } from './speech-events'
-import type { GameController } from './gaming'
+import type { GameController, MotionTrackInput } from './gaming'
 import type { AvatarPose, GameControlPose } from './types'
 
 export type { SpeechAnalysis, SpeechFrame }
@@ -151,16 +157,60 @@ export interface AvatarPerformance {
   turns: TurnEvent[]
   reactions: ScheduledReaction[]
   motions: ScheduledMotion[]
-  pose: (t: number) => Partial<AvatarPose>
+  stagePresence: StagePresencePlan
+  pose: (t: number, presenceOverride?: AvatarPresence) => Partial<AvatarPose>
 }
 
 export interface AvatarPerformanceOptions {
   swearSpans?: readonly AvatarSwearSpan[]
   aiTrack?: AvatarAiSpeechTrack
+  motionTrack?: MotionTrackInput
+  presence?: AvatarPresence
+  pawReactivity?: number
+  pet?: AvatarPet
+  droneSeed?: number
+  spanDuration?: number
+  droneBox?: DroneBox
+  excludedReactionSpans?: readonly TimeSpan[]
   /** Seed of the random idles; the same seed and inputs give the same frames. */
   motionSeed?: number
   /** False for desk 'none': no mouse is drawn, so the desk-click motion rows stay off. Default true. */
   hasDesk?: boolean
+}
+
+function collectDroneExclusions(
+  options: AvatarPerformanceOptions, duration: number
+): { exclusions: TimeSpan[]; roam: { start: number; duration: number } | null } {
+  const span = options.spanDuration ?? duration
+  const pet = options.pet ?? 'none'
+  const roamPlan = scheduleScreenRoam(span, options.droneSeed, pet, options.droneBox)
+  const roam = roamPlan ? { start: roamPlan.start, duration: roamPlan.duration } : null
+  const flybys = scheduleHeadFlybys(span, options.droneSeed, pet)
+    .map((f) => ({ start: f.start, end: f.start + f.duration }))
+  const catches = scheduleDroneCatches(span, options.droneSeed, pet)
+    .map((s) => ({ start: s, end: s + DRONE_CATCH_SECONDS }))
+  const roamSpan = roam ? [{ start: roam.start - 1, end: roam.start + roam.duration + 1 }] : []
+  return {
+    exclusions: mergeSpans([...flybys, ...catches, ...roamSpan, ...(options.excludedReactionSpans ?? [])], 0),
+    roam
+  }
+}
+
+const TYPING_KEYS = ['key', 'nextKey', 'reach', 'press', 'lift'] as const
+
+function applySweatTypingWarp(
+  game: Partial<GameControlPose>,
+  t: number,
+  activeReaction: ScheduledReaction | undefined,
+  controls: (t: number) => Partial<GameControlPose>,
+  options: AvatarPerformanceOptions,
+  coverMouth: number
+): void {
+  if (coverMouth > 0) return
+  const tType = franticTypingTime(t, activeReaction, options.hasDesk !== false, options.pawReactivity ?? 1)
+  if (tType === t) return
+  const fast = controls(tType)
+  for (const k of TYPING_KEYS) if (fast[k] !== undefined) game[k] = fast[k]
 }
 
 /** Smooth snappy-attack (110 ms), hold (+450 ms), and gentle release (320 ms) envelope for paw-over-mouth. */
@@ -255,7 +305,7 @@ export function performFromRawFrames(
     return x / (2 * r + 1)
   }
   const cameraTurns = 'events' in controls ? controls.events : []
-  const turns = selectTurns([...cameraTurns, ...collectExclamationTurns(f, cheers, rests, controls)])
+  const rawTurns = selectTurns([...cameraTurns, ...collectExclamationTurns(f, cheers, rests, controls)])
   // Neutral in silence — only genuine speech anchors introduce head-pose phrases.
   const keys: readonly DirectionKey[] = score ?? [
     [0, 0, 0, 0, 0, 0],
@@ -268,11 +318,28 @@ export function performFromRawFrames(
       return [end / 100 - 0.09, 0.28 + 0.18 * power, side * (5 + 13 * power), 4 - 10 * tone, side * (2 + 5 * tone), tone]
     })
   ]
-  const direct = directions(keys, turns)
   const mergedSwears = mergeSpans(options.swearSpans)
   const coverAt = coverEnvelope(mergedSwears)
   const signals = collectReactionEvidence(f, controls, f.length / 100)
-  const scheduledReactions = scheduleReactions(signals, mergedSwears, aiVoiceSpans(options.aiTrack), turns)
+  const comedyCues = collectComedyCues(analysis, detected, signals, controls, {
+    aiTrack: options.aiTrack,
+    motionTrack: options.motionTrack,
+    swearSpans: mergedSwears
+  })
+  const { exclusions, roam } = collectDroneExclusions(options, f.length / 100)
+  const scheduledReactions = scheduleReactions(
+    signals, mergedSwears, aiVoiceSpans(options.aiTrack), rawTurns,
+    { comedyCues, excludedSpans: exclusions }
+  )
+  const turns = rawTurns.filter(
+    (e) => !(e.kind === 'exclamation' && scheduledReactions.some((r) => Boolean(r.featured) && r.time < e.time + 1.6 && e.time < r.end))
+  )
+  const direct = directions(keys, turns)
+  const stagePresence = buildStagePresence(f, controls, scheduledReactions, {
+    aiTrack: options.aiTrack,
+    swearSpans: mergedSwears,
+    roam
+  })
   // Paw gestures need a drawn desk: without one the paws are folded under the chest.
   const rows = options.hasDesk === false ? motionCatalogue.filter((r) => r.target !== 'paws') : motionCatalogue
   // Clicks as the pose draws them: the mouth-cover paw keeps the button up, and without a desk no mouse is drawn,
@@ -292,13 +359,15 @@ export function performFromRawFrames(
   const sortedBlinks = [...blinks].sort((a, b) => a - b)
   const sortedSpikes = [...spikes].sort((a, b) => a - b)
 
-  function pose(t: number): Partial<AvatarPose> {
+  function pose(t: number, presenceOverride?: AvatarPresence): Partial<AvatarPose> {
     const i = Math.round(100 * t)
     const v = at(i + 2)
     const pulse = (centers: readonly number[], width: number, lag = 0): number =>
       maxBell(centers, i - lag, width)
+    const activeReaction = scheduledReactions.find((e) => e.time <= t && t < e.end)
     const game = { ...controls(t) }
     const coverMouth = coverAt(t, game, controls)
+    applySweatTypingWarp(game, t, activeReaction, controls, options, coverMouth)
     const snap = (lag: number, width: number): number =>
       maxBell(sortedSpikes, 100 * t - lag, 5, width)
     const exclaim = snap(-2, 12)
@@ -337,9 +406,16 @@ export function performFromRawFrames(
       bounce: fused.bounce,
       breath: 0.68 * pulse(anchorEnds, 22, -7) - 0.31 * mean(i, 25, 'power') + 0.12 * sin(t * 1.7)
     }
-    return sampleMotions(react(q, t, scheduledReactions.find((e) => e.time <= t && t < e.end)), t, motions)
+    const out = sampleMotions(react(q, t, activeReaction), t, motions)
+    const activePresence = presenceOverride ?? options.presence
+    if (activePresence && activePresence !== 'steady') {
+      const sp = sampleStagePresence(stagePresence, t, activePresence)
+      if (sp.stageZoom !== 0) out.stageZoom = sp.stageZoom
+      if (sp.stageFade !== 0) out.stageFade = sp.stageFade
+    }
+    return out
   }
-  return { frames: f, turns, reactions: scheduledReactions, motions, pose }
+  return { frames: f, turns, reactions: scheduledReactions, motions, stagePresence, pose }
 }
 
 export function perform(
@@ -350,15 +426,20 @@ export function perform(
   return performFromRawFrames(extractRawSpeechFrames(samples, rate), controls, score, options)
 }
 
-export function applyAvatarSettings(base: Partial<AvatarPose>, settings: AvatarSettings, time: number, spanDuration = 0, box?: DroneBox): Partial<AvatarPose> {
+export function applyAvatarSettings(
+  base: Partial<AvatarPose>, settings: AvatarSettings, time: number, spanDuration = 0, box?: DroneBox
+): Partial<AvatarPose> {
   const expr = settings.expressionStrength
   const head = settings.headMotion
   const coverMouth = sat(base.coverMouth ?? 0)
   const rawYaw = (base.yaw ?? 0) * head
   const pawL = (base.pawL ?? 0) * head
   const pawR = (base.pawR ?? 0) * head
+  const roam = scheduleScreenRoam(spanDuration, settings.droneSeed, settings.pet, box)
+  const comedy = scaleComedyChannels(base, settings, roamMotionGuard(time, roam))
   return applyDroneEvent({
     ...base,
+    ...comedy,
     hat: settings.hat,
     glasses: settings.glasses,
     neckwear: settings.neckwear,

@@ -1,6 +1,16 @@
+import { randomUUID } from 'node:crypto'
+import { rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { app, BrowserWindow, dialog, ipcMain } from 'electron'
-import { avatarSpeechModes, BUILTIN_TILLY_ID, isBuiltinAvatarPhoto, type AvatarModelDownloadProgress, type AvatarSpeechMode } from '../avatar-types'
+import {
+  avatarSpeechModes,
+  avatarThumbnailPresets,
+  BUILTIN_TILLY_ID,
+  isBuiltinAvatarPhoto,
+  type AvatarModelDownloadProgress,
+  type AvatarSpeechMode,
+  type AvatarThumbnailPreset
+} from '../avatar-types'
 import type { AvatarEncodeOptions, AvatarOverlay, ExportRequest } from '../types'
 import { number, oneOf, record, text } from './validation-values'
 import type { SessionPathRegistry } from './path-registry'
@@ -124,6 +134,38 @@ export async function shutdownAvatarEncoders(): Promise<void> {
 function broadcastAiDownload(progress: AvatarModelDownloadProgress): void {
   for (const win of BrowserWindow.getAllWindows()) {
     if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('avatar:ai-download:progress', progress)
+  }
+}
+
+// Exact 24-byte prefix of any valid 1024x1024 PNG: 8-byte signature + 13-byte IHDR header + 1024x1024 dimensions.
+const PNG_1024_PREFIX = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00
+])
+const MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024
+
+function assertThumbnailPng(rawPng: unknown): Uint8Array {
+  if (!(rawPng instanceof Uint8Array)) throw new Error('Avatar thumbnail must be a PNG byte array')
+  if (rawPng.byteLength < 33 || rawPng.byteLength > MAX_THUMBNAIL_BYTES) {
+    throw new Error('Avatar thumbnail PNG size is out of bounds')
+  }
+  if (!Buffer.from(rawPng.buffer, rawPng.byteOffset, PNG_1024_PREFIX.length).equals(PNG_1024_PREFIX)) {
+    throw new Error('Avatar thumbnail must be a valid 1024x1024 PNG')
+  }
+  return rawPng
+}
+
+async function writeAtomicPng(target: string, png: Uint8Array): Promise<void> {
+  const temp = join(dirname(target), `.otc-thumb-${randomUUID()}.png.tmp`)
+  try {
+    await writeFile(temp, png, { mode: 0o600, flag: 'wx' })
+    await rename(temp, target)
+  } catch (error) {
+    if (!(error instanceof Error) || (error as NodeJS.ErrnoException).code !== 'EEXIST') {
+      await unlink(temp).catch(() => undefined)
+    }
+    throw error
   }
 }
 
@@ -261,5 +303,23 @@ export function registerAvatarIpc(
   ipcMain.handle('avatar:cache:release-lease', (_event, leaseId: unknown) => {
     if (typeof leaseId !== 'string' || !leaseId || leaseId.length > 128) return
     return releaseAvatarCacheLease(leaseId)
+  })
+
+  ipcMain.handle('avatar:save-thumbnail', async (_event, rawPng: unknown, rawPreset?: unknown) => {
+    const preset: AvatarThumbnailPreset = rawPreset === undefined
+      ? 'shocked'
+      : oneOf(rawPreset, avatarThumbnailPresets, 'Avatar thumbnail preset')
+    const png = assertThumbnailPng(rawPng)
+    const result = await dialog.showSaveDialog({
+      title: 'Save Cat Avatar Thumbnail PNG',
+      defaultPath: join(directories.export, `cat-thumbnail-${preset}.png`),
+      filters: [{ name: 'PNG image', extensions: ['png'] }]
+    })
+    if (!result.filePath) return null
+    const target = result.filePath.toLowerCase().endsWith('.png') ? result.filePath : `${result.filePath}.png`
+    const authorized = await paths.allowWrite(target)
+    await writeAtomicPng(authorized, png)
+    directories.export = dirname(authorized)
+    return authorized
   })
 }

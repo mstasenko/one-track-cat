@@ -4,7 +4,7 @@ import { pickRandom } from '@shared/random-pick'
 import { isShortCanvas } from '@shared/short-frame'
 import { mediaAnimationPresets, type AvatarAnalysisResult, type AvatarOverlay, type AvatarSpeechMode, type EditSession } from '@shared/types'
 import { clamp, deletionRange, makeId, timelineDuration } from './timeline'
-import { applyAvatarSettings, performFromRawFrames, type AvatarPerformance } from '../avatar/speech'
+import { applyAvatarSettings, performFromRawFrames, type AvatarPerformance, type AvatarPerformanceOptions } from '../avatar/speech'
 import { controller } from '../avatar/gaming'
 import { createAvatarRenderer, type AvatarExportSession, type AvatarRenderer } from '../avatar/webgl'
 import { ExportFallbackError } from '../avatar/pixel-pack'
@@ -113,7 +113,7 @@ export function defaultAvatarOverlay(session: EditSession, photoPath: string, ra
     height,
     opacity: 1,
     animation: pickRandom(avatarAppearances, random),
-    avatar: { ...defaultAvatarSettings, droneSeed: randomDroneSeed() }
+    avatar: { ...defaultAvatarSettings, presence: 'dynamic', droneSeed: randomDroneSeed() }
   }
 }
 
@@ -173,13 +173,17 @@ export function loadAvatarAnalysis(
 export function buildAvatarPerformance(
   analysis: AvatarAnalysisResult,
   pawReactivity: number,
-  hasDesk = true
+  hasDesk = true,
+  extra?: Pick<AvatarPerformanceOptions, 'presence' | 'pet' | 'droneSeed' | 'spanDuration' | 'droneBox'>
 ): AvatarPerformance {
   const controls = controller(analysis.motion, pawReactivity)
   return performFromRawFrames(analysis.speechFrames, controls, undefined, {
     swearSpans: analysis.swearSpans,
     aiTrack: analysis.aiTrack,
-    hasDesk
+    motionTrack: analysis.motion,
+    pawReactivity,
+    hasDesk,
+    ...extra
   })
 }
 
@@ -368,7 +372,10 @@ async function renderAvatarUnpersisted(
     window.otc.getPathUrl(defaults.coatPath)
   ])
   throwIfAborted(options.signal)
-  const performance = buildAvatarPerformance(analysis, overlay.avatar.pawReactivity, overlay.avatar.desk !== 'none')
+  const box = { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height }
+  const performance = buildAvatarPerformance(analysis, overlay.avatar.pawReactivity, overlay.avatar.desk !== 'none', {
+    presence: overlay.avatar.presence, pet: overlay.avatar.pet, droneSeed: overlay.avatar.droneSeed, spanDuration: overlay.duration, droneBox: box
+  })
   const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height
@@ -378,7 +385,6 @@ async function renderAvatarUnpersisted(
     preserveDrawingBuffer: true,
     loseContextOnDispose: true
   })
-  const box = { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height }
   const poseAt = (i: number) => applyAvatarSettings(performance.pose(i / fps), overlay.avatar, i / fps, overlay.duration, box)
   const softwareWebgl = gpuDiag?.gpuCompositing === 'disabled_off'
   const useStaticDesk = overlay.avatar.desk !== 'none' && Boolean(renderer.enableStaticDesk?.(overlay.avatar.desk))
