@@ -7,7 +7,7 @@
     "config": "evidence/attention_splitkey_20261017.xml",
     "config_sha256": "364d6856031f0c8e5691ad51fd2764de87cc7736285ecab0aaff83fb5fcf1740"
   },
-  "adaptation": "One shared source implements direct, precise-cross, and split partial/merge. Devices exposing Intel 2D block I/O retain the canonical SIMD16 path. Capability-admitted scalar subgroup devices use the reviewed packed K/V path with the 128-work-item DG2 split geometry; the canonical XML remains unchanged. The source retains the historical OTC_A770_SG8 macro spelling for exact-source provenance; selection is based on absence of cl_intel_subgroup_2d_block_io, not a product-name claim. Both paths retain the same raw-BF16/FP32 partial ABI. The reviewed geometry and measurements are scoped to the tested Intel Gen12 A770; no other-device qualification is implied.",
+  "adaptation": "One shared source implements direct, precise-cross, split partial/merge, and DG2 K/V packing. Devices exposing Intel 2D block I/O retain the canonical SIMD16 path. Capability-admitted scalar subgroup devices use the reviewed packed K/V path with the 64-work-item DG2 split/merge and OtcPackKv geometry; the canonical XML remains unchanged. The source retains the historical OTC_A770_SG8 macro spelling for exact-source provenance; selection is based on absence of cl_intel_subgroup_2d_block_io, not a product-name claim. Both paths retain the same raw-BF16/FP32 partial ABI. The reviewed geometry and measurements are scoped to the tested Intel Gen12 A770; no other-device qualification is implied.",
   "assets": {
     "bf16_cross_bridge_custom_layers.xml": {
       "bytes": 2294,
@@ -18,16 +18,16 @@
       "sha256": "d3369ccf989e292c062e9e568e1b1d2c44e7fc84b6d074ed048be65f9a428aac"
     },
     "plus_sparse_xmx.cl": {
-      "bytes": 34017,
-      "sha256": "5062adc6e4810d5c203334149d088b4bca64aa7f5a5b5757f348eed3de546b8d"
+      "bytes": 35512,
+      "sha256": "b9cf4aaf78db53924260caa5ed23b64b33ceeb0a74ba7d9cce4d87202a596cec"
     },
     "plus_split_key.xml": {
       "bytes": 1272,
       "sha256": "56ea1ebe718ab3e22122118729e7bf0874b20bb4e12a23160f529c93d6b34d84"
     },
     "plus_split_key_dg2.xml": {
-      "bytes": 1270,
-      "sha256": "1ddc0bf1fde271d3173b750316b61008a9fcf51be7328c689c05be5f4e9b44b4"
+      "bytes": 1860,
+      "sha256": "93f6bff6fc70324be5085fe465ace67e0ef236d2204d3b95faf7578f34edb6a5"
     }
   },
   "binary_prefix_candidate": {

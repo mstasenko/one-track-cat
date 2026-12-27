@@ -149,11 +149,17 @@ class FlashGpuStage final {
   // Scalar finite flags stay host-side. bf16Readback trades a reusable host
   // buffer for the large GPU reduction workspace, without moving state roots.
   void run(const FlashTensors& inputs, const FlashTensors& outputs);
+  // Two-slot async pipelining for weight-free stages without outputChecks_.
+  void startAsync(std::size_t slot, const FlashTensors& inputs, const FlashTensors& outputs);
+  void waitAsync(std::size_t slot);
 
  private:
   void ensureCompiled();
   void* validateTensor(const ov::Tensor& tensor,
                        const std::pair<ov::element::Type, ov::Shape>& expected) const;
+  void validateFeed(const FlashTensors& inputs, const FlashTensors& outputs) const;
+  ov::InferRequest& startRequest(std::size_t slot, const FlashTensors& inputs,
+                                 const FlashTensors& outputs);
 
   ov::Core core_;
   ov::RemoteContext context_;
@@ -172,7 +178,8 @@ class FlashGpuStage final {
 #endif
   FlashTensors weights_, flags_;
   ov::CompiledModel compiled_;
-  ov::InferRequest request_;
+  ov::InferRequest requests_[2];
+  bool asyncActive_[2] = {false, false};
   // Reuse one single-input checker per shape. A many-input UHD checker keeps
   // all masks/reduction scratch resident at once and can exhaust the GPU.
   std::map<ov::Shape, std::unique_ptr<FlashGpuStage>> outputChecks_;

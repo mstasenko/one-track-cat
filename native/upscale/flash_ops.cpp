@@ -118,6 +118,47 @@ void validate_sparse_inputs(ov::Node& node, SparseKind kind, const std::string& 
         node.set_output_type(0, ov::element::f16, ov::PartialShape(q));
 }
 
+class OtcPackKv final : public ov::op::Op {
+public:
+    OPENVINO_OP("OtcPackKv", "extension");
+    OtcPackKv() = default;
+    explicit OtcPackKv(const ov::OutputVector& args, bool isValue = false)
+        : ov::op::Op(args), isValue_(isValue) {
+        constructor_validate_and_infer_types();
+    }
+
+    void validate_and_infer_types() override {
+        require(get_input_size() == 2, "OtcPackKv: two inputs required");
+        const auto srcPartial = get_input_partial_shape(0);
+        const auto livePartial = get_input_partial_shape(1);
+        require(srcPartial.is_static() && livePartial.is_static(),
+                "OtcPackKv: dynamic shapes are not admitted");
+        const Shape src = srcPartial.to_shape();
+        require(src.size() == 4 && src[0] >= 1 && src[0] <= kSplitMaxKeys &&
+                    src[1] == 128 && src[2] == 12 && src[3] == 128,
+                "OtcPackKv: canonical K/V shape is not admitted");
+        require(get_input_element_type(0) == ov::element::f16,
+                "OtcPackKv: K/V must use raw F16 transport");
+        require(livePartial.to_shape() == Shape{1U, 1U, 1U, 1U} &&
+                    get_input_element_type(1) == ov::element::i32,
+                "OtcPackKv: live count must be static [1,1,1,1] I32");
+        set_output_type(0, ov::element::f16, ov::PartialShape(src));
+    }
+
+    bool visit_attributes(ov::AttributeVisitor& visitor) override {
+        visitor.on_attribute("is_value", isValue_);
+        return true;
+    }
+
+    std::shared_ptr<ov::Node> clone_with_new_inputs(
+        const ov::OutputVector& args) const override {
+        return std::make_shared<OtcPackKv>(args, isValue_);
+    }
+
+private:
+    bool isValue_ = false;
+};
+
 class OtcPlusSplitKeyPartial final : public ov::op::Op {
 public:
     OPENVINO_OP("OtcPlusSplitKeyPartial", "extension");
@@ -290,6 +331,14 @@ public:
     }
 };
 
+std::shared_ptr<ov::op::v0::Parameter> namedParameter(
+    const char* name, const ov::element::Type& type, const Shape& shape) {
+    auto param = std::make_shared<ov::op::v0::Parameter>(type, shape);
+    param->set_friendly_name(name);
+    param->output(0).get_tensor().set_names({name});
+    return param;
+}
+
 }  // namespace
 
 void configureFlashCrossPacking(ov::Model& model, bool packed) {
@@ -335,18 +384,10 @@ std::shared_ptr<ov::Model> makeFlashSplitKeyAttentionModel(std::size_t maxKeys, 
     const Shape q_shape{kSplitHeads, kSplitQueries, kSplitHeadDim, kSplitHeadDim};
     const Shape kv_shape{maxKeys, kSplitHeadDim, kSplitHeads, kSplitHeadDim};
     const Shape ids_shape{kSplitHeads, kSplitQueries, 1U, maxKeys};
-    auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, q_shape);
-    auto k = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, kv_shape);
-    auto v = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, kv_shape);
-    auto blocks = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ids_shape);
-    q->set_friendly_name("Q");
-    k->set_friendly_name("K");
-    v->set_friendly_name("V");
-    blocks->set_friendly_name("blocks");
-    q->output(0).get_tensor().set_names({"Q"});
-    k->output(0).get_tensor().set_names({"K"});
-    v->output(0).get_tensor().set_names({"V"});
-    blocks->output(0).get_tensor().set_names({"blocks"});
+    auto q = namedParameter("Q", ov::element::f16, q_shape);
+    auto k = namedParameter("K", ov::element::f16, kv_shape);
+    auto v = namedParameter("V", ov::element::f16, kv_shape);
+    auto blocks = namedParameter("blocks", ov::element::i32, ids_shape);
     const ov::ParameterVector parameters{q, k, v, blocks};
     const ov::OutputVector inputs{q->output(0), k->output(0), v->output(0),
                                   blocks->output(0)};
@@ -358,14 +399,34 @@ std::shared_ptr<ov::Model> makeFlashSplitKeyAttentionModel(std::size_t maxKeys, 
     merge->set_friendly_name("split_key_merge");
     merge->output(0).get_tensor().set_names({"attention"});
     return std::make_shared<ov::Model>(ov::OutputVector{merge->output(0)},
-                                        parameters,
-                                        "flash_split_key_attention");
+                                       parameters,
+                                       "flash_split_key_attention");
+}
+
+std::shared_ptr<ov::Model> makeFlashPackedKvModel(std::size_t maxKeys) {
+    require(maxKeys >= 1U && maxKeys <= kSplitMaxKeys,
+            "Flash packed K/V capacity must be in [1,2550]");
+    const Shape kvShape{maxKeys, kSplitHeadDim, kSplitHeads, kSplitHeadDim};
+    auto k = namedParameter("K", ov::element::f16, kvShape);
+    auto v = namedParameter("V", ov::element::f16, kvShape);
+    auto live = namedParameter("live", ov::element::i32, Shape{1U, 1U, 1U, 1U});
+    auto kPacked = std::make_shared<OtcPackKv>(ov::OutputVector{k->output(0), live->output(0)}, false);
+    auto vPacked = std::make_shared<OtcPackKv>(ov::OutputVector{v->output(0), live->output(0)}, true);
+    kPacked->set_friendly_name("Kpacked");
+    vPacked->set_friendly_name("Vpacked");
+    kPacked->output(0).get_tensor().set_names({"Kpacked"});
+    vPacked->output(0).get_tensor().set_names({"Vpacked"});
+    return std::make_shared<ov::Model>(
+        ov::OutputVector{kPacked->output(0), vPacked->output(0)},
+        ov::ParameterVector{k, v, live},
+        "flash_pack_kv");
 }
 
 void registerFlashOps(ov::Core& core) {
     core.add_extension<OtcCrossQPack, OtcCrossKVPack, OtcCrossContextUnpack,
                        OtcCrossPreciseXmx, OtcPlusSparseXmx,
-                       OtcPlusSplitKeyPartial, OtcPlusSplitKeyMerge>();
+                       OtcPlusSplitKeyPartial, OtcPlusSplitKeyMerge,
+                       OtcPackKv>();
 }
 
 }  // namespace otc::upscale

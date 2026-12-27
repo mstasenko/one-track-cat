@@ -24,4 +24,9 @@ void configureFlashCrossPacking(ov::Model& model, bool packed);
 std::shared_ptr<ov::Model> makeFlashSplitKeyAttentionModel(
     std::size_t maxKeys = 2550U, bool packedKv = false);
 
+// Build the DG2 K/V packing model using the coalesced OtcPackKv custom kernel,
+// packing only the active [0, live) key blocks while retaining the canonical
+// [capacity, 128, 12, 128] raw-BF16 transport shape.
+std::shared_ptr<ov::Model> makeFlashPackedKvModel(std::size_t maxKeys);
+
 }  // namespace otc::upscale

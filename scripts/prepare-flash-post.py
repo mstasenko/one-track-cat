@@ -197,8 +197,8 @@ ASSET_PINS = {
                 "6560e4092de74c1e167b54f535458a4ac771991c3a6e1626fc0ac4dc8535fda6"),
     "bridge": ("bf16_cross_bridge_20261017.cl", 6_066,
                 "d3369ccf989e292c062e9e568e1b1d2c44e7fc84b6d074ed048be65f9a428aac"),
-    "sparse": ("plus_sparse_xmx.cl", 34_017,
-                "5062adc6e4810d5c203334149d088b4bca64aa7f5a5b5757f348eed3de546b8d"),
+    "sparse": ("plus_sparse_xmx.cl", 35_512,
+                "b9cf4aaf78db53924260caa5ed23b64b33ceeb0a74ba7d9cce4d87202a596cec"),
 }
 PRE_ASSET_PINS = {
     "xml": ("flash_pre_4096_bf16.xml", 87_093,

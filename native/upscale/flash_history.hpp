@@ -137,6 +137,9 @@ class FlashHistoryOwner final {
                             const float* current_pooled,
                             bool terminal = false);
   std::vector<float> update(const FlashHistoryUpdate& update);
+  // Terminal mask-only merge without synchronous munmap/close inside the layer loop.
+  std::vector<float> merge_pooled(std::size_t current_windows,
+                                  const float* current_pooled) const;
 
   // A view must be destroyed before the next update or retirement.  This
   // prevents a GPU upload from observing a file while its slots are rotated.

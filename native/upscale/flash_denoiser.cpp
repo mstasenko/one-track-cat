@@ -14,6 +14,9 @@
 #include "flash_stream.hpp"
 #include "flash_text_session.hpp"
 #include "flash_token_session.hpp"
+#include "parallel_for.hpp"
+
+#include <openvino/runtime/intel_gpu/remote_properties.hpp>
 
 #include <algorithm>
 #include <array>
@@ -157,8 +160,12 @@ class FlashDenoiserSession::Impl final {
     validateFlashBf16Output(noise.data, noise.words);
     validateFlashBf16Output(condition.data, condition.words);
     try {
-      const bool statsEnabled = statsEnabled_;
-      const auto callStart = std::chrono::steady_clock::now();
+      using Clock = std::chrono::steady_clock;
+      const auto now = [&] { return statsEnabled_ ? Clock::now() : Clock::time_point{}; };
+      const auto addMs = [&](double& acc, Clock::time_point since) {
+        if (statsEnabled_) acc += std::chrono::duration<double, std::milli>(Clock::now() - since).count();
+      };
+      const auto callStart = now();
       double preMs = 0.0, postMs = 0.0, maskMs = 0.0, attnMs = 0.0;
       if (cachePolicyInitialized_) recheckCachePolicy();
       prepareCallScratch();
@@ -199,10 +206,9 @@ class FlashDenoiserSession::Impl final {
       for (std::size_t layer = 0U; layer < kLayers; ++layer) {
         tick(layer, 0.0);
         if (layer != 0U) recheckCachePolicy();
-        const auto preStart = statsEnabled ? std::chrono::steady_clock::now() : callStart;
-        bindPreWithRetry(layer);
-        if (statsEnabled)
-          preMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - preStart).count();
+        const auto preStart = now();
+        bindWithRetry(*pre_, layer);
+        addMs(preMs, preStart);
         // Overlap POST layer read + SHA-256 verification with PRE and attention.
         if (!post_->prefetchLayer(layer)) dropOptionalLayerCaches();
         const auto policy = flashHistoryPolicy(mode_, layer);
@@ -236,15 +242,17 @@ class FlashDenoiserSession::Impl final {
           gatherPooled(qPooled_, qHost_, start, count);
           gatherPooled(kPooled_, kHost_, start, count);
         }
-        FlashHistoryUpdate update;
-        update.current_windows = windows;
-        update.current_pooled = kHost_.data();
-        update.terminal = call.last;
-        if (!call.last) update.read_retained = [&](auto* k, auto* v, auto start, auto count) {
-          attention_->readRetained(k, v, start, count, count * kHeadDim * kFlashTokenChannels);
-        };
-        auto merged = history ? history->update(update) : kHost_;
-        if (call.last) history.reset();
+        std::vector<float> merged;
+        if (!history) {
+          merged = kHost_;
+        } else if (call.last) {
+          merged = history->merge_pooled(windows, kHost_.data());
+        } else {
+          merged = history->update({nullptr, nullptr, windows, kHost_.data(),
+              [&](auto* k, auto* v, auto start, auto count) {
+                attention_->readRetained(k, v, start, count, count * kHeadDim * kFlashTokenChannels);
+              }, false});
+        }
         const auto keys = merged.size() / (kHeads * kHeadDim);
         FlashMaskConfig config;
         config.temporalWindows = 2U;
@@ -255,30 +263,19 @@ class FlashDenoiserSession::Impl final {
         const auto attentionProgress = [&](auto done, auto total) {
           tick(layer, 0.25 + 0.5 * static_cast<double>(done) / static_cast<double>(total));
         };
-        const auto maskStart = statsEnabled ? std::chrono::steady_clock::now() : callStart;
+        const auto maskStart = now();
         const auto direct = tryPrepareFlashDirectIds(qHost_.data(), kHeads, windows,
                                                      merged.data(), kHeads, keys, config);
-        if (direct) {
-          if (statsEnabled)
-            maskMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - maskStart).count();
-          const auto attnStart = statsEnabled ? std::chrono::steady_clock::now() : callStart;
-          attention_->inferDirect(*direct, attentionProgress);
-          if (statsEnabled)
-            attnMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attnStart).count();
-        } else {
-          auto mask = buildFlashMaskLayout(qHost_.data(), kHeads, windows,
-                                           merged.data(), kHeads, keys, config);
-          if (statsEnabled)
-            maskMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - maskStart).count();
-          const auto attnStart = statsEnabled ? std::chrono::steady_clock::now() : callStart;
-          attention_->infer(mask.blockMask, attentionProgress);
-          if (statsEnabled)
-            attnMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attnStart).count();
-        }
-        const auto postStart = statsEnabled ? std::chrono::steady_clock::now() : callStart;
-        bindPostWithRetry(layer);
-        if (statsEnabled)
-          postMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - postStart).count();
+        std::optional<FlashMaskLayout> mask;
+        if (!direct) mask = buildFlashMaskLayout(qHost_.data(), kHeads, windows, merged.data(), kHeads, keys, config);
+        addMs(maskMs, maskStart);
+        const auto attnStart = now();
+        if (direct) attention_->inferDirect(*direct, attentionProgress);
+        else attention_->infer(mask->blockMask, attentionProgress);
+        addMs(attnMs, attnStart);
+        const auto postStart = now();
+        bindWithRetry(*post_, layer);
+        addMs(postMs, postStart);
         // Bounded 1-slot prefault/validation of the next layer's K/V history during POST.
         joinHistoryPrefetch();
         prefetchedLayer.reset();
@@ -306,10 +303,13 @@ class FlashDenoiserSession::Impl final {
         }
         tick(layer, 1.0);
       }
-      // H3: release optional layer caches immediately after the final call's
-      // denoising loop (before suffix/decode), or recheck pressure on earlier calls.
-      if (call.last) dropOptionalLayerCaches();
-      else recheckCachePolicy();
+      std::future<void> historyRetire;
+      if (call.last) {
+        dropOptionalLayerCaches();
+        historyRetire = std::async(std::launch::async, [retired = std::move(histories_)]() mutable {
+          sharedCpuPool().parallelFor(retired.size(), [&](std::size_t idx) { retired[idx].reset(); });
+        });
+      } else recheckCachePolicy();
       tokens_->read({canonicalHost_.data(), canonicalHost_.size()});
       upload(canonical_, canonicalHost_.data());
       suffix_->run(FlashEdgesSuffixInputs{canonical_, tOut_}, FlashEdgesSuffixOutputs{predicted_});
@@ -318,10 +318,10 @@ class FlashDenoiserSession::Impl final {
       validateFlashBf16Output(result.data(), result.size());
       for (std::size_t i = 0U; i < result.size(); ++i)
         result[i] = rounded(decode(noise.data[i]) - decode(result[i]));
+      if (historyRetire.valid()) historyRetire.get();
       ++call_;
-      if (statsEnabled) {
-        const double totalMs = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - callStart).count();
+      if (statsEnabled_) {
+        const double totalMs = std::chrono::duration<double, std::milli>(Clock::now() - callStart).count();
         std::cerr << "otc-upscale: flash-stats call=" << call_ << '/' << plan_.callCount()
                   << " S=" << geometry_.spatialWindows
                   << " tier=" << static_cast<int>(cachePolicy_.tier)
@@ -400,23 +400,14 @@ class FlashDenoiserSession::Impl final {
     pre_->clearLayerCache();
   }
 
-  void bindPreWithRetry(std::size_t layer) {
+  template <class Session>
+  void bindWithRetry(Session& session, std::size_t layer) {
     try {
-      pre_->bindLayer(layer);
+      session.bindLayer(layer);
     } catch (const FlashOwnerAllocError&) {
       if (cachePolicy_.tier == FlashLayerCacheTier::none) throw;
       dropOptionalLayerCaches();
-      pre_->bindLayer(layer);
-    }
-  }
-
-  void bindPostWithRetry(std::size_t layer) {
-    try {
-      post_->bindLayer(layer);
-    } catch (const FlashOwnerAllocError&) {
-      if (cachePolicy_.tier == FlashLayerCacheTier::none) throw;
-      dropOptionalLayerCaches();
-      post_->bindLayer(layer);
+      session.bindLayer(layer);
     }
   }
 
@@ -435,8 +426,9 @@ class FlashDenoiserSession::Impl final {
     shiftMlp_ = allocate({1U, 1U, 1536U});
     scaleMlp_ = allocate({1U, 1U, 1536U});
     gateMlp_ = allocate({1U, 1U, 1536U});
-    qPooled_ = flashDeviceTensor(context_, ov::element::f32, kPooled);
-    kPooled_ = flashDeviceTensor(context_, ov::element::f32, kPooled);
+    const ov::AnyMap hostUsm{ov::intel_gpu::shared_mem_type(ov::intel_gpu::SharedMemType::USM_HOST_BUFFER)};
+    qPooled_ = context_.create_tensor(ov::element::f32, kPooled, hostUsm);
+    kPooled_ = context_.create_tensor(ov::element::f32, kPooled, hostUsm);
     postOutput_ = allocate(kRows);
     canonicalHost_.resize(ov::shape_size(tokensShape_));
     const auto windows = tokenGeometry_.windowCount();
@@ -489,10 +481,11 @@ class FlashDenoiserSession::Impl final {
 
   void gatherPooled(const ov::Tensor& source, std::vector<float>& destination,
                      std::size_t start, std::size_t count) {
-    std::array<float, kHeads * kFlashTokenSlabWindows * kHeadDim> slab{};
-    read(source, slab.data());
+    const auto params = source.as<ov::RemoteTensor>().get_params();
+    const auto* slab = static_cast<const float*>(params.at("MEM_HANDLE").as<void*>());
+    require(slab != nullptr, "pooled host buffer has no storage");
     for (std::size_t h = 0U; h < kHeads; ++h)
-      std::copy_n(slab.data() + h * kFlashTokenSlabWindows * kHeadDim, count * kHeadDim,
+      std::copy_n(slab + h * kFlashTokenSlabWindows * kHeadDim, count * kHeadDim,
                   destination.data() + (h * tokenGeometry_.windowCount() + start) * kHeadDim);
   }
 

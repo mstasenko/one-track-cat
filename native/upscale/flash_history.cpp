@@ -1,6 +1,8 @@
 #include "flash_history.hpp"
+#include "parallel_for.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -39,16 +41,18 @@ std::size_t checked_add(std::size_t left, std::size_t right, const char* name) {
   return left + right;
 }
 
-void validate_bf16(const std::uint16_t* words, std::size_t count,
-                   const char* name) {
-  if (count != 0U && words == nullptr)
-    throw std::invalid_argument(std::string(name) + " is null");
-  // Match the GPU-stage scan: a reduction permits SIMD without skipping any
-  // word or weakening validation of a retained-read callback.
-  std::uint16_t non_finite = 0U;
-  for (std::size_t index = 0U; index < count; ++index)
-    non_finite |= (words[index] & kBf16ExponentMask) == kBf16ExponentMask;
-  if (non_finite)
+void validate_bf16(const std::uint16_t* words, std::size_t count, const char* name) {
+  if (count != 0U && words == nullptr) throw std::invalid_argument(std::string(name) + " is null");
+  constexpr std::size_t kChunk = 1U << 20U;
+  std::atomic<bool> bad{false};
+  sharedCpuPool().parallelFor((count + kChunk - 1U) / kChunk, [&](std::size_t task) {
+    if (bad.load(std::memory_order_relaxed)) return;
+    const std::size_t begin = task * kChunk, end = std::min(begin + kChunk, count);
+    std::uint16_t non_finite = 0U;
+    for (std::size_t i = begin; i < end; ++i) non_finite |= (words[i] & kBf16ExponentMask) == kBf16ExponentMask;
+    if (non_finite) bad.store(true, std::memory_order_relaxed);
+  });
+  if (bad.load(std::memory_order_relaxed))
     throw std::invalid_argument(std::string(name) + " contains NaN or infinity");
 }
 
@@ -500,24 +504,18 @@ void FlashHistoryOwner::synchronize(bool force) {
   // next view, while Linux writes dirty pages in the background and reclaims
   // them under pressure. Waiting for durable storage after every layer stalls
   // the GPU. Only an explicit flush requires persistence.
-  if (force) {
-    if (::msync(k_mapping_->data, mapping_bytes_, MS_SYNC) != 0)
-      throw_errno("msync K history", k_path_);
-    if (::msync(v_mapping_->data, mapping_bytes_, MS_SYNC) != 0)
-      throw_errno("msync V history", v_path_);
-    if (::fsync(k_mapping_->fd) != 0) throw_errno("fsync K history", k_path_);
-    if (::fsync(v_mapping_->fd) != 0) throw_errno("fsync V history", v_path_);
-  }
+  if (!force) return;
+  for (const auto& [mapping, path] :
+       {std::pair{k_mapping_.get(), &k_path_}, std::pair{v_mapping_.get(), &v_path_}}) {
+    if (::msync(mapping->data, mapping_bytes_, MS_SYNC) != 0)
+      throw_errno("msync history", *path);
+    if (::fsync(mapping->fd) != 0) throw_errno("fsync history", *path);
 #if defined(__linux__)
-  if (::madvise(k_mapping_->data, mapping_bytes_, MADV_DONTNEED) != 0)
-    throw_errno("madvise K history", k_path_);
-  if (::madvise(k_mapping_->alias_data, mapping_bytes_, MADV_DONTNEED) != 0)
-    throw_errno("madvise K history alias", k_path_);
-  if (::madvise(v_mapping_->data, mapping_bytes_, MADV_DONTNEED) != 0)
-    throw_errno("madvise V history", v_path_);
-  if (::madvise(v_mapping_->alias_data, mapping_bytes_, MADV_DONTNEED) != 0)
-    throw_errno("madvise V history alias", v_path_);
+    for (void* addr : {mapping->data, mapping->alias_data})
+      if (::madvise(addr, mapping_bytes_, MADV_DONTNEED) != 0)
+        throw_errno("madvise history", *path);
 #endif
+  }
 }
 
 std::vector<float> FlashHistoryOwner::update(const std::uint16_t* current_k,
@@ -529,106 +527,85 @@ std::vector<float> FlashHistoryOwner::update(const std::uint16_t* current_k,
                                    current_pooled, {}, terminal});
 }
 
+std::vector<float> FlashHistoryOwner::merge_pooled(
+    std::size_t current_windows, const float* current_pooled) const {
+  ensure_open();
+  const std::size_t expected_windows =
+      checked_mul(kFlashHistoryCurrentWindows, spatial_windows_, "current history windows");
+  if (current_windows != expected_windows)
+    throw std::invalid_argument("Flash history update must contain two current windows");
+  if (current_pooled == nullptr)
+    throw std::invalid_argument("current pooled history is required");
+  const std::size_t current_head_stride =
+      checked_mul(current_windows, kFlashHistoryWindowRows, "current pooled head stride");
+  const std::size_t pooled_expected =
+      checked_mul(kFlashHistoryPooledHeads, current_head_stride, "pooled history elements");
+  validate_f32(current_pooled, pooled_expected, "current pooled history");
+  const std::size_t pooled_bytes =
+      checked_mul(pooled_expected, sizeof(float), "current pooled history bytes");
+  const std::size_t pooled_cap_bytes =
+      checked_mul(pooled_capacity_elements_, sizeof(float), "pooled history capacity bytes");
+  if (ranges_overlap_bytes(current_pooled, pooled_bytes, pooled_->data(), pooled_cap_bytes) ||
+      mapping_ranges_overlap(current_pooled, pooled_bytes))
+    throw std::invalid_argument("current pooled history must not alias owned storage");
+  const std::size_t merged_windows =
+      checked_add(valid_windows_, current_windows, "merged pooled windows");
+  const std::size_t merged_head_stride =
+      checked_mul(merged_windows, kFlashHistoryWindowRows, "merged pooled head stride");
+  const std::size_t current_offset =
+      checked_mul(valid_windows_, kFlashHistoryWindowRows, "merged current offset");
+  const std::size_t old_pooled_bytes =
+      checked_mul(current_offset, sizeof(float), "old pooled bytes");
+  const std::size_t current_pooled_bytes =
+      checked_mul(current_head_stride, sizeof(float), "current pooled bytes");
+  std::vector<float> merged(
+      checked_mul(kFlashHistoryPooledHeads, merged_head_stride, "merged pooled elements"));
+  for (std::size_t head = 0U; head < kFlashHistoryPooledHeads; ++head) {
+    float* dst = merged.data() + head * merged_head_stride;
+    if (old_pooled_bytes != 0U)
+      std::memcpy(dst, pooled_->data() + head * pooled_head_stride_elements_, old_pooled_bytes);
+    std::memcpy(dst + current_offset, current_pooled + head * current_head_stride,
+                current_pooled_bytes);
+  }
+  return merged;
+}
+
 std::vector<float> FlashHistoryOwner::update(const FlashHistoryUpdate& current) {
   ensure_open();
   if (has_live_view())
     throw std::logic_error("release the current Flash history view before update");
-  const std::size_t expected_windows = checked_mul(
-      kFlashHistoryCurrentWindows, spatial_windows_, "current history windows");
-  if (current.current_windows != expected_windows)
-    throw std::invalid_argument("Flash history update must contain two current windows");
   if ((current.current_k == nullptr) != (current.current_v == nullptr))
     throw std::invalid_argument("current K/V history must be supplied as a pair");
   if (current.terminal) {
-    if (current.current_k != nullptr || current.current_v != nullptr
-        || current.read_retained)
+    if (current.current_k != nullptr || current.current_v != nullptr || current.read_retained)
       throw std::invalid_argument("terminal history cannot include K/V or a callback");
   } else {
-    if (current.read_retained
-        && (current.current_k != nullptr || current.current_v != nullptr))
+    if (current.read_retained && (current.current_k != nullptr || current.current_v != nullptr))
       throw std::invalid_argument("retained-read callback cannot be mixed with current K/V");
-    if (!current.read_retained
-        && (current.current_k == nullptr || current.current_v == nullptr))
-      throw std::invalid_argument(
-          "current K/V history or a retained-read callback is required");
+    if (!current.read_retained && (current.current_k == nullptr || current.current_v == nullptr))
+      throw std::invalid_argument("current K/V history or a retained-read callback is required");
   }
-  const std::size_t current_values = checked_mul(current.current_windows,
-                                                  kFlashHistoryWindowRows *
-                                                      kFlashHistoryChannels,
-                                                  "current history values");
+  std::vector<float> merged = merge_pooled(current.current_windows, current.current_pooled);
   if (current.current_k != nullptr) {
+    const std::size_t current_values = checked_mul(
+        current.current_windows, kFlashHistoryWindowRows * kFlashHistoryChannels,
+        "current history values");
+    const std::size_t current_kv_bytes =
+        checked_mul(current_values, sizeof(std::uint16_t), "current K/V history bytes");
+    const std::size_t pooled_bytes =
+        current.current_windows * kFlashHistoryPooledHeads * kFlashHistoryWindowRows * sizeof(float);
+    if (mapping_ranges_overlap(current.current_k, current_kv_bytes) ||
+        mapping_ranges_overlap(current.current_v, current_kv_bytes))
+      throw std::invalid_argument("current history must not alias the owned mapping");
+    if (ranges_overlap(current.current_k, current_values, current.current_v, current_values))
+      throw std::invalid_argument("current K/V history must not alias each other");
+    if (ranges_overlap_bytes(current.current_pooled, pooled_bytes, current.current_k, current_kv_bytes) ||
+        ranges_overlap_bytes(current.current_pooled, pooled_bytes, current.current_v, current_kv_bytes))
+      throw std::invalid_argument("current pooled history must not alias current K/V");
     validate_bf16(current.current_k, current_values, "current K history");
     validate_bf16(current.current_v, current_values, "current V history");
   }
-  const std::size_t pooled_expected = checked_mul(
-      checked_mul(kFlashHistoryPooledHeads, current.current_windows,
-                  "pooled history windows"),
-      kFlashHistoryWindowRows, "pooled history elements");
-  if (current.current_pooled == nullptr)
-    throw std::invalid_argument("current pooled history is required");
-  validate_f32(current.current_pooled, pooled_expected, "current pooled history");
-  const std::size_t merged_windows = checked_add(
-      valid_windows_, current.current_windows, "merged pooled windows");
-  const std::size_t merged_head_stride = checked_mul(
-      merged_windows, kFlashHistoryWindowRows, "merged pooled head stride");
-  const std::size_t merged_elements = checked_mul(
-      kFlashHistoryPooledHeads, merged_head_stride, "merged pooled elements");
-  const std::size_t old_pooled_bytes = checked_mul(
-      checked_mul(valid_windows_, kFlashHistoryWindowRows, "old pooled values"),
-      sizeof(float), "old pooled bytes");
-  const std::size_t current_pooled_bytes = checked_mul(
-      checked_mul(current.current_windows, kFlashHistoryWindowRows,
-                  "current pooled values"),
-      sizeof(float), "current pooled bytes");
-  const std::size_t current_head_stride = checked_mul(
-      current.current_windows, kFlashHistoryWindowRows,
-      "current pooled head stride");
-  std::vector<float> merged(merged_elements);
-  for (std::size_t head = 0U; head < kFlashHistoryPooledHeads; ++head) {
-    const std::size_t merged_head = checked_mul(
-        head, merged_head_stride, "merged pooled head");
-    const std::size_t current_head = checked_mul(
-        head, current_head_stride, "current pooled head");
-    if (old_pooled_bytes != 0U)
-      std::memcpy(merged.data() + merged_head, pooled_->data()
-                      + checked_mul(head, pooled_head_stride_elements_,
-                                    "owned pooled head"),
-                  old_pooled_bytes);
-    std::memcpy(merged.data() + merged_head
-                    + checked_mul(valid_windows_, kFlashHistoryWindowRows,
-                                  "merged current offset"),
-                current.current_pooled + current_head, current_pooled_bytes);
-  }
-  const std::size_t current_kv_bytes = checked_mul(
-      current_values, sizeof(std::uint16_t), "current K/V history bytes");
-  if (current.current_k != nullptr
-      && (mapping_ranges_overlap(current.current_k, current_kv_bytes)
-          || mapping_ranges_overlap(current.current_v, current_kv_bytes)))
-    throw std::invalid_argument("current history must not alias the owned mapping");
-  if (current.current_k != nullptr && ranges_overlap(current.current_k, current_values,
-                                                     current.current_v, current_values))
-    throw std::invalid_argument("current K/V history must not alias each other");
-  const std::size_t pooled_bytes = checked_mul(
-      pooled_expected, sizeof(float), "current pooled history bytes");
-  const std::size_t pooled_capacity_bytes = checked_mul(
-      pooled_capacity_elements_, sizeof(float), "pooled history capacity bytes");
-  if (ranges_overlap_bytes(current.current_pooled, pooled_bytes, pooled_->data(),
-                           pooled_capacity_bytes)
-      || mapping_ranges_overlap(current.current_pooled, pooled_bytes))
-    throw std::invalid_argument("current pooled history must not alias owned storage");
-  if (current.current_k != nullptr
-      && (ranges_overlap_bytes(current.current_pooled, pooled_bytes,
-                               current.current_k,
-                               checked_mul(current_values, sizeof(std::uint16_t),
-                                           "current K history bytes"))
-          || ranges_overlap_bytes(current.current_pooled, pooled_bytes,
-                                  current.current_v,
-                                  checked_mul(current_values, sizeof(std::uint16_t),
-                                              "current V history bytes"))))
-    throw std::invalid_argument("current pooled history must not alias current K/V");
   if (current.terminal) {
-    // The complete pooled merge was materialized before release. K/V pages
-    // are intentionally not synchronized on a terminal mask-only update.
     cleanup_noexcept();
     return merged;
   }
@@ -683,16 +660,15 @@ std::vector<float> FlashHistoryOwner::update(const FlashHistoryUpdate& current) 
       }
     }
     if (current.read_retained) {
-      std::fill(k, k + keep_values,
-                static_cast<std::uint16_t>(0x7F80U));
-      std::fill(v, v + keep_values,
-                static_cast<std::uint16_t>(0x7F80U));
-      current.read_retained(k, v,
-                            source_start, keep_current);
-      validate_bf16(k, keep_values,
-                    "retained K history callback");
-      validate_bf16(v, keep_values,
-                    "retained V history callback");
+      constexpr std::size_t kFillChunk = 1U << 20U;
+      sharedCpuPool().parallelFor((keep_values + kFillChunk - 1U) / kFillChunk, [&](std::size_t task) {
+        const std::size_t begin = task * kFillChunk, end = std::min(begin + kFillChunk, keep_values);
+        std::fill(k + begin, k + end, static_cast<std::uint16_t>(0x7F80U));
+        std::fill(v + begin, v + end, static_cast<std::uint16_t>(0x7F80U));
+      });
+      current.read_retained(k, v, source_start, keep_current);
+      validate_bf16(k, keep_values, "retained K history callback");
+      validate_bf16(v, keep_values, "retained V history callback");
     } else {
       std::memcpy(k, current.current_k + source_values,
                   checked_mul(keep_values, kFlashHistoryElementBytes,

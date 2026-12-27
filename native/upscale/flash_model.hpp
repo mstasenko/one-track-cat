@@ -47,5 +47,6 @@ std::shared_ptr<ov::Model> makeFlashBf16OutputCheck(const ov::Model& dataModel);
 // Build the same one-input checker for a single caller-owned BF16 data root.
 // This overload is used to keep large output checks independent and bounded.
 std::shared_ptr<ov::Model> makeFlashBf16OutputCheck(const ov::Shape& shape);
+std::shared_ptr<ov::Model> makeFlashBf16BatchOutputCheck(const ov::Shape& shape, std::size_t count);
 
 }  // namespace otc::upscale

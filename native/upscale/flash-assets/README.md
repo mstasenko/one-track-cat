@@ -37,21 +37,21 @@ That historical generation's combined header SHA-256 is
 It passes a C++17 syntax-only check including 30 Turbo plans, 30 Base plans,
 and 13 bindings.
 
-The checked-in shared-source identity is `plus_sparse_xmx.cl` (34017 bytes,
-SHA-256 `5062adc6e4810d5c203334149d088b4bca64aa7f5a5b5757f348eed3de546b8d`);
-the accepted worker used the 33942-byte baseline source SHA-256
-`65a557d9d0124520d260dfbfd6fd05e802aad54f8aaa659fc7463b2268b5327d`. The
-checked-in source differs only in comments: it removes the cache-only trial and
-product-name wording, states capability-based selection, and states the
-canonical 16-work-item versus scalar-subgroup split-partial 128-work-item
-geometry.
+The checked-in shared-source identity is `plus_sparse_xmx.cl` (35512 bytes,
+SHA-256 `b9cf4aaf78db53924260caa5ed23b64b33ceeb0a74ba7d9cce4d87202a596cec`).
+The prior 34017-byte revision (`5062adc6e4810d5c203334149d088b4bca64aa7f5a5b5757f348eed3de546b8d`)
+differed from the 33942-byte `65a557d9...` 1050 baseline only in comments; the
+current 35512-byte revision adds the 64-work-item (32 KiB SLM) DG2 split-partial,
+64-work-item hoisted-weight merge (`OTC_MERGE_WG64`), packed-shuffle
+`otc_pack_probability`, and the coalesced live-only `otc_pack_kv` entry.
 The XMLs are canonical `plus_split_key.xml` (1272 bytes, SHA-256
 `56ea1ebe718ab3e22122118729e7bf0874b20bb4e12a23160f529c93d6b34d84`) and
-capability-selected `plus_split_key_dg2.xml` (1270 bytes, SHA-256
-`1ddc0bf1fde271d3173b750316b61008a9fcf51be7328c689c05be5f4e9b44b4`). The
-canonical XML is preserved for the SIMD16/2D path; the DG2 split-partial entry
-uses 128 work items while its merge entry remains 16, with SG8, 49,152 bytes of
-SLM (16 KiB K/V plus 32 KiB Q), and 256-GRF with no spill. The source keeps the
+capability-selected `plus_split_key_dg2.xml` (1860 bytes, SHA-256
+`93f6bff6fc70324be5085fe465ace67e0ef236d2204d3b95faf7578f34edb6a5`). The
+canonical XML is preserved for the SIMD16/2D path; the DG2 split-partial and
+merge entries use 64 work items (SG8, 32 KiB SLM in split-partial for 2x
+workgroup occupancy per Xe-core and 256-GRF with no spill), and DG2 K/V packing
+uses the coalesced `OtcPackKv` entry over active `[0, live)` blocks. The source keeps the
 historical `OTC_A770_SG8` macro spelling for exact-source provenance; its
 automatic selection is based on the missing 2D block-I/O capability, not a
 product-name test. On the host side, the single `flashUsesPackedKv` helper

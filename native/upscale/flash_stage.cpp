@@ -362,25 +362,16 @@ void validateFlashStageWeights(const FlashPorts& inputs,
 }
 
 FlashGpuStage::FlashGpuStage(ov::Core& core, ov::RemoteContext context,
-                             const std::shared_ptr<ov::Model>& model,
-                             std::vector<FlashStageWeight> weights,
-                             FlashPrecision precision,
-                             const std::string& kernelConfig,
-                             const std::vector<std::string>& finiteFlags,
-                             FlashOutputCheck outputCheck)
-    : core_(core),
-      context_(std::move(context)),
-      model_(model),
-      bindings_(std::move(weights)),
-      precision_(precision),
-      outputCheck_(outputCheck) {
+                             const std::shared_ptr<ov::Model>& model, std::vector<FlashStageWeight> weights,
+                             FlashPrecision precision, const std::string& kernelConfig,
+                             const std::vector<std::string>& finiteFlags, FlashOutputCheck outputCheck)
+    : core_(core), context_(std::move(context)), model_(model), bindings_(std::move(weights)),
+      precision_(precision), outputCheck_(outputCheck) {
   require(model != nullptr, "missing model");
   require(precision == FlashPrecision::pluginDefault || precision == FlashPrecision::source ||
-              precision == FlashPrecision::rawBf16Transport,
-          "unknown precision policy");
+              precision == FlashPrecision::rawBf16Transport, "unknown precision policy");
   require(outputCheck == FlashOutputCheck::none || outputCheck == FlashOutputCheck::bf16 ||
-              outputCheck == FlashOutputCheck::bf16Readback,
-          "unknown output validation policy");
+              outputCheck == FlashOutputCheck::bf16Readback, "unknown output validation policy");
   require(outputCheck == FlashOutputCheck::none || finiteFlags.empty(),
           "separate output validation cannot also use inline flags");
   inputs_ = describe(model->inputs());
@@ -402,53 +393,36 @@ FlashGpuStage::FlashGpuStage(ov::Core& core, ov::RemoteContext context,
   require(device.rfind("GPU.", 0) == 0 && device.size() > 4 &&
               std::all_of(device.begin() + 4, device.end(), [](char c) { return c >= '0' && c <= '9'; }),
           "an explicitly resolved GPU context is required");
-  require(isQualifiedFlashOpenVinoBuild(ov::get_openvino_version().buildNumber),
-          "unqualified OpenVINO build");
+  require(isQualifiedFlashOpenVinoBuild(ov::get_openvino_version().buildNumber), "unqualified OpenVINO build");
 #if OTC_FLASH_EXECUTABLE_CACHE
   requireCacheRuntime();
 #endif
   contextMarker_ = marker(context_.get_params(), "OCL_CONTEXT");
   compileConfig_ = ov::AnyMap{ov::num_streams(ov::streams::Num(1)), {"CACHE_DIR", std::string()},
-      // Request the Intel driver's low-power wait policy, not queue priority.
-      ov::intel_gpu::hint::queue_throttle(ov::intel_gpu::hint::ThrottleLevel::LOW),
+      ov::intel_gpu::hint::queue_throttle(ov::intel_gpu::hint::ThrottleLevel::HIGH),
       {"PERFORMANCE_HINT", ov::hint::PerformanceMode::LATENCY},
       {"EXECUTION_MODE_HINT", ov::hint::ExecutionMode::ACCURACY}};
-  // POST disables implicit precision changes; PRE uses the plugin default.
-  // Split-key attention uses F16-shaped ports containing raw BF16 words.
   const auto requestedPrecision = precision_ == FlashPrecision::rawBf16Transport
       ? ov::element::f16 : ov::element::dynamic;
-  if (precision_ != FlashPrecision::pluginDefault)
-    compileConfig_["INFERENCE_PRECISION_HINT"] = requestedPrecision;
+  if (precision_ != FlashPrecision::pluginDefault) compileConfig_["INFERENCE_PRECISION_HINT"] = requestedPrecision;
   if (!kernelConfig.empty()) compileConfig_["CONFIG_FILE"] = kernelConfig;
 #if OTC_FLASH_EXECUTABLE_CACHE
-  // Cache identity generation is advisory. If a future graph/custom op cannot
-  // be serialized, compile normally rather than weakening the key or changing
-  // the worker's functional behavior.
   try {
-    executableCacheKey_ = detail::flashExecutableCacheKey(
-        *model_, device, contextMarker_, compileConfig_);
-  } catch (const std::exception&) {
-    executableCacheKey_.clear();
-  }
+    executableCacheKey_ = detail::flashExecutableCacheKey(*model_, device, contextMarker_, compileConfig_);
+  } catch (const std::exception&) { executableCacheKey_.clear(); }
 #endif
   for (const auto& weight : bindings_)
     weights_.emplace(weight.name, flashDeviceTensor(context_, ov::element::bf16, weight.shape));
-  for (const auto& name : finiteFlags)
-    flags_.emplace(name, ov::Tensor(ov::element::f16, {}));
-  // Build each output checker once. Its compiled request is independently
-  // suspended/resumed with this stage; only its GPU workspace is discarded.
+  for (const auto& name : finiteFlags) flags_.emplace(name, ov::Tensor(ov::element::f16, {}));
   if (outputCheck_ == FlashOutputCheck::bf16) {
     for (const auto& [name, contract] : outputs_) {
       if (outputChecks_.count(contract.second)) continue;
-      auto check = std::make_unique<FlashGpuStage>(
+      outputChecks_.emplace(contract.second, std::make_unique<FlashGpuStage>(
           core_, context_, makeFlashBf16OutputCheck(contract.second),
           std::vector<FlashStageWeight>{}, FlashPrecision::pluginDefault,
-          std::string{}, std::vector<std::string>{"finite"});
-      outputChecks_.emplace(contract.second, std::move(check));
+          std::string{}, std::vector<std::string>{"finite"}));
     }
   }
-  // Authenticated weighted stages become ready only after bind(); finite-check
-  // and other weight-free stages are valid immediately after construction.
   ready_ = bindings_.empty();
   ensureCompiled();
 }
@@ -456,8 +430,6 @@ FlashGpuStage::FlashGpuStage(ov::Core& core, ov::RemoteContext context,
 void FlashGpuStage::ensureCompiled() {
   if (compiled_) return;
   const auto device = context_.get_device_name();
-  const auto requestedPrecision = precision_ == FlashPrecision::rawBf16Transport
-      ? ov::element::f16 : ov::element::dynamic;
 #if OTC_FLASH_EXECUTABLE_CACHE
   // Prefer this stage's own export. The process cache is only a sharing
   // opportunity; its LRU may have evicted an entry still needed by a stage.
@@ -474,7 +446,8 @@ void FlashGpuStage::ensureCompiled() {
                       ov::hint::ExecutionMode::ACCURACY &&
                   (precision_ == FlashPrecision::pluginDefault ||
                    compiled_.get_property("INFERENCE_PRECISION_HINT").as<ov::element::Type>() ==
-                       requestedPrecision), "compiled stream/precision policy differs");
+                       compileConfig_.at("INFERENCE_PRECISION_HINT").as<ov::element::Type>()),
+              "compiled stream/precision policy differs");
       validateFlashPorts(compiled_.inputs(), inputs_, true);
       validateFlashPorts(compiled_.outputs(), outputs_, true);
     };
@@ -518,12 +491,11 @@ void FlashGpuStage::ensureCompiled() {
       }
     }
 #endif
-    request_ = compiled_.create_infer_request();
-    for (const auto& weight : bindings_) {
-      request_.set_tensor(weight.name, weights_.at(weight.name));
-    }
+    requests_[0] = compiled_.create_infer_request();
+    for (const auto& weight : bindings_)
+      requests_[0].set_tensor(weight.name, weights_.at(weight.name));
     for (const auto& [name, tensor] : flags_)
-      request_.set_tensor(name, tensor);
+      requests_[0].set_tensor(name, tensor);
     for (auto& [shape, check] : outputChecks_) check->ensureCompiled();
   } catch (...) {
 #if OTC_FLASH_EXECUTABLE_CACHE
@@ -533,15 +505,19 @@ void FlashGpuStage::ensureCompiled() {
     }
 #endif
     ready_ = false;
-    request_ = ov::InferRequest{};
-    compiled_ = ov::CompiledModel{};
-    for (auto& [shape, check] : outputChecks_) check->suspend();
+    suspend();
     throw;
   }
 }
 
 void FlashGpuStage::suspend() noexcept {
-  request_ = ov::InferRequest{};
+  for (std::size_t i = 0U; i < 2U; ++i) {
+    if (asyncActive_[i] && requests_[i]) {
+      try { requests_[i].wait(); } catch (...) {}
+    }
+    asyncActive_[i] = false;
+    requests_[i] = ov::InferRequest{};
+  }
   compiled_ = ov::CompiledModel{};
   std::vector<std::uint16_t>().swap(readback_);
   for (auto& [shape, check] : outputChecks_) check->suspend();
@@ -576,14 +552,17 @@ void* FlashGpuStage::validateTensor(
   const auto params = remote.get_params();
   require(marker(params, "OCL_CONTEXT") == contextMarker_, "remote context differs");
   const auto storage = params.find(ov::intel_gpu::shared_mem_type.name());
-  require(storage != params.end() &&
-              (storage->second.as<ov::intel_gpu::SharedMemType>() == ov::intel_gpu::SharedMemType::USM_DEVICE_BUFFER ||
-               storage->second.as<ov::intel_gpu::SharedMemType>() == ov::intel_gpu::SharedMemType::USM_HOST_BUFFER),
+  require(storage != params.end(), "USM storage required");
+  const auto memType = storage->second.as<ov::intel_gpu::SharedMemType>();
+  const bool allowUserAlias = precision_ == FlashPrecision::rawBf16Transport;
+  require(memType == ov::intel_gpu::SharedMemType::USM_DEVICE_BUFFER ||
+              memType == ov::intel_gpu::SharedMemType::USM_HOST_BUFFER ||
+              (allowUserAlias && memType == ov::intel_gpu::SharedMemType::USM_USER_BUFFER),
           "USM storage required");
   return marker(params, "MEM_HANDLE");
 }
 
-void FlashGpuStage::run(const FlashTensors& inputs, const FlashTensors& outputs) {
+void FlashGpuStage::validateFeed(const FlashTensors& inputs, const FlashTensors& outputs) const {
   require(ready_, "no completely bound layer");
   require(inputs.size() == inputs_.size() - weights_.size() &&
               outputs.size() == outputs_.size() - flags_.size(), "feed/output count differs");
@@ -600,20 +579,27 @@ void FlashGpuStage::run(const FlashTensors& inputs, const FlashTensors& outputs)
     require(!inputHandles.count(handle) && outputHandles.insert(handle).second,
             "output aliases an input or another output root");
   }
-  // All caller-owned shape, extent, context, and alias checks happen before
-  // any lazy compile can allocate a new graph workspace.
+}
+
+ov::InferRequest& FlashGpuStage::startRequest(
+    std::size_t slot, const FlashTensors& inputs, const FlashTensors& outputs) {
+  validateFeed(inputs, outputs);
   ensureCompiled();
-  // start_async/wait avoids eager readback; the selected validator below owns
-  // any explicit host copy. Compute and causal roots use the admitted context.
-  // Every successful or failed call is synchronous from the controller's view.
   try {
-    // A flag must be freshly written by this request, never accepted from a
-    // previous successful call if execution fails to publish its scalar.
     for (auto& [name, tensor] : flags_) tensor.data<ov::float16>()[0] = ov::float16(0.0f);
-    for (const auto& [name, tensor] : inputs) request_.set_tensor(name, tensor);
-    for (const auto& [name, tensor] : outputs) request_.set_tensor(name, tensor);
-    request_.start_async();
-    request_.wait();
+    if (!requests_[slot]) requests_[slot] = compiled_.create_infer_request();
+    for (const auto& [name, tensor] : inputs) requests_[slot].set_tensor(name, tensor);
+    for (const auto& [name, tensor] : outputs) requests_[slot].set_tensor(name, tensor);
+    requests_[slot].start_async();
+    return requests_[slot];
+  } catch (...) { invalidate(); throw; }
+}
+
+void FlashGpuStage::run(const FlashTensors& inputs, const FlashTensors& outputs) {
+  require(!asyncActive_[0] && !asyncActive_[1], "async request is active");
+  auto& request = startRequest(0U, inputs, outputs);
+  try {
+    request.wait();
     if (!outputChecks_.empty())
       for (const auto& [name, tensor] : outputs)
         outputChecks_.at(tensor.get_shape())->run({{"data", tensor}}, {});
@@ -622,8 +608,6 @@ void FlashGpuStage::run(const FlashTensors& inputs, const FlashTensors& outputs)
         const auto params = tensor.as<ov::RemoteTensor>().get_params();
         if (params.at("SHARED_MEM_TYPE").as<ov::intel_gpu::SharedMemType>() ==
             ov::intel_gpu::SharedMemType::USM_HOST_BUFFER) {
-          // wait() above completed all GPU writes. Host USM is already CPU-
-          // accessible; copying these large causal roots again adds no safety.
           validateFlashBf16Output(
               static_cast<const std::uint16_t*>(marker(params, "MEM_HANDLE")), tensor.get_size());
           continue;
@@ -637,10 +621,22 @@ void FlashGpuStage::run(const FlashTensors& inputs, const FlashTensors& outputs)
     for (const auto& [name, tensor] : flags_)
       require(static_cast<float>(tensor.data<const ov::float16>()[0]) == 1.0f,
               "non-finite output reported by " + name);
-  } catch (...) {
-    invalidate();
-    throw;
-  }
+  } catch (...) { invalidate(); throw; }
+}
+
+void FlashGpuStage::startAsync(std::size_t slot, const FlashTensors& inputs,
+                               const FlashTensors& outputs) {
+  require(slot < 2U && !asyncActive_[slot] && weights_.empty() && flags_.empty() &&
+              outputChecks_.empty() && outputCheck_ == FlashOutputCheck::none,
+          "invalid async slot or unsupported async stage");
+  (void)startRequest(slot, inputs, outputs);
+  asyncActive_[slot] = true;
+}
+
+void FlashGpuStage::waitAsync(std::size_t slot) {
+  require(slot < 2U && asyncActive_[slot], "async slot is not active");
+  asyncActive_[slot] = false;
+  try { requests_[slot].wait(); } catch (...) { invalidate(); throw; }
 }
 
 } // namespace otc::upscale

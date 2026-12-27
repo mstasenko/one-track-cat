@@ -67,6 +67,14 @@ std::shared_ptr<ov::op::v0::Result> makeFiniteResult(const ov::ParameterVector& 
   return result;
 }
 
+std::shared_ptr<ov::op::v0::Parameter> makeBf16Parameter(const std::string& name,
+                                                         const ov::Shape& shape) {
+  auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::bf16, shape);
+  param->set_friendly_name(name);
+  param->output(0).get_tensor().set_names({name});
+  return param;
+}
+
 std::shared_ptr<ov::Model> makeFiniteCheckModel(ov::ParameterVector parameters) {
   auto result = makeFiniteResult(parameters);
   return std::make_shared<ov::Model>(ov::ResultVector{std::move(result)},
@@ -224,20 +232,24 @@ std::shared_ptr<ov::Model> makeFlashBf16OutputCheck(const ov::Model& dataModel) 
       throw std::invalid_argument("FlashVSR+ finite check requires canonical static BF16 Results");
     const auto shape = output.get_shape();
     validateFiniteShape(shape);
-    auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::bf16, shape);
-    parameter->set_friendly_name(output.get_any_name());
-    parameter->output(0).get_tensor().set_names(output.get_names());
-    parameters.push_back(std::move(parameter));
+    parameters.push_back(makeBf16Parameter(output.get_any_name(), shape));
   }
   return makeFiniteCheckModel(std::move(parameters));
 }
 
 std::shared_ptr<ov::Model> makeFlashBf16OutputCheck(const ov::Shape& shape) {
   validateFiniteShape(shape);
-  auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::bf16, shape);
-  data->set_friendly_name("data");
-  data->output(0).get_tensor().set_names({"data"});
-  return makeFiniteCheckModel(ov::ParameterVector{std::move(data)});
+  return makeFiniteCheckModel(ov::ParameterVector{makeBf16Parameter("data", shape)});
+}
+
+std::shared_ptr<ov::Model> makeFlashBf16BatchOutputCheck(const ov::Shape& shape, std::size_t count) {
+  validateFiniteShape(shape);
+  if (count == 0U) throw std::invalid_argument("FlashVSR+ batch finite check requires count > 0");
+  ov::ParameterVector parameters;
+  parameters.reserve(count);
+  for (std::size_t i = 0U; i < count; ++i)
+    parameters.push_back(makeBf16Parameter("d" + std::to_string(i), shape));
+  return makeFiniteCheckModel(std::move(parameters));
 }
 
 } // namespace otc::upscale

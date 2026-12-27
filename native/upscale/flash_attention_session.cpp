@@ -7,7 +7,6 @@
 #include "verified_kernel_files.hpp"
 
 #include <openvino/runtime/intel_gpu/remote_properties.hpp>
-#include <openvino/opsets/opset13.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -17,41 +16,9 @@ namespace otc::upscale {
 namespace {
 
 constexpr std::size_t kHeads = 12U, kWindow = 128U, kChannels = 1536U;
-constexpr std::size_t kQueries = 16U, kSlab = 32U;
+constexpr std::size_t kQueries = 16U, kSlab = 32U, kFiniteBatch = 16U;
 const ov::Shape kQueryShape{kHeads, kQueries, kWindow, kWindow};
 const ov::Shape kKvSlab{kSlab, kWindow, kHeads, kWindow};
-
-// Arrange raw BF16 words for the capability-selected scalar subgroup path,
-// once per layer.
-// The attention ports retain their canonical shape; their payload is opaque.
-std::shared_ptr<ov::Model> makePackedKv(std::size_t capacity) {
-  using namespace ov::opset13;
-  const ov::Shape shape{capacity, kWindow, kHeads, kWindow};
-  ov::ParameterVector inputs;
-  ov::OutputVector outputs;
-  for (bool isK : {true, false}) {
-    const std::string name = isK ? "K" : "V";
-    auto input = std::make_shared<Parameter>(ov::element::f16, shape);
-    input->output(0).get_tensor().set_names({name});
-    inputs.push_back(input);
-    const std::vector<std::int64_t> split = isK
-        ? std::vector<std::int64_t>{static_cast<std::int64_t>(capacity), 16, 8, 12, 8, 8, 2}
-        : std::vector<std::int64_t>{static_cast<std::int64_t>(capacity), 8, 8, 2, 12, 16, 8};
-    const std::vector<std::int64_t> order = isK
-        ? std::vector<std::int64_t>{3, 0, 1, 4, 5, 2, 6}
-        : std::vector<std::int64_t>{4, 0, 1, 5, 2, 6, 3};
-    auto divided = std::make_shared<Reshape>(input,
-        Constant::create(ov::element::i64, {split.size()}, split), false);
-    auto transposed = std::make_shared<Transpose>(divided,
-        Constant::create(ov::element::i64, {order.size()}, order));
-    auto packed = std::make_shared<Reshape>(transposed,
-        Constant::create(ov::element::i64, {shape.size()}, shape), false);
-    auto result = std::make_shared<Result>(packed);
-    result->output(0).get_tensor().set_names({name + "packed"});
-    outputs.push_back(result);
-  }
-  return std::make_shared<ov::Model>(outputs, inputs, "flash_pack_kv");
-}
 
 void require(bool value, const char* message) {
   if (!value) throw std::runtime_error(std::string("FlashVSR+ attention: ") + message);
@@ -128,10 +95,10 @@ class FlashAttentionSession::Impl final {
         context_(std::move(context)),
         packedKv_(flashUsesPackedKv(core, context_)),
         kernels_(VerifiedKernelFiles::open(assets, {flashSplitKeyConfig(packedKv_),
-            {VerifiedKernelSourceSpec{kFlashSplitKeySource, 2U}, {}}, 1U})),
+            {VerifiedKernelSourceSpec{kFlashSplitKeySource, packedKv_ ? 3U : 2U}, {}}, 1U})),
         attention_(core, context_, makeFlashSplitKeyAttentionModel(capacity_, packedKv_), {},
                    FlashPrecision::rawBf16Transport, kernels_.configPath()),
-        finite_(core, context_, makeFlashBf16OutputCheck(kQueryShape), {},
+        finite_(core, context_, makeFlashBf16BatchOutputCheck(kQueryShape, kFiniteBatch), {},
                 FlashPrecision::pluginDefault, {}, {"finite"}) {
     const ov::Shape kvShape{capacity_, kWindow, kHeads, kWindow};
     k_ = flashDeviceTensor(context_, ov::element::f16, kvShape);
@@ -139,20 +106,36 @@ class FlashAttentionSession::Impl final {
     if (packedKv_) {
       // The scalar subgroup path uses packed K/V; the canonical path retains
       // its native 2D-load layout.
-      packing_ = std::make_unique<FlashGpuStage>(core, context_, makePackedKv(capacity_),
-          std::vector<FlashStageWeight>{}, FlashPrecision::rawBf16Transport);
+      packing_ = std::make_unique<FlashGpuStage>(core, context_, makeFlashPackedKvModel(capacity_),
+          std::vector<FlashStageWeight>{}, FlashPrecision::rawBf16Transport, kernels_.configPath());
       packedK_ = flashDeviceTensor(context_, ov::element::f16, kvShape);
       packedV_ = flashDeviceTensor(context_, ov::element::f16, kvShape);
+      packLive_ = flashDeviceTensor(context_, ov::element::i32, {1U, 1U, 1U, 1U});
     }
-    q_ = flashDeviceTensor(context_, ov::element::f16, kQueryShape);
-    result_ = flashDeviceTensor(context_, ov::element::f16, kQueryShape);
-    ids_ = flashDeviceTensor(context_, ov::element::i32, {kHeads, kQueries, 1U, capacity_});
+    for (std::size_t i = 0U; i < 2U; ++i) {
+      resultBuf_[i] = flashDeviceTensor(context_, ov::element::bf16, kQueryShape);
+      resultBufF16_[i] = rawView(context_, resultBuf_[i], ov::element::f16);
+      ids_[i] = flashDeviceTensor(context_, ov::element::i32, {kHeads, kQueries, 1U, capacity_});
+    }
     kSlab_ = flashDeviceTensor(context_, ov::element::bf16, kKvSlab);
     vSlab_ = flashDeviceTensor(context_, ov::element::bf16, kKvSlab);
+    kSlabF16_ = rawView(context_, kSlab_, ov::element::f16);
+    vSlabF16_ = rawView(context_, vSlab_, ov::element::f16);
     const auto slots = ((windows_ + kSlab - 1U) / kSlab) * 2U;
     queries_.reserve(slots);
-    for (std::size_t i = 0U; i < slots; ++i)
+    queriesF16_.reserve(slots);
+    for (std::size_t i = 0U; i < slots; ++i) {
       queries_.push_back(flashDeviceTensor(context_, ov::element::bf16, kQueryShape));
+      queriesF16_.push_back(rawView(context_, queries_.back(), ov::element::f16));
+    }
+  }
+
+  ~Impl() noexcept {
+    // Release stage InferRequests before owning USM_DEVICE_BUFFER tensors drop
+    // so non-owning USM_USER_BUFFER views never outlive their backing memory.
+    if (packing_) packing_->suspend();
+    finite_.suspend();
+    attention_.suspend();
   }
 
   void beginLayer(const std::uint16_t* k, const std::uint16_t* v,
@@ -197,9 +180,7 @@ class FlashAttentionSession::Impl final {
     require(begun_ && !failed_ && !consumed_ && count > 0U && pending_ == count && start == nextPre_,
             "PRE completion differs from its pending slab");
     try {
-      auto kView = rawView(context_, kSlab_, ov::element::f16);
-      auto vView = rawView(context_, vSlab_, ov::element::f16);
-      auto srcK = windowRoi(kView, 0U, count), srcV = windowRoi(vView, 0U, count);
+      auto srcK = windowRoi(kSlabF16_, 0U, count), srcV = windowRoi(vSlabF16_, 0U, count);
       auto dstK = windowRoi(k_, prefix_ + start, count), dstV = windowRoi(v_, prefix_ + start, count);
       srcK.copy_to(dstK);
       srcV.copy_to(dstV);
@@ -235,7 +216,7 @@ class FlashAttentionSession::Impl final {
             "mask shape or boolean storage differs");
     // Scan only live keys; the packer adds the fixed device ABI's -1 padding.
     std::vector<std::uint8_t> selected(kHeads * kQueries * keys);
-    runBatches([&](std::size_t start, std::size_t count) -> const ov::Tensor& {
+    runBatches([&](std::size_t start, std::size_t count, std::size_t pipe) -> const ov::Tensor& {
       std::fill(selected.begin(), selected.end(), 0U);
       for (std::size_t h = 0U; h < kHeads; ++h) {
         for (std::size_t q = 0U; q < count; ++q)
@@ -246,9 +227,7 @@ class FlashAttentionSession::Impl final {
           selected[(h * kQueries + q) * keys] = 1U;
       }
       packedIds_ = packFlashOrderedIds(selected, kHeads, kQueries, keys, capacity_);
-      auto ids = ids_.as<ov::RemoteTensor>();
-      ids.copy_from(ov::Tensor(ov::element::i32, ids_.get_shape(), packedIds_.data()));
-      return ids_;
+      return uploadPackedIds(pipe);
     }, progress);
   }
 
@@ -264,12 +243,10 @@ class FlashAttentionSession::Impl final {
     const auto slabElements = kHeads * kQueries * capacity_;
     if (packedIds_.size() != slabElements) packedIds_.resize(slabElements);
     const std::vector<ov::Tensor>* cached = lookupOrBuildDirectTables(plan);
-    runBatches([&](std::size_t start, std::size_t count) -> const ov::Tensor& {
+    runBatches([&](std::size_t start, std::size_t count, std::size_t pipe) -> const ov::Tensor& {
       if (cached) return cached->at(start / kQueries);
       fillFlashDirectOrderedIds(plan, start, count, kQueries, capacity_, packedIds_.data());
-      auto ids = ids_.as<ov::RemoteTensor>();
-      ids.copy_from(ov::Tensor(ov::element::i32, ids_.get_shape(), packedIds_.data()));
-      return ids_;
+      return uploadPackedIds(pipe);
     }, progress);
   }
 
@@ -312,8 +289,8 @@ class FlashAttentionSession::Impl final {
       for (std::size_t start = 0U; start < windows_; start += kQueries) {
         const auto count = std::min(kQueries, windows_ - start);
         fillFlashDirectOrderedIds(plan, start, count, kQueries, capacity_, packedIds_.data());
-        auto device = flashDeviceTensor(context_, ov::element::i32, ids_.get_shape());
-        ov::Tensor(ov::element::i32, ids_.get_shape(), packedIds_.data()).copy_to(device);
+        auto device = flashDeviceTensor(context_, ov::element::i32, ids_[0].get_shape());
+        ov::Tensor(ov::element::i32, ids_[0].get_shape(), packedIds_.data()).copy_to(device);
         table.push_back(std::move(device));
       }
       if (directTables_.size() >= 2U) directTables_.erase(directTables_.begin());
@@ -326,26 +303,69 @@ class FlashAttentionSession::Impl final {
     }
   }
 
+  const ov::Tensor& uploadPackedIds(std::size_t pipe) {
+    auto ids = ids_[pipe].as<ov::RemoteTensor>();
+    ids.copy_from(ov::Tensor(ov::element::i32, ids_[pipe].get_shape(), packedIds_.data()));
+    return ids_[pipe];
+  }
+
   template <class BatchIds>
   void runBatches(BatchIds&& batchIds,
                   const std::function<void(std::size_t, std::size_t)>& progress) {
     try {
-      if (packing_)
-        packing_->run({{"K", k_}, {"V", v_}}, {{"Kpacked", packedK_}, {"Vpacked", packedV_}});
+      if (packing_) {
+        const auto liveCount = static_cast<std::int32_t>(prefix_ + windows_);
+        auto liveDev = packLive_.as<ov::RemoteTensor>();
+        liveDev.copy_from(ov::Tensor(ov::element::i32, packLive_.get_shape(), &liveCount));
+        packing_->run({{"K", k_}, {"V", v_}, {"live", packLive_}},
+                      {{"Kpacked", packedK_}, {"Vpacked", packedV_}});
+      }
       const auto batches = (windows_ + kQueries - 1U) / kQueries;
       if (progress) progress(0U, batches);
-      for (std::size_t start = 0U; start < windows_; start += kQueries) {
-        const auto count = std::min(kQueries, windows_ - start);
-        const auto& ids = batchIds(start, count);
-        auto qView = rawView(context_, queries_.at(start / kQueries), ov::element::f16);
-        qView.copy_to(q_);
-        attention_.run({{"Q", q_}, {"K", packedKv_ ? packedK_ : k_},
-                        {"V", packedKv_ ? packedV_ : v_}, {"blocks", ids}}, {{"attention", result_}});
-        auto resultView = rawView(context_, result_, ov::element::bf16);
-        auto& destination = queries_.at(start / kQueries);
-        resultView.copy_to(destination);
-        finite_.run({{"data", destination}}, {});
-        if (progress) progress(start / kQueries + 1U, batches);
+      const auto& kSource = packedKv_ ? packedK_ : k_;
+      const auto& vSource = packedKv_ ? packedV_ : v_;
+      std::size_t pendingBatch[2] = {0U, 0U};
+      bool inFlight[2] = {false, false};
+      const auto finishSlot = [&](std::size_t pipe) {
+        if (!inFlight[pipe]) return;
+        inFlight[pipe] = false;
+        attention_.waitAsync(pipe);
+        const std::size_t done = pendingBatch[pipe];
+        std::swap(queries_.at(done), resultBuf_[pipe]);
+        std::swap(queriesF16_.at(done), resultBufF16_[pipe]);
+        if (progress) progress(done + 1U, batches);
+      };
+      try {
+        for (std::size_t b = 0U; b < batches; ++b) {
+          const std::size_t pipe = b & 1U;
+          finishSlot(pipe);
+          const std::size_t start = b * kQueries;
+          const std::size_t count = std::min(kQueries, windows_ - start);
+          const auto& ids = batchIds(start, count, pipe);
+          attention_.startAsync(pipe,
+              {{"Q", queriesF16_.at(b)}, {"K", kSource}, {"V", vSource}, {"blocks", ids}},
+              {{"attention", resultBufF16_[pipe]}});
+          pendingBatch[pipe] = b;
+          inFlight[pipe] = true;
+        }
+        for (std::size_t k = 0U; k < 2U; ++k) finishSlot((batches + k) & 1U);
+      } catch (...) {
+        for (std::size_t p = 0U; p < 2U; ++p) {
+          if (!inFlight[p]) continue;
+          try {
+            attention_.waitAsync(p);
+          } catch (...) {
+          }
+        }
+        throw;
+      }
+      for (std::size_t base = 0U; base < batches; base += kFiniteBatch) {
+        FlashTensors checkInputs;
+        for (std::size_t i = 0U; i < kFiniteBatch; ++i) {
+          const auto idx = std::min(base + i, batches - 1U);
+          checkInputs.emplace("d" + std::to_string(i), queries_.at(idx));
+        }
+        finite_.run(checkInputs, {});
       }
       consumed_ = true;
     } catch (...) {
@@ -358,11 +378,15 @@ class FlashAttentionSession::Impl final {
   std::size_t spatial_, windows_, capacity_;
   ov::RemoteContext context_;
   bool packedKv_;
+  // Owning USM_DEVICE_BUFFER tensors must outlive their non-owning F16 views
+  // and the GPU stage InferRequests that bind those views.
+  ov::Tensor k_, v_, packedK_, packedV_, packLive_, resultBuf_[2], ids_[2], kSlab_, vSlab_;
+  std::vector<ov::Tensor> queries_;
+  ov::Tensor resultBufF16_[2], kSlabF16_, vSlabF16_;
+  std::vector<ov::Tensor> queriesF16_;
   VerifiedKernelFiles kernels_;
   FlashGpuStage attention_, finite_;
   std::unique_ptr<FlashGpuStage> packing_;
-  ov::Tensor k_, v_, packedK_, packedV_, q_, result_, ids_, kSlab_, vSlab_;
-  std::vector<ov::Tensor> queries_;
   std::vector<std::int32_t> packedIds_;
   std::vector<std::pair<DirectTableKey, std::vector<ov::Tensor>>> directTables_;
   std::size_t prefix_ = 0U, nextPre_ = 0U, nextPost_ = 0U, pending_ = 0U;

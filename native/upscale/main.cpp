@@ -8,6 +8,7 @@
 #include "verified_kernel_files.hpp"
 #include "spatial_ranges.hpp"
 #include "interpolation_window.hpp"
+#include "frame_reader.hpp"
 #include "frame_writer.hpp"
 #include "frame_buffer_pool.hpp"
 
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <csignal>
@@ -50,7 +52,9 @@ constexpr double kSceneCutThreshold = 0.30;
 
 enum class Rotation90 { clockwise, counterClockwise };
 
-volatile std::sig_atomic_t stopRequested = 0;
+volatile std::sig_atomic_t signalStopRequested = 0;
+std::atomic<int> stopRequested{0};
+static_assert(std::atomic<int>::is_always_lock_free);
 
 struct Options final {
   std::filesystem::path models;
@@ -83,7 +87,10 @@ struct Options final {
       "--device AUTO|CPU|GPU.N [--source-frames N] [--output-frames N] [--spatial-range FIRST:STOP ...]");
 }
 
-void requestStop(int) noexcept { stopRequested = 1; }
+void requestStop(int) noexcept {
+  signalStopRequested = 1;
+  stopRequested.store(1, std::memory_order_relaxed);
+}
 
 void installSignalHandlers() {
   struct sigaction action {};
@@ -328,12 +335,10 @@ Options parseOptions(int argc, char** argv) {
       options.duration > kMaxDurationSeconds)
     usageError("--duration must be in (0,86400]");
 
-  const auto outputFrames = options.outputFrames.has_value()
-      ? *options.outputFrames
-      : outputFrameCount(options.duration, options.outputFps);
-  const auto sourceFrames = options.sourceFrames.has_value()
-      ? *options.sourceFrames
-      : outputFrameCount(options.duration, options.fps);
+  const auto outputFrames = options.outputFrames
+      ? *options.outputFrames : outputFrameCount(options.duration, options.outputFps);
+  const auto sourceFrames = options.sourceFrames
+      ? *options.sourceFrames : outputFrameCount(options.duration, options.fps);
   if (!options.spatialRanges.empty() && options.spatialRanges.back().second > sourceFrames)
     usageError("spatial range exceeds the source timeline");
   if (!options.interpolationRanges.empty() && options.interpolationRanges.back().second > sourceFrames)
@@ -379,7 +384,7 @@ bool readFrame(std::istream& stream, std::vector<std::uint8_t>& frame) {
   stream.read(reinterpret_cast<char*>(frame.data()),
               static_cast<std::streamsize>(frame.size()));
   const auto received = stream.gcount();
-  if (stopRequested != 0) return false;
+  if (stopRequested.load(std::memory_order_relaxed) != 0) return false;
   if (received == 0 && stream.eof()) return false;
   if (received != static_cast<std::streamsize>(frame.size()))
     throw std::runtime_error("input ended with a partial RGB24 frame");
@@ -397,14 +402,12 @@ bool cancelMarkerExists(const std::filesystem::path& path) {
 }
 
 bool cancellationRequested(const std::filesystem::path& path) {
-  return stopRequested != 0 || cancelMarkerExists(path);
+  return stopRequested.load(std::memory_order_relaxed) != 0 || cancelMarkerExists(path);
 }
 
 void checkCancellation(const std::filesystem::path& path) {
   if (!cancellationRequested(path)) return;
-  // Keep the existing cooperative signal/EOF teardown path authoritative for
-  // the process owner after a marker is observed.
-  stopRequested = 1;
+  stopRequested.store(1, std::memory_order_relaxed);
   throw std::runtime_error("AI worker cancelled");
 }
 
@@ -549,31 +552,37 @@ class RifeSession final {
     if (!request_) request_.emplace(compiled_->create_infer_request());
     const auto expectedBytes = checkedFrameBytes(first.width, first.height, "RIFE output");
     std::vector<std::uint8_t> leased;
-    bool outputBound = false;
+    struct LeasedGuard final {
+      std::shared_ptr<FrameBufferPool>& pool;
+      std::vector<std::uint8_t>& buffer;
+      ~LeasedGuard() noexcept {
+        if (!buffer.empty() && pool) pool->release(std::move(buffer));
+      }
+    } leasedGuard{outputPool_, leased};
     if (gpuFast_) {
       if (first.width != tensorWidth || first.height != tensorHeight)
         throw std::runtime_error("RIFE RGB input dimensions differ from the compiled model");
       const ov::Shape rgbShape{1U, static_cast<std::size_t>(first.height),
-                                static_cast<std::size_t>(first.width), 3U};
-      request_->set_input_tensor(0U, ov::Tensor(ov::element::u8, rgbShape, const_cast<std::uint8_t*>(first.pixels.data())));
-      request_->set_input_tensor(1U, ov::Tensor(ov::element::u8, rgbShape, const_cast<std::uint8_t*>(second.pixels.data())));
-      ov::Tensor step(ov::element::f32, {});
-      step.data<float>()[0] = timestep;
-      request_->set_input_tensor(2U, step);
+                               static_cast<std::size_t>(first.width), 3U};
+      if (!stepTensor_) stepTensor_ = ov::Tensor(ov::element::f32, {});
+      stepTensor_.data<float>()[0] = timestep;
+      const auto bindInputs = [&] {
+        request_->set_input_tensor(0U, ov::Tensor(ov::element::u8, rgbShape, const_cast<std::uint8_t*>(first.pixels.data())));
+        request_->set_input_tensor(1U, ov::Tensor(ov::element::u8, rgbShape, const_cast<std::uint8_t*>(second.pixels.data())));
+        request_->set_input_tensor(2U, stepTensor_);
+      };
+      bindInputs();
       if (bindOutputPool_) {
         if (!outputPool_ || outputPool_->bytes() != expectedBytes)
           outputPool_ = std::make_shared<FrameBufferPool>(expectedBytes, 4U);
         leased = outputPool_->acquire();
         try {
           request_->set_output_tensor(0U, ov::Tensor(ov::element::u8, rgbShape, leased.data()));
-          outputBound = true;
         } catch (const std::exception&) {
           bindOutputPool_ = false;
-          outputPool_->release(std::move(leased));
+          outputPool_->release(std::exchange(leased, {}));
           request_.emplace(compiled_->create_infer_request());
-          request_->set_input_tensor(0U, ov::Tensor(ov::element::u8, rgbShape, const_cast<std::uint8_t*>(first.pixels.data())));
-          request_->set_input_tensor(1U, ov::Tensor(ov::element::u8, rgbShape, const_cast<std::uint8_t*>(second.pixels.data())));
-          request_->set_input_tensor(2U, step);
+          bindInputs();
         }
       }
     } else {
@@ -586,31 +595,22 @@ class RifeSession final {
       std::fill(destination + 6U * plane, destination + 7U * plane, timestep);
       request_->set_input_tensor(0U, input);
     }
-    try {
-      request_->infer();
-    } catch (...) {
-      if (outputBound && outputPool_) outputPool_->release(std::move(leased));
-      throw;
-    }
+    request_->infer();
     const auto output = request_->get_output_tensor(0U);
     const auto outputShape = output.get_shape();
     if (gpuFast_) {
       const auto finite = request_->get_output_tensor(1U);
       if (finite.get_element_type() != ov::element::boolean ||
           finite.get_shape() != ov::Shape{1U, 3U, static_cast<std::size_t>(first.height)} ||
-          std::memchr(finite.data<const char>(), 0, finite.get_size()) != nullptr) {
-        if (outputBound && outputPool_) outputPool_->release(std::move(leased));
+          std::memchr(finite.data<const char>(), 0, finite.get_size()) != nullptr)
         throw std::runtime_error("RIFE output contains a non-finite value");
-      }
       if (output.get_element_type() != ov::element::u8 ||
           outputShape != ov::Shape{1U, static_cast<std::size_t>(first.height),
                                   static_cast<std::size_t>(first.width), 3U} ||
-          output.get_size() != expectedBytes) {
-        if (outputBound && outputPool_) outputPool_->release(std::move(leased));
+          output.get_size() != expectedBytes)
         throw std::runtime_error("RIFE byte output does not preserve RGB dimensions");
-      }
       const auto* bytes = output.data<const std::uint8_t>();
-      if (outputBound && outputPool_) {
+      if (!leased.empty() && outputPool_) {
         if (bytes != leased.data()) std::memcpy(leased.data(), bytes, expectedBytes);
         auto* frame = new upscale::RgbFrame{first.width, first.height, std::move(leased)};
         return std::shared_ptr<upscale::RgbFrame>(frame, [pool = outputPool_](upscale::RgbFrame* item) noexcept {
@@ -672,8 +672,7 @@ class RifeSession final {
         ov::hint::inference_precision(gpuFast_ ? ov::element::dynamic : ov::element::f32)};
     if (kernels_) properties.insert({"CONFIG_FILE", kernels_->configPath()});
     if (device_ != "CPU")
-      properties.insert(ov::intel_gpu::hint::queue_throttle(
-          ov::intel_gpu::hint::ThrottleLevel::LOW));
+      properties.insert(ov::intel_gpu::hint::queue_throttle(ov::intel_gpu::hint::ThrottleLevel::HIGH));
 #if OTC_FLASH_EXECUTABLE_CACHE
     if (!executableBlob_.empty()) {
       try {
@@ -692,6 +691,7 @@ class RifeSession final {
   ov::PartialShape inputShape_;
   bool gpuFast_ = false;
   bool bindOutputPool_ = true;
+  ov::Tensor stepTensor_;
   std::shared_ptr<FrameBufferPool> outputPool_;
   std::optional<VerifiedKernelFiles> kernels_;
   std::optional<ov::CompiledModel> compiled_;
@@ -997,6 +997,7 @@ class ProgressReporter final {
 
 int main(int argc, char** argv) {
   using namespace otc::upscale;
+  std::filesystem::path cancelFile;
   try {
     installSignalHandlers();
     if (argc == 3 && std::string_view(argv[1]) == "--verify-runtime") {
@@ -1012,17 +1013,15 @@ int main(int argc, char** argv) {
       std::cerr << "otc-upscale: error=unknown capability " << argv[2] << '\n';
       return 1;
     }
-    if (const auto result = runFlashPrepareCli(argc, argv, stopRequested,
-                                               std::cerr, std::cerr))
+    if (const auto result = runFlashPrepareCli(argc, argv, signalStopRequested, std::cerr, std::cerr))
       return *result;
     const auto options = parseOptions(argc, argv);
+    cancelFile = options.cancelFile;
     checkCancellation(options.cancelFile);
-    const auto outputFrames = options.outputFrames.has_value()
-        ? *options.outputFrames
-        : outputFrameCount(options.duration, options.outputFps);
-    const auto requiredSourceFrames = options.sourceFrames.has_value()
-        ? *options.sourceFrames
-        : outputFrameCount(options.duration, options.fps);
+    const auto outputFrames = options.outputFrames
+        ? *options.outputFrames : outputFrameCount(options.duration, options.outputFps);
+    const auto requiredSourceFrames = options.sourceFrames
+        ? *options.sourceFrames : outputFrameCount(options.duration, options.fps);
     auto clockOptions = options;
     clockOptions.fps = alignedInterpolationFps(options.fps, options.outputFps, options.duration);
     const bool needFlash = !options.spatialRanges.empty() || options.outputWidth > options.width ||
@@ -1036,7 +1035,7 @@ int main(int argc, char** argv) {
     const bool needRife = needsRife(options, requiredSourceFrames);
     const auto sourceBytes = checkedFrameBytes(options.width, options.height, "source dimensions");
     const bool poolInput = !needFlash && !needResize && sourceBytes <= 32U * 1024U * 1024U;
-    const auto pixelPool = poolInput ? std::make_shared<FrameBufferPool>(sourceBytes)
+    const auto pixelPool = poolInput ? std::make_shared<FrameBufferPool>(sourceBytes, 4U)
                                      : std::shared_ptr<FrameBufferPool>{};
 
     std::ios::sync_with_stdio(false);
@@ -1067,7 +1066,8 @@ int main(int argc, char** argv) {
           options.cancelFile);
     }
 
-    std::unique_ptr<InputReader> input;
+    InputReader input{options, static_cast<std::size_t>(requiredSourceFrames), 0U, {}};
+    input.pixelPool = pixelPool;
     std::unique_ptr<SpatialRangeReader> spatial;
     if (needFlash) {
       const auto flashGeometry = *resolveFlashGeometry(options);
@@ -1119,9 +1119,7 @@ int main(int argc, char** argv) {
         }
         return resizeRgb(std::move(frame), outWidth, outHeight);
       };
-      input = std::make_unique<InputReader>(InputReader{
-          options, static_cast<std::size_t>(requiredSourceFrames), 0U, {}});
-      auto reader = [inputPtr = input.get()] { return inputPtr->next(true); };
+      auto reader = [&input] { return input.next(true); };
       auto beforeGpu = [&, flashDevice]() {
         checkCancellation(options.cancelFile);
         if (rife) rife->suspend();
@@ -1161,21 +1159,22 @@ int main(int argc, char** argv) {
               return frame;
             };
           }, formatBypass);
-    } else {
-      input = std::make_unique<InputReader>(InputReader{
-          options, static_cast<std::size_t>(requiredSourceFrames), 0U, {}});
     }
 
-    input->pixelPool = pixelPool;
+    auto asyncInput = needFlash ? nullptr : std::make_unique<FrameReader>(
+        [&input] { return input.next(); },
+        [&] { return cancellationRequested(options.cancelFile); });
+    auto retainer = pixelPool
+        ? InterpolationWindow::Retainer{[pixelPool](SourceFrame&& source) {
+            return retainSourceFrame(std::move(source), pixelPool);
+          }}
+        : InterpolationWindow::Retainer{};
     InterpolationWindow window{
         clockOptions.fps,
-        [&, needFlash](const SourceFrame*) { return needFlash ? spatial->next() : input->next(); },
-        {}, {}, false, options.outputFps,
-        pixelPool ? InterpolationWindow::Retainer{
-                        [pixelPool](SourceFrame&& source) {
-                          return retainSourceFrame(std::move(source), pixelPool);
-                        }}
-                  : InterpolationWindow::Retainer{}};
+        [&, needFlash](const SourceFrame*) {
+          return needFlash ? spatial->next() : asyncInput->next();
+        },
+        {}, {}, false, options.outputFps, std::move(retainer)};
     if (!window.initialize()) {
       if (cancellationRequested(options.cancelFile)) return 0;
       throw std::runtime_error("source ended before the requested duration");
@@ -1244,28 +1243,24 @@ int main(int argc, char** argv) {
     writer.finish();
     std::cout.flush();
     if (!std::cout) throw std::runtime_error("output pipe closed");
-    // The output clock may be slower than the source clock.  Consume the
-    // remainder of the bounded source timeline before checking truncation;
-    // this does not rewind Flash state and keeps drain/partial-frame behavior
-    // identical for enhanced and passthrough paths.
+    // Consume remaining bounded source frames before checking truncation.
     if (needFlash) {
-      while (input->readCount < requiredSourceFrames &&
-             !cancellationRequested(options.cancelFile)) {
+      while (input.readCount < requiredSourceFrames && !cancellationRequested(options.cancelFile))
         if (!spatial->next()) break;
-      }
     } else {
-      while (input->readCount < requiredSourceFrames &&
-             !cancellationRequested(options.cancelFile)) {
-        if (!input->next()) break;
-      }
+      while (!cancellationRequested(options.cancelFile) && asyncInput->next()) {}
+      if (cancellationRequested(options.cancelFile)) asyncInput->cancel();
+      asyncInput->join();
     }
     if (cancellationRequested(options.cancelFile)) return 0;
-    if (input->readCount < requiredSourceFrames)
+    if (input.readCount < requiredSourceFrames)
       throw std::runtime_error("source ended before the requested duration");
-    input->drain();
+    input.drain();
     return 0;
   } catch (const std::exception& error) {
-    if (stopRequested != 0) return 0;
+    std::error_code ec;
+    if (stopRequested.load(std::memory_order_relaxed) != 0 ||
+        (!cancelFile.empty() && std::filesystem::exists(cancelFile, ec) && !ec)) return 0;
     std::cerr << "otc-upscale: error=" << error.what() << '\n';
     return 1;
   }
