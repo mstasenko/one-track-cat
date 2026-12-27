@@ -1,19 +1,22 @@
 import { abs, add, cos, mix, PI, profile, rotate, sin, smooth, tau, type Mesh } from './mesh'
 import { materials, paint } from './finishes'
-import { hatFrame, hatItem, softLimit } from './fit'
+import { hatFrame, hatItem } from './fit'
 import { palettes } from './palettes'
 import { cushion, dye, polyFan } from './tailoring'
 import type { ItemContext, ItemDrawers, Transform3, Vec2, Vec3, Vec4 } from './types'
 
-// Turned hats: a crown lathe from rows [v, y, radius] and a brim whose width follows the angle (front at a = 0).
+// Turned hats: a crown lathe from rows [v, y, radius, optional half-width] and a brim whose width follows the angle.
 // The brims sit over the cuff line and lift at the sides so the ears fit under them (`brim` fit).
 
 type Rows = readonly (readonly number[])[]
 
-function lathe(m: Mesh, xf: Transform3, rows: Rows, mat: Vec4, flow?: Vec4, around = 72, along = 16): (a: number, v: number, out?: number) => Vec3 {
+type RingTransform = (p: Vec3, height: number, depth: number) => Vec3
+
+function lathe(m: Mesh, xf: RingTransform, rows: Rows, mat: Vec4, flow?: Vec4, around = 72, along = 16): (a: number, v: number, out?: number) => Vec3 {
   const at = (a: number, v: number, out = 0): Vec3 => {
-    const [y = 0, r = 0] = profile(rows, v)
-    return xf([(r + out) * sin(a), y + 6 * cos(a) * v, 18 + (r + out) * 1.05 * cos(a)])
+    const [y = 0, r = 0, w = r] = profile(rows, v)
+    const depth = (r + out) * 1.05
+    return xf([(w + out) * sin(a), y + 6 * cos(a) * v, 18 + depth * cos(a)], y, depth)
   }
   // Straw uses the second coordinate as a lightness ramp along the weave.
   const rowsV = mat[3] === materials.straw ? 1 : 20
@@ -107,18 +110,17 @@ function beret(c: ItemContext, mat: Vec4, flow?: Vec4): (a: number, v: number, o
   const hat = hatFrame(c)
   const tip = rotate(0, 0, -0.14)
   const turn = smooth(0, 45, abs(c.q.yaw))
-  const slump: Transform3 = ([x, y, z]) => {
-    // Keep the slumped top, fading to a centred band that follows the shortening nape.
-    const w = smooth(227, 154, y)
-    const [tx, ty] = tip([x, y, z])
+  const slump: RingTransform = ([x, y, z], height, depth) => {
+    // Tip each whole ring about the top of the hat. On a turn, the brow comes forward and the nape shortens.
+    const w = smooth(231, 159, height)
+    const [tx, ty] = tip([x, y - 165, z])
     const u = mix(x, tx + 12, w)
-    const h = mix(y, ty + 4, w)
-    const depth = 5 + (z - 18) * (z < 18 ? 0.86 - 0.35 * turn : 0.86)
-    // The tucked ears narrow the space between them towards the band.
-    const side = softLimit(abs(u), 241 - 0.56 * h, -10)
-    return hat([Math.sign(u) * side, h, mix(depth, z, w)])
+    const h = mix(y, ty + 167, w)
+    const band = 5 + 0.21 * turn * depth + (0.86 - 0.1 * turn) * (z - 18)
+    return hat([u, h, mix(band, z, w)])
   }
-  return lathe(c.m, slump, [[0, 152, 4], [0.3, 154, 112], [0.62, 176, 146], [0.86, 222, 126], [1, 233, 106]], mat, flow, 80, 18)
+  const felt: Rows = [[0, 157, 4, 4], [0.3, 159, 112, 107], [0.62, 179, 143, 121], [0.86, 226, 124, 105], [1, 242, 108, 100]]
+  return lathe(c.m, slump, felt, mat, flow, 80, 18)
 }
 
 function quillBeret(c: ItemContext): void {
@@ -129,7 +131,7 @@ function quillBeret(c: ItemContext): void {
   // Bow the quill clear of the felt as it lags the head roll (2 sways per 10 s).
   const root = at(-0.55, 0.86, 4.5)
   const sway = 0.9 * q.roll + 4 * sin(tau * q.time * 0.2)
-  const shaft = (t: number): Vec3 => add(root, [-80 * t + sway * t * t, -144 * t + 30 * t * t, 46 * sin(PI * t)])
+  const shaft = (t: number): Vec3 => add(root, [-80 * t + sway * t * t, -144 * t + 30 * t * t, 64 * sin(PI * t)])
   m.tube(shaft, (t) => 3.4 * (1 - 0.6 * t), dye(bone, 'silk'), 20, 6)
   vane(m, shaft, 2.3, dye(bone, 'feather'), -1)
 }

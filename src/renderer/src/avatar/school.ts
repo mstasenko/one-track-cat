@@ -1,5 +1,4 @@
 import { abs, add, cos, mix, PI, profile, rotate, scale, sin, smooth, tau } from './mesh'
-import { brimAt } from './caps'
 import { charmSwing, neckCord } from './charms'
 import { materials, paint } from './finishes'
 import { hatFrame, hatItem, knotFrame } from './fit'
@@ -16,7 +15,7 @@ const brass = dye(agedBrass, 'brushed')
 
 // Bent-spine rows [v, x, y, width, depth, z]: the soft tip leans back over the crown.
 const apprentice: readonly (readonly number[])[] = [
-  [0, 0, 250, 108, 111, 21], [0.3, 0, 176, 80, 84, 16], [0.55, 4, 118, 52, 55, 4],
+  [0, 0, 241, 95, 106, 26], [0.3, 0, 176, 80, 84, 16], [0.55, 4, 118, 52, 55, 4],
   [0.75, 12, 78, 32, 34, -16], [0.9, 22, 60, 17, 18, -40], [1, 30, 58, 5, 5, -60]
 ]
 
@@ -55,7 +54,7 @@ export function softCone(c: ItemContext, rows: readonly (readonly number[])[], s
 }
 
 const chart: readonly (readonly number[])[] = [
-  [0, 0, 250, 108, 111, 21], [0.3, 0, 182, 82, 85, 16], [0.6, 3, 114, 50, 52, 6], [0.85, 8, 64, 22, 23, -8], [1, 12, 44, 4, 4, -14]
+  [0, 0, 241, 95, 106, 26], [0.3, 0, 182, 82, 85, 16], [0.6, 3, 114, 50, 52, 6], [0.85, 8, 64, 22, 23, -8], [1, 12, 44, 4, 4, -14]
 ]
 // Constellations as [angle, height] stations on the cone; thread lines join them, a bright point marks each star.
 const constellations: readonly (readonly Vec2[])[] = [
@@ -91,8 +90,8 @@ function starChartHat(c: ItemContext): void {
 
 // The night cap's spine bends to the viewer's left and hangs its tip beside the ear.
 const nightcap: readonly (readonly number[])[] = [
-  [0, 0, 252, 112, 116, 18], [0.25, -4, 172, 92, 96, 10], [0.45, -26, 118, 64, 66, 0],
-  [0.65, -70, 106, 40, 42, -10], [0.82, -110, 130, 24, 25, -16], [1, -132, 170, 8, 8, -20]
+  [0, 0, 241, 94, 109, 29], [0.25, -4, 172, 78, 96, 18], [0.45, -26, 118, 64, 66, 0],
+  [0.65, -70, 106, 40, 42, -10], [0.82, -99, 118, 24, 25, -16], [1, -109, 156, 8, 8, -20]
 ]
 
 function nightStudyCap(c: ItemContext): void {
@@ -103,8 +102,8 @@ function nightStudyCap(c: ItemContext): void {
   const knit = paint('knit', teal, { second: cream, kind: 'bars' })
   m.grid(72, 40, (u, v) => m.point(at(u * tau, v), [v * 40, u * 56], knit.mat, knit.flow), true)
   const fleece = dye(cream, 'fleece')
-  // The cuff's ring starts and ends at the back, where the head hides its seam.
-  m.tube((u) => at((u + 0.5) * tau, 0.03, 6), 8, fleece, 72, 8)
+  // Sink the fleece into the knit to clear the folded ears on a tilt. Hide its seam at the back.
+  m.tube((u) => at((u + 0.5) * tau, 0.03), 6, fleece, 72, 8)
   const tip = at(0, 1)
   m.oval(tip, [15, 15, 15], fleece, (p) => p, 10)
   for (let i = 0; i < 14; i += 1) {
@@ -119,7 +118,13 @@ function nightStudyCap(c: ItemContext): void {
 function brim(c: ItemContext, outer: number, wave: number, felt: Vec4, edge: Vec4, base: (a: number) => Vec3): (a: number) => Vec3 {
   const { m } = c
   const hat = hatFrame(c)
-  const outerAt = (a: number): Vec3 => brimAt(a, 1, 100, outer, wave, 10)
+  // Curl up over the ears, keeping the full sweep and droop of the felt in front of them.
+  const outerAt = (a: number): Vec3 => {
+    const front = cos(a)
+    const y = 224 + 40 * smooth(0, 0.86, front) + wave * sin(5 * a + 0.7)
+    const width = mix(112, outer, smooth(-0.14, 0.64, front))
+    return [width * sin(a), y, 32 + outer * 0.87 * front]
+  }
   const rim = (a: number): Vec3 => hat(outerAt(a))
   // Match the cone samples at the ears. Shape the droop before turning the hat with the head.
   m.grid(72, 10, (u, v) => {
@@ -132,7 +137,7 @@ function brim(c: ItemContext, outer: number, wave: number, felt: Vec4, edge: Vec
 }
 
 const hedge: readonly (readonly number[])[] = [
-  [0, 0, 250, 104, 108, 21], [0.4, -4, 188, 78, 81, 18], [0.75, -10, 150, 44, 46, 12], [1, -18, 128, 6, 6, 8]
+  [0, 0, 240, 98, 108, 21], [0.4, -4, 188, 78, 81, 18], [0.75, -10, 150, 44, 46, 12], [1, -18, 128, 6, 6, 8]
 ]
 
 function hedgeHat(c: ItemContext): void {
@@ -152,7 +157,7 @@ function hedgeHat(c: ItemContext): void {
 }
 
 const frost: readonly (readonly number[])[] = [
-  [0, 0, 250, 104, 108, 21], [0.35, 2, 170, 72, 75, 16], [0.7, 8, 100, 36, 38, 4], [1, 14, 60, 4, 4, -6]
+  [0, 0, 240, 98, 108, 21], [0.35, 2, 170, 72, 75, 16], [0.7, 8, 100, 36, 38, 4], [1, 14, 60, 4, 4, -6]
 ]
 
 function frostHat(c: ItemContext): void {

@@ -38,7 +38,7 @@ function bellHat({ m, q }: ItemContext, hat: Transform3): void {
   m.tube((u) => hat([76 * sin(tau * u), 250, 18 + 110 * cos(tau * u)]), 6, dye(brass, 'brushed'), 96, 6)
 }
 
-const cloudCone: Rows = [[0, 0, 250, 106, 110, 20], [0.4, 0, 176, 70, 72, 14], [0.75, 6, 120, 34, 35, 6], [1, 10, 98, 8, 8, 2]]
+const cloudCone: Rows = [[0, 0, 241, 95, 106, 26], [0.4, 0, 176, 70, 72, 14], [0.75, 6, 120, 34, 35, 6], [1, 10, 98, 8, 8, 2]]
 
 function cloudTipHat(c: ItemContext, hat: Transform3): void {
   const { m, q } = c

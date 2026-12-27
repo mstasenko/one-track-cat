@@ -66,6 +66,12 @@ function sculptTorsoAndArms(ctx: RigContext): [number, number][] {
   return palm ? [palm] : []
 }
 
+// These closed crowns sit as low as brimmed hats but keep their own ear tuck and motion.
+const lowCrowns = new Set<AvatarPose['hat']>([
+  'santa', 'school-apprentice-hat', 'school-star-chart-hat', 'school-night-study-cap',
+  'school-cloud-tip-hat', 'school-quill-beret', 'school-inkblot-beret'
+])
+
 interface SkinFrameState {
   dressed: boolean
   straps: boolean
@@ -75,8 +81,7 @@ interface SkinFrameState {
   waistTurn: number
   droopOpen: number
   sideTabby: boolean
-  /** A brimmed hat is worn: it presses the crown fur flat under its band. */
-  brim: boolean
+  pressCrown: boolean
   /** The eye part's lid line per column, lid(s, eyeT, lower) and its rest, filled for the side and region being sculpted:
    * it is the same on every row. */
   lid: Float64Array
@@ -89,9 +94,8 @@ function emitSkinPoint(
   point: Vec3, dir: Vec3, tint: Vec3, X: number, length: number, shade: number
 ): void {
   const { yaw, shoulderYaw, spin, fur, breast, hatOn } = ctx
-  // A brimmed crown sits low on the head, its band and brim root inside the upright crown fur, which stood through
-  // them; pressed to a third under the band, it eases back to full length by the temples and the brow.
-  if (st.brim) length *= mix(0.35, 1, smooth(244, 274, h))
+  // Fur pressed flat under the band eases back to full length by the temples and the brow.
+  if (st.pressCrown) length *= mix(0.35, 1, smooth(244, 274, h))
   // Both cached and animated patches reach this point in rest coordinates.
   // Sweep layered locks below the cheekbone, clear of the eyes and lips.
   const fringe = st.mane * smooth(0.61, 1.28, A) * smooth(2.7, 1.6, A) * bell((h - 438) / 96)
@@ -278,7 +282,7 @@ function sculptFaceSkin(ctx: RigContext, extra: [number, number][]): void {
     waistTurn: 21 - 17 * turn,
     droopOpen: 24 - 17 * q.open,
     sideTabby: Boolean(cat.side) && coat[0] > coat[2] * 1.5,
-    brim: avatarItemFit(q.hat) === 'brim',
+    pressCrown: avatarItemFit(q.hat) === 'brim' || lowCrowns.has(q.hat),
     lid: new Float64Array(skinSteps[1] + 1),
     restLid: new Float64Array(skinSteps[1] + 1)
   }
@@ -391,7 +395,11 @@ export function sculpt(m: Mesh, cat: CatProfile, pose: Partial<AvatarPose>): Mes
   const roll = q.roll * rad
   const turn = smooth(0, 45, abs(q.yaw))
   const spin = rotate(yaw, pitch, roll)
-  const move: Vec3 = [512 + q.follow * 1.45 + sin(yaw) * (35 + 57 * sin(yaw) ** 2), 392 - 33 * yawn - 14 * q.bounce - 6 * q.breath + 14 * wow - 8 * hype, 53 + 24 * hype + 32 * q.crane]
+  const move: Vec3 = [
+    512 + q.follow * 1.45 + sin(yaw) * (35 + 57 * sin(yaw) ** 2),
+    392 - 33 * yawn - 14 * q.bounce - 6 * q.breath + 14 * wow - 8 * hype,
+    53 + 24 * hype + 32 * q.crane
+  ]
   const zoom = 1 + 0.042 * q.crane + 0.055 * hype - 0.035 * wow
   // Keep the worker layout intact. Rotation uses xyz, leaving w for
   // signed loft (negative for skin), shagginess and sheen respectively.

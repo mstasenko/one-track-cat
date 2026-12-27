@@ -17,24 +17,29 @@ export const witch: readonly (readonly number[])[] = [
   [0.73, 12, 83, 26, 31, 29], [0.86, 43, 66, 15, 19, 32], [1, 97, 85, 0.1, 0.1, 34]
 ]
 export const wizard: readonly (readonly number[])[] = [
-  [0, 0, 247, 112, 111, 21], [0.14, -3, 221, 98, 98, 22], [0.26, 4, 200, 94, 93, 25],
+  [0, 0, 243, 96, 111, 21], [0.14, -3, 221, 91, 98, 22], [0.26, 4, 200, 88, 93, 25],
   [0.44, -10, 170, 76, 71, 25], [0.58, 0, 147, 56, 57, 34], [0.71, -3, 119, 38, 42, 40],
   [0.81, -22, 95, 27, 25, 48], [0.91, -57, 99, 15, 16, 55], [1, -89, 132, 0.5, 0.5, 70]
 ]
 const santa: readonly (readonly number[])[] = [
-  [0, 0, 254, 100, 108, 21], [0.3, -8, 175, 82, 86, 24], [0.53, 3, 130, 55, 53, 30],
+  [0, 0, 226.5, 84, 99, 19], [0.3, -8, 175, 71, 83, 24], [0.53, 3, 130, 55, 53, 30],
   [0.72, 43, 113, 35, 35, 53], [0.88, 82, 128, 24, 26, 87], [1, 97, 173, 6, 6, 114]
 ]
 const party: readonly (readonly number[])[] = [[0, 0, 255, 86, 94, 24], [1, -15, 79, 1, 1, 22]]
 
-// Rotate the sweep's cross section with the bent tip. Compress it at ear depth, except the small party cone, which
-// sits on top of the head between the ears.
-function lathe(path: readonly (readonly number[])[], a: number, v: number, puff = 0): Vec3 {
+// The Witch Hat's band covers its crown from v 0.04 to 0.205. A crooked brim's inner line drops 8 units to the front
+// and rises over the skull at the sides.
+const bandStart = 0.04
+const bandEnd = 0.205
+const seat = (a: number): number => 8 * cos(a) - 4 * sin(a) ** 2
+
+/** Set the fit between the ears with the profile's width. Keep the whole foot elliptical, easing in the lean and folds above the trim. */
+export function crown(path: readonly (readonly number[])[], a: number, v: number, puff = 0): Vec3 {
   const [x = 0, y = 0, w = 0, d = 0, z = 0] = profile(path, v)
   const p = profile(path, v - 0.001)
   const q = profile(path, v + 0.001)
-  const angle = Math.atan2(num(q, 0) - num(p, 0), num(p, 1) - num(q, 1)) * (path === wizard ? 0.34 + 0.66 * smooth(0.61, 0.8, v) : 1)
-  const side = path === party ? 1 : 1 - 0.30 * smooth(0.65, 0.99, abs(sin(a))) * smooth(0.54, 0.07, v)
+  const bend = path === party ? 1 : path === witch ? smooth(0.21, 0.5, v) : smooth(0.11, 0.29, v)
+  const angle = Math.atan2(num(q, 0) - num(p, 0), num(p, 1) - num(q, 1)) * bend * (path === wizard ? 0.34 + 0.66 * smooth(0.61, 0.8, v) : 1)
   let r = 1 + 0.049 * sin(a * 7 + v * 5) * sin(v * PI)
   if (path === wizard) {
     const fold = v + 0.04 * sin(3 * a + v * 8) + 0.038 * sin(a - 1.7)
@@ -44,39 +49,24 @@ function lathe(path: readonly (readonly number[])[], a: number, v: number, puff 
     }
     r -= 0.12 * bell((sin(a - 0.12) - 0.26 * sin(9 * v)) / 0.23) * sin(v * PI)
   }
-  const dx = (w * r + puff) * sin(a) * side
-  // The party cone's base rests above the full outer fur shell (layer 1.0): lifted 6 units, level across and tipped up
-  // towards the back so fur does not poke through the trim on a turned head. The tip stays where it was.
-  const seat = path === party ? (1 - v) * (6 + 12 * (1 - cos(a)) + sin(angle) * dx) : 0
-  return [x + cos(angle) * dx, y - seat + sin(angle) * dx, z + (d * r + puff) * cos(a)]
-}
-
-// The Witch Hat's band covers its crown from v 0.04 to 0.205. A crooked brim's inner line drops 8 units to the front
-// and rises over the skull at the sides: 2 units under the Witch Hat, 4 under the leather crown, whose foot stays
-// pinched at ear depth and leaves more head fur beyond it.
-const bandStart = 0.04
-const bandEnd = 0.205
-const seat = (path: readonly (readonly number[])[], a: number): number => 8 * cos(a) - (path === wizard ? 4 : 2) * sin(a) ** 2
-
-export function crown(path: readonly (readonly number[])[], a: number, v: number, puff = 0): Vec3 {
-  const p = lathe(path, a, v, puff)
-  if (path === witch && v < 0.5) {
-    // The Witch Hat stands on an untilted ellipse. Pinched a third at ear depth, its foot ran through the skull at the
-    // sides, so skin and fur rose over the brim between the band and the brim; pinched a tenth, it clears them and
-    // stays close enough to the head that the hat's inside hardly shows from below. The foot sits 3 units under the
-    // brim's inner line, the band's top is level, and the bent sweep takes over by v 0.5.
-    const [x = 0, y = 0, w = 0, d = 0, z = 0] = profile(path, v)
-    const t = smooth(0.21, 0.5, v)
-    const side = 1 - 0.1 * smooth(0.65, 0.99, abs(sin(a)))
-    const h = y - 6 + seat(path, a) * smooth(bandEnd, bandStart, v)
-    return [mix(x + (w + puff) * sin(a) * side, p[0], t), mix(h, p[1], t), mix(z + (d + puff) * cos(a), p[2], t)]
+  r = mix(1, r, bend)
+  const dx = (w * r + puff) * sin(a)
+  const dy = sin(angle) * dx
+  let h = y
+  if (path === party) {
+    // Level the small cone across the head and lift the back clear of the fur on a turn. Leave the tip in place.
+    h -= (1 - v) * (6 + 12 * (1 - cos(a)) + dy)
+  } else if (path === witch) {
+    // The foot sits 3 units under the brim's inner line and the band's top stays level.
+    h += seat(a) * smooth(bandEnd, bandStart, v) - 10 * (1 - bend)
+  } else if (path === wizard) {
+    // Carry the leather foot's slope past both welts.
+    h += seat(a) * smooth(0.5, 0.21, v)
+  } else {
+    // Santa's thick cuff, like a brim, also needs to rise over the temples.
+    h += (path === santa ? seat(a) : 10 * cos(a)) * smooth(0.3, 0.11, v)
   }
-  if (path !== wizard) return p
-  // The leather crown stands on its brim. The bent tip tilted the base ring, so it floated above the drooping brim on
-  // one side and hung below the brim on the other; now the base ring sits 3 units under the brim's inner line all
-  // round. The foot moves as one past both welts, up to v 0.21, then the shift fades out by v 0.5.
-  const drop = num(lathe(path, a, 0), 1) - (247 + seat(path, a))
-  return [p[0], p[1] - smooth(0.5, 0.21, v) * drop, p[2]]
+  return [x + cos(angle) * dx, h + dy, z + (d * r + puff) * cos(a)]
 }
 
 /** The brim of a crooked hat in the hat frame, from just inside the crown's base ring (v 0) to the rim (v 1). */
@@ -84,16 +74,16 @@ export function crookedBrim(path: readonly (readonly number[])[], a: number, v: 
   const aged = path === wizard
   const width = aged ? 202 : 173
   const reach = smooth(-0.15, 0.55, cos(a))
-  // The brim grows from just inside the crown's base ring, not from deep inside the crown, where its curl had lifted
-  // it through the crown wall at the back. Cut the sides back at ear depth, retaining the swept front brim.
-  const [x, , z] = crown(path, a, 0, -3)
+  // Overlap the foot just enough to close the seam. A deeper inset brings the brim's curl up against the lower piping
+  // where the brim narrows beside the ears.
+  const [x, , z] = crown(path, a, 0, -2.5)
   const r = mix(105, width, reach)
   // The crooked wave droops the brim only where it sweeps out past the head. Cut back over the sides and the back,
   // the brim curls up instead: a droop there sank it into the head fur (the cat's right side most).
   const wave = sin(3 * a + 0.4) * 16 - 8 * cos(2 * a) + (aged ? 14 * sin(5 * a - 1.3) : 0)
   const fold = wave * mix(1, reach, smooth(-4, 4, wave)) - 14 * (1 - reach)
-  const slope = mix(seat(path, a), 8 * cos(a), v)
-  return [mix(x, r * sin(a), v), 244 + slope + v * v * fold, mix(z, 28 + (aged ? 157 : 143) * cos(a), v)]
+  const slope = mix(seat(a), 8 * cos(a), smooth(0, 1, v))
+  return [mix(x, r * sin(a), v), 240 + slope + v * v * fold, mix(z, 28 + (aged ? 157 : 143) * cos(a), v)]
 }
 
 /**
@@ -202,17 +192,20 @@ function santaTrim(c: ItemContext, hat: Transform3): void {
   const { m, q } = c
   for (const a of [-0.83, 0.83]) m.tube((u) => hat(crown(santa, a, 0.07 + 0.87 * u, 1.1)), 1.6, dye('#dc3549', 17), 52, 6)
   const trim = (a: number, b: number): Vec3 => {
-    const r = 23 + 2.6 * sin(19 * a + 3 * b) + 2.3 * sin(54 * a - 13 * b)
-    const p = crown(santa, a, 0.032, 8 + r * cos(b))
-    p[1] = 251 + r * sin(b) + 7 * cos(a)
+    // The roll flares down the skull and narrows between the ears. Press the fleece smooth underneath.
+    const down = sin(b)
+    const nap = 1.7 * sin(19 * a + 3 * b) + 1.3 * sin(54 * a - 13 * b)
+    const p = crown(santa, a, 0, (10 - 7 * down) * cos(b) + 10 * down)
+    p[1] += (18 + smooth(1, 0, down) * nap) * down
     return p
   }
   m.grid(142, 31, (u, v) => m.point(hat(trim(tau * u, tau * v)), [u * 65, v * 16], cream))
   for (let i = 0; i < 150; i += 1) {
-    const a = (i - 75) * 0.024
-    const b = 2.63 * i
+    // Loose tufts stand on the exposed face of the roll, clear of the ears and brow.
+    const a = (i - 75) * 0.018
+    const b = 1.1 * sin(2.63 * i) - 0.35
     const p = trim(a, b)
-    m.tube((t) => hat(add(p, [t * 6 * sin(a), t * 7 * sin(b), t * 6 * cos(b)])), (t) => 4 - 3 * t, cream, 3, 4)
+    m.tube((t) => hat(add(p, [t * 6 * sin(a) * cos(b), t * 7 * sin(b), t * 6 * cos(a) * cos(b)])), (t) => 4 - 3 * t, cream, 3, 4)
   }
   const centre: Vec3 = [98 - q.roll * 0.7, 177 + 3 * q.bounce, 125]
   const theta = tau * q.time / 10

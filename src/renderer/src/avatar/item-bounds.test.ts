@@ -3,7 +3,7 @@ import { avatarItems } from '@shared/avatar-items'
 import { sculpt } from './character'
 import { react } from './direction'
 import { materials } from './finishes'
-import { Mesh } from './mesh'
+import { Mesh, tau } from './mesh'
 import { outfit } from './outfit'
 import { neutralPose } from './profiles'
 import { crookedBrim, crown, witch, witchBand, wizard } from './seasonal'
@@ -71,9 +71,9 @@ function inFur(m: Mesh): number {
   return count
 }
 
-// Project onto the crown from above and onto each tucked ear from the midline. Every fleece
-// vertex must clear both surfaces. Use the head axes stored in the frame, including on a turn.
-function beretGaps(m: Mesh): [number, number, number] {
+// Project onto the crown from above and onto each tucked ear from the midline. Check both the skin and the
+// outer fur triangles in head coordinates, so even a vertex buried too deep for inFur fails on a turned head.
+function hatGaps(m: Mesh): [number, number, number] {
   const at = (i: number, k: number): number => m.vertices[16 * i + k] ?? 0
   const f = (k: number): number => m.frame[k] ?? 0
   const loft = 0.57 + 0.24 * Math.max(0, f(3))
@@ -84,8 +84,7 @@ function beretGaps(m: Mesh): [number, number, number] {
     const dot = (j: number): number => (x * f(j) + y * f(j + 1) + z * f(j + 2)) / f(15)
     return [dot(0), 392 + dot(4), dot(8)]
   }
-  const felt = [...new Set(m.indices.subarray(m.fur, m.opaque))]
-    .filter((i) => at(i, 11) === materials.fleece).map((i) => local(i))
+  const hat = [...new Set(m.indices.subarray(m.fur, m.opaque))].map((i) => local(i)).filter((p) => p[1] < 300)
   const sides: [number, number] = [Infinity, Infinity]
   let closest = Infinity
   for (const shell of [false, true]) {
@@ -105,7 +104,7 @@ function beretGaps(m: Mesh): [number, number, number] {
       const det = bx * cz - bz * cx
       if (Math.abs(det) < 1e-8) continue
       const lo = Math.min(a[k], b[k], c[k]), hi = Math.max(a[k], b[k], c[k])
-      for (const p of felt) {
+      for (const p of hat) {
         if (p[k] < lo || p[k] > hi) continue
         const x = p[k] - a[k], z = p[2] - a[2]
         const u = (x * cz - z * cx) / det, v = (bx * z - bz * x) / det
@@ -120,21 +119,106 @@ function beretGaps(m: Mesh): [number, number, number] {
   return [closest, ...sides]
 }
 
+const softCones = ['school-apprentice-hat', 'school-star-chart-hat', 'school-night-study-cap', 'school-cloud-tip-hat'] as const
+const pointedHats = ['santa', 'witch', 'wizard-crooked-hat', ...softCones, 'school-hedge-hat', 'school-frost-hat'] as const
+const berets = ['school-quill-beret', 'school-inkblot-beret'] as const
+const lowCrowns = ['santa', ...softCones, ...berets] as const
+
+// The first grid wraps around the crown. Santa's first fleece grid wraps around the cuff.
+// Read the same rings as the renderer, omitting each ring's duplicate seam.
+function hatGrid(hat: AvatarPose['hat'], cuff = false) {
+  mesh.clear().detail = 1
+  outfit(mesh, { ...neutralPose, hat }, (p) => p, (p) => p, (x, y, dz = 0) => [x, y, dz], false)
+  let start = 0
+  if (cuff) {
+    while (start < mesh.n && mesh.vertices[16 * start + 11] !== materials.fleece) start += 1
+  }
+  const at = (i: number, k: number): number => mesh.vertices[16 * (start + i) + k] ?? 0
+  // The night cap's striped knit turns its UVs sideways.
+  const around = at(1, 6) > 0 ? 6 : 7
+  let stride = 1
+  while (start + stride < mesh.n && at(stride, around) > 0) stride += 1
+  expect(stride).toBeGreaterThan(32)
+  return { at, stride }
+}
+
+function checkRings(hat: AvatarPose['hat'], rows: number[], cuff = false): void {
+  const { at, stride } = hatGrid(hat, cuff)
+  for (const row of rows) {
+    const first = row * stride
+    const x = (i: number): number => at(first + i, 0)
+    const z = (i: number): number => at(first + i, 2)
+    checkEllipse(stride - 1, x, z)
+  }
+}
+
+function checkEllipse(n: number, x: (i: number) => number, z: (i: number) => number): void {
+  // Fit the centre and both radii from the full ring. A side clamp can leave the four axial points looking right.
+  const step = tau / n
+  const mean = (f: (i: number) => number): number => Array.from({ length: n }, (_, i) => f(i)).reduce((a, b) => a + b, 0) / n
+  const cx = mean(x), cz = mean(z)
+  const w = 2 * mean((i) => x(i) * Math.sin(i * step))
+  const d = 2 * mean((i) => z(i) * Math.cos(i * step))
+  expect(Math.min(w, d) / Math.max(w, d)).toBeGreaterThan(0.75)
+  // Three consecutive samples on an ellipse enclose a constant signed area. It vanishes on a flat and flips at a dent.
+  const twiceArea = 2 * w * d * Math.sin(step) * (1 - Math.cos(step))
+  for (let i = 0; i < n; i += 1) {
+    expect(Math.abs(Math.hypot((x(i) - cx) / w, (z(i) - cz) / d) - 1)).toBeLessThan(0.01)
+    const prev = (i + n - 1) % n, next = (i + 1) % n
+    const turn = (z(i) - z(prev)) * (x(next) - x(i)) - (x(i) - x(prev)) * (z(next) - z(i))
+    expect(turn / twiceArea).toBeCloseTo(1, 1)
+  }
+}
+
+describe('round hat bases', () => {
+  it.each(pointedHats)('keeps the %s crown elliptical', (hat) => { checkRings(hat, [0, 1, 2]) })
+  it('keeps Santa’s fleece cuff round across the full roll', () => { checkRings('santa', [0, 8, 16, 23], true) })
+  it.each(berets)('rounds the %s from its slumped crown to its band', (hat) => {
+    checkRings(hat, [11, 15, 18])
+  })
+})
+
 describe('hats on the head fur', sculptSuite, () => {
-  it.each(['school-quill-beret', 'school-inkblot-beret'] as const)('seats the %s between the ears', (hat) => {
-    for (const [yaw, pitch, roll] of [[0, 0, 0], [-28, 0, 0], [28, 0, 0], [-28, -6, -8], [28, 6, 8]] as const) {
-      const [gap, left, right] = beretGaps(sculptWith({ hat, yaw, pitch, roll, time: 0 }, 0.42))
+  // Gravity points down (+y). A hat perched on uncompressed fur can clear the head yet hover above the skull
+  // pole at y=232. Measure the fabric at the brow, both temples and the nape, away from any dangling trim.
+  it.each(lowCrowns)('rests the %s low around the crown', (hat) => {
+    const { at, stride } = hatGrid(hat, hat === 'santa')
+    // A quarter turn around the fleece roll reaches its underside. The berets end at their band.
+    const row = hat === 'santa' ? 8 : hat.endsWith('-beret') ? 18 : 0
+    const y = (u: number): number => at(row * stride + Math.round(u * (stride - 1)), 1)
+    expect(y(0)).toBeGreaterThanOrEqual(248)
+    expect(Math.min(y(0.25), y(0.75))).toBeGreaterThanOrEqual(240)
+    expect(y(0.5)).toBeGreaterThanOrEqual(230)
+  })
+
+  it.each(lowCrowns)('clears the %s when the ears draw in on a happy tilt', (hat) => {
+    const m = sculptWith({ hat, yaw: 28, pitch: 6, roll: 8, hype: 1, hatTilt: 6, time: 0 }, 0.5)
+    expect(inFur(m)).toBe(0)
+    expect(hatGaps(m)[0]).toBeGreaterThan(0)
+  })
+
+  it.each([...pointedHats, ...berets])('seats the %s between the ears and clear of the fur', (hat) => {
+    for (const [yaw, pitch, roll] of [[0, 0, 0], [-30, 0, 0], [30, 0, 0], [-28, 0, 0], [28, 0, 0], [-28, -6, -8], [28, 6, 8]] as const) {
+      const m = sculptWith({ hat, yaw, pitch, roll, time: 0 }, 0.42)
       const pose = [yaw, pitch, roll].join(', ')
+      expect(inFur(m), pose).toBe(0)
+      const [gap, left, right] = hatGaps(m)
       expect(gap, pose).toBeGreaterThan(0)
       expect(Math.max(left, right), pose).toBeLessThan(12)
     }
   })
 
-  // Before the crooked brims curled up where they are cut back, brimmed hats pressed the crown fur and the party cone
-  // sat on the fur, 130 to 376 of these hats' vertices lay in the fur at a head turn of -30, 0 or +30 degrees; now 4
-  // to 60 (product detail, this grey cat).
-  it.each(['witch', 'wizard-crooked-hat', 'party'] as const)('seats the %s on the head fur, not in it', (hat) => {
-    for (const yaw of [-30, 0, 30]) expect(inFur(sculptWith({ hat, yaw, time: 0 }, 0.42))).toBeLessThan(80)
+  it.each([...pointedHats, ...berets])('clears the head when the %s is pulled down', (hat) => {
+    // The full downward travel and the tilted pull-down from motion-accessories.ts stress different sides of the hat.
+    for (const [hatBob, hatTilt] of [[-0.5, 0], [-0.3, -2]] as const) {
+      const m = sculptWith({ hat, yaw: 28, pitch: 6, roll: 8, hatBob, hatTilt, time: 0 }, 0.5)
+      expect(inFur(m)).toBe(0)
+      expect(hatGaps(m)[0]).toBeGreaterThan(0)
+    }
+  })
+
+  it('seats the party cone on the head fur', () => {
+    for (const yaw of [-30, 0, 30]) expect(inFur(sculptWith({ hat: 'party', yaw, time: 0 }, 0.42))).toBeLessThan(80)
   })
 
   // Pinched at ear depth, the crooked crowns' feet ran through the skull: skin and fur rose up to 5.8 units over the

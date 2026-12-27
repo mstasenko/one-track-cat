@@ -87,8 +87,10 @@
  *    pinches towards it (Mended Straw Hat sign, collectible pin glyphs, club crests, Pinned Bandana medallion rim).
  * 4: the Quill and Ink-Blot Berets sit on the crown clear of the temple and ears; a roaming pet's clip draws no
  *    lighting backdrop (glow, halo, bokeh) around it.
+ * 5: round crowns and cuffs on the Santa, Witch and Crooked Leather hats, Wizard School cones and berets.
+ *    Santa and the low Wizard School caps, cones and berets press the fur flat under their bands.
  */
-export const avatarRenderRevision = 4
+export const avatarRenderRevision = 5
 
 /**
  * Face preview media and face detection rows: anything that changes the frames the export draws or seeks to

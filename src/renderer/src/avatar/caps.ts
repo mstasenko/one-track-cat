@@ -6,7 +6,7 @@ import { cushion, dye } from './tailoring'
 import type { ItemContext, ItemDrawers, Transform3, Vec3, Vec4 } from './types'
 
 // Caps of the alley and neon themes on shared parts: a dome from the crown to the cuff line, a rolled cuff, a
-// bill, and a brim ring that cuts back at ear depth. Hat coordinates: y down, front at +z, cuff line near y 256.
+// bill and a bound peak. Hat coordinates: y down, front at +z, cuff line near y 256.
 
 export type Rows = readonly (readonly number[])[]
 const snug: Rows = [[0, 2, 2], [0.12, 50, 53], [0.4, 94, 95], [0.75, 108, 112], [1, 112, 119]]
@@ -41,12 +41,6 @@ export function bill(m: Mesh, hat: Transform3, reach: number, colour: Vec4, back
   m.grid(48, 10, (u, v) => m.point(at(2 * u - 1, v), [u * 40, v * 12], colour), !back)
   m.tube((u) => at(1.96 * u - 0.98, 1), 3, colour, 36, 6)
   return at
-}
-
-/** Brim ring from the crown edge outwards; the sides cut back at ear depth, `wave` and `droop` shape the edge. */
-export function brimAt(a: number, v: number, inner: number, outer: number, wave: number, droop: number): Vec3 {
-  const r = mix(inner, mix(inner + 18, outer, smooth(-0.3, 0.6, cos(a))), v)
-  return [r * sin(a), 250 + 8 * cos(a) + v * v * (droop + wave * sin(5 * a + 0.7)), 22 + mix(inner * 0.85, outer * 0.92, v) * cos(a)]
 }
 
 /** The three work caps share a 114 by 121 lower edge. Cut the peak from that arc and bind its two ends into the cuff. */

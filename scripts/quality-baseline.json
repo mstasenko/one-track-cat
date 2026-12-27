@@ -97,7 +97,6 @@
     "src/renderer/src/App.face-preview.test.tsx": 2,
     "src/renderer/src/App.test.tsx": 1,
     "src/renderer/src/app-test-support.tsx": 1,
-    "src/renderer/src/avatar/character.ts": 1,
     "src/renderer/src/avatar/goggles.ts": 1,
     "src/renderer/src/avatar/outfit.ts": 1,
     "src/renderer/src/avatar/pendants.ts": 2,
