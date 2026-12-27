@@ -15,6 +15,7 @@ import subprocess
 import sys
 import queue
 import threading
+import traceback
 
 # Bound BLAS/OpenMP threadpools before NumPy imports (pkexec clears env).
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -135,38 +136,41 @@ def _is_non_retryable(error):
 
 def _compile_with_fallback(compile_fn, device, cache_dir):
     """Retry once without CACHE_DIR and once on CPU for GPU compile/alloc errors."""
+    error_text = None
     try:
         return compile_fn(device, cache_dir), device
     except Exception as error:
-        if _is_non_retryable(error):
+        if _is_non_retryable(error) or (device == "CPU" and not cache_dir):
             raise
-        if cache_dir:
-            print(f"Narration cache compile retry without CACHE_DIR: {error}", file=sys.stderr, flush=True)
-            try:
-                return compile_fn(device, None), device
-            except Exception as second:
-                if _is_non_retryable(second):
-                    raise
-                error = second
-        if device == "CPU":
-            raise
-        print(f"Narration GPU compile fallback to CPU: {error}", file=sys.stderr, flush=True)
+        error_text = str(error)
+        traceback.clear_frames(error.__traceback__)
+    gc.collect()
+    if cache_dir:
+        print(f"Narration cache compile retry without CACHE_DIR: {error_text}", file=sys.stderr, flush=True)
+        try:
+            return compile_fn(device, None), device
+        except Exception as second:
+            if _is_non_retryable(second) or device == "CPU":
+                raise
+            error_text = str(second)
+            traceback.clear_frames(second.__traceback__)
         gc.collect()
-        return compile_fn("CPU", None), "CPU"
+    print(f"Narration GPU compile fallback to CPU: {error_text}", file=sys.stderr, flush=True)
+    return compile_fn("CPU", None), "CPU"
+
+
+def _clear_cache(name):
+    if globals()[name] is not None:
+        globals()[name] = None
+        gc.collect()
 
 
 def _clear_whisper_cache():
-    global _WHISPER_CACHE
-    if _WHISPER_CACHE is not None:
-        _WHISPER_CACHE = None
-        gc.collect()
+    _clear_cache("_WHISPER_CACHE")
 
 
 def _clear_rewrite_cache():
-    global _REWRITE_CACHE
-    if _REWRITE_CACHE is not None:
-        _REWRITE_CACHE = None
-        gc.collect()
+    _clear_cache("_REWRITE_CACHE")
 
 
 _VOICE_CACHE = None
@@ -181,9 +185,25 @@ def _clear_vad_probs_cache():
 
 def _clear_voice_cache():
     global _VOICE_CACHE
-    if _VOICE_CACHE is not None:
+    if _VOICE_CACHE is not None or "voxcpm2_tts_helper" in sys.modules:
         _VOICE_CACHE = None
+        sys.modules.pop("voxcpm2_tts_helper", None)
         gc.collect()
+
+
+def _reset_voice_model_state(model):
+    for attr in ("_base_lm", "_residual_lm"):
+        sub = getattr(model, attr, None)
+        if sub is not None and hasattr(sub, "reset_state"):
+            with contextlib.suppress(Exception):
+                sub.reset_state()
+
+
+def _clear_all_caches():
+    _clear_whisper_cache()
+    _clear_vad_probs_cache()
+    _clear_rewrite_cache()
+    _clear_voice_cache()
 
 
 def _sanitize_voice_prompt(value):
@@ -252,10 +272,15 @@ class AudioWriter:
     def __enter__(self):
         return self
 
-    def __exit__(self, *error):
-        self.process.stdin.close()
-        code = self.process.wait()
-        if code and not error[0]:
+    def __exit__(self, exc_type, *_):
+        try:
+            if exc_type is not None and self.process.poll() is None:
+                self.process.kill()
+            with contextlib.suppress(OSError):
+                self.process.stdin.close()
+        finally:
+            code = self.process.wait()
+        if code and exc_type is None:
             raise RuntimeError("Could not write narration audio")
 
 
@@ -285,20 +310,15 @@ def separate(request, args, device):
     infer_request = model.create_infer_request() if hasattr(model, "create_infer_request") else None
     with sf.SoundFile(request["input"]) as source, AudioWriter(request["speech"], source.channels, args) as speech, \
             AudioWriter(request["background"], source.channels, args) as background:
+        async_kw = {}
         if infer_request is not None:
-            def submit(value):
-                infer_request.start_async({0: value})
-
             def wait():
                 infer_request.wait()
                 return np.array(infer_request.get_output_tensor(0).data[0], copy=True)
 
-            separate_audio(source, speech, background, lambda value: model([value])[0][0],
-                           lambda done, total: progress("Separating speech", done / total),
-                           submit=submit, wait=wait)
-        else:
-            separate_audio(source, speech, background, lambda value: model([value])[0][0],
-                           lambda done, total: progress("Separating speech", done / total))
+            async_kw = dict(submit=lambda value: infer_request.start_async({0: value}), wait=wait)
+        separate_audio(source, speech, background, lambda value: model([value])[0][0],
+                       lambda done, total: progress("Separating speech", done / total), **async_kw)
     return dict(speechPath=request["speech"], backgroundPath=request["background"])
 
 
@@ -561,46 +581,42 @@ def _vad_probabilities(path, args):
 
 def detect_main_speaker(request, args, device):
     """Detect whether multiple distinct voices exist and return main-speaker keep spans."""
+    none_result = dict(detected=False, mainSpans=[])
     speaker_model = request.get("speakerModel")
     if not isinstance(speaker_model, str) or not speaker_model.strip():
-        return dict(detected=False, mainSpans=[])
+        return none_result
     model_path = Path(speaker_model.strip())
     if not model_path.is_file():
-        return dict(detected=False, mainSpans=[])
+        return none_result
     try:
         import avatar_speaker
-    except Exception:
-        return dict(detected=False, mainSpans=[])
-    try:
         info = sf.info(request["input"])
         if info.samplerate <= 0 or info.frames / info.samplerate > 7200:
-            return dict(detected=False, mainSpans=[])
+            return none_result
     except Exception:
-        return dict(detected=False, mainSpans=[])
+        return none_result
     progress("Checking speakers", 0)
     models_dir = getattr(args, "models", args.pack)
     cache_dir = _ov_cache_dir(models_dir, "speaker") if device != "CPU" else None
     try:
         samples, vad = _vad_probabilities(request["input"], args)
         if len(samples) > 16000 * 7200:
-            return dict(detected=False, mainSpans=[])
+            return none_result
         gate = avatar_speaker.track(samples, vad, model_path, CANCELLED, device, cache_dir)
     except InterruptedError:
         _clear_vad_probs_cache()
         raise
     except Exception as error:
         print(f"Narration speaker detection skipped: {error}", file=sys.stderr, flush=True)
-        return dict(detected=False, mainSpans=[])
+        return none_result
     progress("Checking speakers", 1)
     if gate is None:
-        return dict(detected=False, mainSpans=[])
+        return none_result
     keep = gate >= 0.5
     edges = np.flatnonzero(np.diff(np.r_[False, keep, False]))
     spans = [[round(float(a) * 0.01, 3), round(float(b) * 0.01, 3)]
              for a, b in zip(edges[::2], edges[1::2]) if b > a]
-    if not spans:
-        return dict(detected=False, mainSpans=[])
-    return dict(detected=True, mainSpans=spans)
+    return dict(detected=True, mainSpans=spans) if spans else none_result
 
 
 def _crop_ownership(regions, index):
@@ -663,18 +679,13 @@ def _decode_packed_batch(pipe, config, requested_language, source, batch, region
     def flush():
         if not chunks:
             return
+        packed = chunks[0] if len(segments) == 1 else np.concatenate(chunks, dtype=np.float32)
+        packed_duration = len(packed) / 16000
+        result = pipe.generate(packed, generation_config=config)
+        _maybe_lock_auto_language(config, requested_language, result, packed_duration)
         if len(segments) == 1:
-            packed = chunks[0]
-            packed_duration = len(packed) / 16000
-            result = pipe.generate(packed, generation_config=config)
-            _maybe_lock_auto_language(config, requested_language, result, packed_duration)
-            _append_result_words(result, segments[0][2], packed_duration, total,
-                                 segments[0][3], words, seen)
+            _append_result_words(result, segments[0][2], packed_duration, total, segments[0][3], words, seen)
         else:
-            packed = np.concatenate(chunks, dtype=np.float32)
-            packed_duration = len(packed) / 16000
-            result = pipe.generate(packed, generation_config=config)
-            _maybe_lock_auto_language(config, requested_language, result, packed_duration)
             _append_packed_result_words(result, segments, packed_duration, total, words, seen)
         chunks.clear()
         segments.clear()
@@ -732,6 +743,9 @@ def transcribe(request, args, device, *, reuse_cache=False):
     pipe, config = _configure_whisper(request, args, device, reuse_cache=reuse_cache)
     requested_language = request.get("language", "auto")
     with sf.SoundFile(request["input"]) as source:
+        if source.frames <= 0:
+            progress("Transcribing speech", 1)
+            return words
         total = source.frames / source.samplerate
         for start in range(0, max(1, int(np.ceil(total))), LEGACY_STEP_SECONDS):
             source.seek(round(start * source.samplerate))
@@ -802,7 +816,7 @@ def design_voice(request, args, device):
     sample_raw = request.get("sampleText", DESIGN_VOICE_SAMPLE_TEXT)
     if not isinstance(sample_raw, str):
         raise ValueError("Invalid custom voice sample text")
-    sample_text = " ".join("".join(ch for ch in sample_raw if ord(ch) >= 32 and ord(ch) != 127).split()).strip()
+    sample_text = " ".join("".join(ch for ch in sample_raw if 32 <= ord(ch) != 127).split()).strip()
     if not sample_text or len(sample_text) > 300:
         raise ValueError("Invalid custom voice sample text")
     output = Path(request["output"])
@@ -814,64 +828,49 @@ def design_voice(request, args, device):
     if CANCELLED.is_set():
         raise InterruptedError("Narration cancelled")
     progress("Designing voice", 0)
-    np.random.seed(seed)
     model = _get_voice_model(args, device)
     temporary = output.with_name(output.name + f".{os.getpid()}.part.wav")
-    samples = 0
     try:
-        with AudioWriter(str(temporary), 1, args, trim=True) as sink:
-            for chunk in model.generate_streaming(f"({prompt}){sample_text}", reference_wav_path=None,
-                                                  cfg_value=2.1, inference_timesteps=10, max_len=240,
-                                                  streaming_prefix_len=STREAMING_PREFIX_LEN,
-                                                  streaming_block_len=VAE_BLOCK_PATCHES):
-                if CANCELLED.is_set():
-                    raise InterruptedError("Narration cancelled")
-                samples += chunk.size
-                if samples >= 90 * 48000:
-                    raise ValueError("Custom voice preview exceeded length limit")
-                sink.write(chunk)
+        frames, samples, _ = _synthesize_phrase_attempt(
+            model, f"({prompt}){sample_text}", None, dict(cfg_value=2.1),
+            temporary, args, seed=seed, trim=True, max_len=240,
+            limit_error="Custom voice preview exceeded length limit")
         if not samples:
             raise ValueError("Voice model returned empty audio")
-        frames = sf.info(temporary).frames
         if not frames:
             raise ValueError("Voice model returned only silence")
         os.replace(temporary, output)
         progress("Designing voice", 1)
         return frames / 48000
     finally:
+        _reset_voice_model_state(model)
         temporary.unlink(missing_ok=True)
 
 
 def _punctuated_phrase(text):
     stripped = text.rstrip()
-    if not stripped or stripped[-1] in ".!?…":
-        return text
-    return stripped + "."
+    return text if (not stripped or stripped[-1] in ".!?…") else stripped + "."
 
 
-def _synthesize_phrase_attempt(model, text, reference, conditioning, temporary, args, *, seed, trim):
+def _synthesize_phrase_attempt(model, text, reference, conditioning, temporary, args, *, seed, trim,
+                               max_len=1125, limit_error="A sentence exceeded the voice model's limit; shorten its reviewed text"):
     """Synthesize one phrase attempt into temporary and return (frames, raw_samples, peak)."""
     np.random.seed(seed)
-    samples = 0
-    peak = 0.0
+    samples, peak = 0, 0.0
     with AudioWriter(str(temporary), 1, args, trim=trim) as sink:
         for chunk in model.generate_streaming(text, reference_wav_path=reference, **conditioning,
-                                              inference_timesteps=10, max_len=1125,
+                                              inference_timesteps=10, max_len=max_len,
                                               streaming_prefix_len=STREAMING_PREFIX_LEN,
                                               streaming_block_len=VAE_BLOCK_PATCHES):
             if CANCELLED.is_set():
                 raise InterruptedError("Narration cancelled")
             samples += chunk.size
             if samples >= 90 * 48000:
-                raise ValueError("A sentence exceeded the voice model's limit; shorten its reviewed text")
+                raise ValueError(limit_error)
             if chunk.size:
-                chunk_peak = float(np.max(np.abs(chunk)))
-                if chunk_peak > peak:
-                    peak = chunk_peak
+                peak = max(peak, float(np.max(np.abs(chunk))))
             sink.write(chunk)
-    if not samples:
-        return 0, 0, 0.0
-    return sf.info(temporary).frames, samples, peak
+    return (sf.info(temporary).frames, samples, peak) if samples else (0, 0, 0.0)
 
 
 def synthesize(request, args, device):
@@ -937,6 +936,7 @@ def synthesize(request, args, device):
                 raise ValueError("Voice model returned only silence")
             os.replace(temporary, output)
         finally:
+            _reset_voice_model_state(model)
             temporary.unlink(missing_ok=True)
         durations.append(frames / 48000)
         progress("Recreating narration", (index + 1) / len(request["phrases"]))
@@ -964,11 +964,7 @@ def main():
     def receive():
         while True:
             line = sys.stdin.buffer.readline(4_000_001)
-            if not line:
-                CANCELLED.set()
-                requests.put(None)
-                return
-            if len(line) > 4_000_000 or not line.endswith(b"\n"):
+            if not line or len(line) > 4_000_000 or not line.endswith(b"\n"):
                 CANCELLED.set()
                 requests.put(None)
                 return
@@ -1002,17 +998,11 @@ def main():
                 gc.collect()
                 emit(dict(result=result))
             except Exception as error:
-                _clear_whisper_cache()
-                _clear_vad_probs_cache()
-                _clear_rewrite_cache()
-                _clear_voice_cache()
+                _clear_all_caches()
                 gc.collect()
                 emit(dict(error=str(error) or type(error).__name__))
     finally:
-        _clear_whisper_cache()
-        _clear_vad_probs_cache()
-        _clear_rewrite_cache()
-        _clear_voice_cache()
+        _clear_all_caches()
 
 
 if __name__ == "__main__":

@@ -225,10 +225,9 @@ class FlashDenoiserSession::Impl final {
           attention_->beginLayer(old.k(), old.v(), old.windows(),
                                  old.windows() * kHeadDim * kFlashTokenChannels, prevalidated);
         } else {
-          // A one-call clip has no future consumer: do not allocate disk K/V
-          // capacity merely to retire it at the end of this same layer.
           attention_->beginLayer(nullptr, nullptr, 0U, 0U);
-        } // The synchronous upload has consumed this mapping before update.
+        }
+        if (history) history->evict_clean_pages(); // Release read-only file pages after GPU upload.
         const auto windows = tokenGeometry_.windowCount();
         for (std::size_t start = 0U; start < windows; start += kFlashTokenSlabWindows) {
           const auto count = std::min(kFlashTokenSlabWindows, windows - start);

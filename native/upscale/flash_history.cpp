@@ -14,6 +14,10 @@
 #include <vector>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#endif
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -409,6 +413,14 @@ FlashHistoryOwner::FlashHistoryOwner(const std::filesystem::path& scratch_parent
       "pooled history capacity");
   try {
     open_directory(scratch_parent);
+#if defined(__linux__)
+    if (disk_reserve_bytes_ > 0U) {
+      struct statfs fs {};
+      if (::fstatfs(parent_fd_, &fs) == 0 &&
+          (fs.f_type == TMPFS_MAGIC || fs.f_type == RAMFS_MAGIC))
+        throw std::runtime_error("Flash history scratch directory must be disk-backed, not tmpfs");
+    }
+#endif
     const auto pair_bytes = checked_mul(mapping_bytes_, 2U, "history K/V bytes");
     const auto available = available_bytes(parent_fd_);
     const auto pair_u = static_cast<std::uint64_t>(pair_bytes);
@@ -498,22 +510,32 @@ bool FlashHistoryOwner::mapping_ranges_overlap(const void* pointer,
       || ranges_overlap_bytes(pointer, bytes, v_mapping_->alias_data, mapping_bytes_);
 }
 
+void FlashHistoryOwner::evict_clean_pages() noexcept {
+#if defined(__linux__)
+  if (released_ || has_live_view() || !k_mapping_ || !v_mapping_) return;
+  for (const auto* mapping : {k_mapping_.get(), v_mapping_.get()}) {
+    for (void* addr : {mapping->data, mapping->alias_data})
+      (void)::madvise(addr, mapping_bytes_, MADV_DONTNEED);
+    (void)::posix_fadvise(mapping->fd, 0, static_cast<off_t>(mapping_bytes_), POSIX_FADV_DONTNEED);
+  }
+#endif
+}
+
 void FlashHistoryOwner::synchronize(bool force) {
   validate_files();
-  // Scratch is not a recovery log: MAP_SHARED keeps updates visible to the
-  // next view, while Linux writes dirty pages in the background and reclaims
-  // them under pressure. Waiting for durable storage after every layer stalls
-  // the GPU. Only an explicit flush requires persistence.
-  if (!force) return;
+  // Non-force updates kick async writeback and drop PTEs so 30 layers never
+  // pin 16-36 GB of active-file pages; explicit flush() forces persistence.
   for (const auto& [mapping, path] :
        {std::pair{k_mapping_.get(), &k_path_}, std::pair{v_mapping_.get(), &v_path_}}) {
-    if (::msync(mapping->data, mapping_bytes_, MS_SYNC) != 0)
-      throw_errno("msync history", *path);
-    if (::fsync(mapping->fd) != 0) throw_errno("fsync history", *path);
+    if (force) {
+      if (::msync(mapping->data, mapping_bytes_, MS_SYNC) != 0) throw_errno("msync history", *path);
+      if (::fsync(mapping->fd) != 0) throw_errno("fsync history", *path);
+    }
 #if defined(__linux__)
+    if (!force) (void)::sync_file_range(mapping->fd, 0, 0, SYNC_FILE_RANGE_WRITE);
     for (void* addr : {mapping->data, mapping->alias_data})
-      if (::madvise(addr, mapping_bytes_, MADV_DONTNEED) != 0)
-        throw_errno("madvise history", *path);
+      if (::madvise(addr, mapping_bytes_, MADV_DONTNEED) != 0) throw_errno("madvise history", *path);
+    if (force) (void)::posix_fadvise(mapping->fd, 0, static_cast<off_t>(mapping_bytes_), POSIX_FADV_DONTNEED);
 #endif
   }
 }
@@ -614,49 +636,27 @@ std::vector<float> FlashHistoryOwner::update(const FlashHistoryUpdate& current) 
   const std::size_t keep_old = std::min(valid_windows_, capacity_windows_ - keep_current);
   const std::size_t old_start = valid_windows_ - keep_old;
   const std::size_t source_start = current.current_windows - keep_current;
-  const std::size_t keep_values = checked_mul(keep_current,
-                                              kFlashHistoryWindowRows *
-                                                  kFlashHistoryChannels,
-                                              "retained history values");
-  const std::size_t source_values = checked_mul(source_start,
-                                                kFlashHistoryWindowRows *
-                                                    kFlashHistoryChannels,
-                                                "source history values");
-  const std::size_t pooled_old_offset = checked_mul(
-      old_start, kFlashHistoryWindowRows, "old pooled offset");
-  const std::size_t pooled_source_offset = checked_mul(
-      source_start, kFlashHistoryWindowRows, "source pooled offset");
-  const std::size_t pooled_destination_offset = checked_mul(
-      keep_old, kFlashHistoryWindowRows, "destination pooled offset");
-  const std::size_t pooled_copy_bytes = checked_mul(
-      keep_current, checked_mul(kFlashHistoryWindowRows, sizeof(float),
-                                "pooled window bytes"),
-      "pooled copy bytes");
-  const std::size_t window_values = checked_mul(
-      kFlashHistoryWindowRows, kFlashHistoryChannels, "history window values");
-  const std::size_t new_ring_start =
-      (ring_start_windows_ + old_start) % capacity_windows_;
-  const std::size_t destination_window = checked_add(
-      new_ring_start, keep_old, "ring destination window");
+  const std::size_t window_values = checked_mul(kFlashHistoryWindowRows, kFlashHistoryChannels, "history window values");
+  const std::size_t keep_values = checked_mul(keep_current, window_values, "retained history values");
+  const std::size_t source_values = checked_mul(source_start, window_values, "source history values");
+  const std::size_t pooled_window_bytes = checked_mul(kFlashHistoryWindowRows, sizeof(float), "pooled window bytes");
+  const std::size_t pooled_old_offset = checked_mul(old_start, kFlashHistoryWindowRows, "old pooled offset");
+  const std::size_t pooled_source_offset = checked_mul(source_start, kFlashHistoryWindowRows, "source pooled offset");
+  const std::size_t pooled_destination_offset = checked_mul(keep_old, kFlashHistoryWindowRows, "destination pooled offset");
+  const std::size_t pooled_copy_bytes = checked_mul(keep_current, pooled_window_bytes, "pooled copy bytes");
+  const std::size_t new_ring_start = (ring_start_windows_ + old_start) % capacity_windows_;
+  const std::size_t destination_window = checked_add(new_ring_start, keep_old, "ring destination window");
   try {
     auto* k = static_cast<std::uint16_t*>(k_mapping_->data)
-        + checked_mul(destination_window, window_values,
-                      "ring K destination");
+        + checked_mul(destination_window, window_values, "ring K destination");
     auto* v = static_cast<std::uint16_t*>(v_mapping_->data)
-        + checked_mul(destination_window, window_values,
-                      "ring V destination");
+        + checked_mul(destination_window, window_values, "ring V destination");
     auto* pooled = pooled_->data();
     if (keep_old != 0U) {
-      const std::size_t pooled_move_bytes = checked_mul(
-          keep_old, checked_mul(kFlashHistoryWindowRows, sizeof(float),
-                                "pooled window bytes"),
-          "pooled move bytes");
+      const std::size_t pooled_move_bytes = checked_mul(keep_old, pooled_window_bytes, "pooled move bytes");
       for (std::size_t head = 0U; head < kFlashHistoryPooledHeads; ++head) {
-        const std::size_t head_offset = checked_mul(
-            head, pooled_head_stride_elements_, "pooled head offset");
-        std::memmove(pooled + head_offset,
-                     pooled + head_offset + pooled_old_offset,
-                     pooled_move_bytes);
+        const std::size_t head_offset = checked_mul(head, pooled_head_stride_elements_, "pooled head offset");
+        std::memmove(pooled + head_offset, pooled + head_offset + pooled_old_offset, pooled_move_bytes);
       }
     }
     if (current.read_retained) {
@@ -670,23 +670,16 @@ std::vector<float> FlashHistoryOwner::update(const FlashHistoryUpdate& current) 
       validate_bf16(k, keep_values, "retained K history callback");
       validate_bf16(v, keep_values, "retained V history callback");
     } else {
-      std::memcpy(k, current.current_k + source_values,
-                  checked_mul(keep_values, kFlashHistoryElementBytes,
-                              "current K history bytes"));
-      std::memcpy(v, current.current_v + source_values,
-                  checked_mul(keep_values, kFlashHistoryElementBytes,
-                              "current V history bytes"));
+      const std::size_t kv_bytes = checked_mul(keep_values, kFlashHistoryElementBytes, "current K/V history bytes");
+      std::memcpy(k, current.current_k + source_values, kv_bytes);
+      std::memcpy(v, current.current_v + source_values, kv_bytes);
     }
+    const std::size_t cur_head_stride = checked_mul(current.current_windows, kFlashHistoryWindowRows, "current pooled head stride");
     for (std::size_t head = 0U; head < kFlashHistoryPooledHeads; ++head) {
-      const std::size_t destination_head = checked_mul(
-          head, pooled_head_stride_elements_, "pooled destination head");
-      const std::size_t source_head = checked_mul(
-          head, checked_mul(current.current_windows, kFlashHistoryWindowRows,
-                            "current pooled head stride"),
-          "pooled source head");
+      const std::size_t destination_head = checked_mul(head, pooled_head_stride_elements_, "pooled destination head");
+      const std::size_t source_head = checked_mul(head, cur_head_stride, "pooled source head");
       std::memcpy(pooled + destination_head + pooled_destination_offset,
-                  current.current_pooled + source_head + pooled_source_offset,
-                  pooled_copy_bytes);
+                  current.current_pooled + source_head + pooled_source_offset, pooled_copy_bytes);
     }
     ring_start_windows_ = new_ring_start;
     valid_windows_ = keep_old + keep_current;
@@ -711,19 +704,14 @@ FlashHistoryView FlashHistoryOwner::view() const {
   auto keep = std::make_shared<ViewKeepAlive>(
       ViewKeepAlive{k_mapping_, v_mapping_, pooled_});
   std::shared_ptr<const void> opaque = std::move(keep);
-  const std::size_t ring_offset = checked_mul(
-      ring_start_windows_, kFlashHistoryWindowRows * kFlashHistoryChannels,
-      "pooled view ring offset");
+  const std::size_t ring_offset = checked_mul(ring_start_windows_, kFlashHistoryWindowRows * kFlashHistoryChannels, "pooled view ring offset");
+  const std::size_t pooled_elements = checked_mul(
+      checked_mul(kFlashHistoryPooledHeads, valid_windows_, "pooled view windows"),
+      kFlashHistoryWindowRows, "pooled view elements");
   return FlashHistoryView(
       static_cast<const std::uint16_t*>(k_mapping_->data) + ring_offset,
       static_cast<const std::uint16_t*>(v_mapping_->data) + ring_offset,
-                          valid_windows_, pooled_->data(),
-                          checked_mul(checked_mul(kFlashHistoryPooledHeads,
-                                                  valid_windows_,
-                                                  "pooled view windows"),
-                                      kFlashHistoryWindowRows,
-                                      "pooled view elements"),
-                          pooled_head_stride_elements_, std::move(opaque));
+      valid_windows_, pooled_->data(), pooled_elements, pooled_head_stride_elements_, std::move(opaque));
 }
 
 void FlashHistoryOwner::flush() {

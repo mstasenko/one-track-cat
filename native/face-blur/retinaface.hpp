@@ -38,6 +38,7 @@ class RetinaFaceDetector {
                                            int height,
                                            float scoreThreshold);
   void cancelSingleFrame(std::size_t slot) noexcept;
+  void releaseDetailPass() noexcept;
 
  private:
   std::vector<Detection> detectUnclipped(const std::vector<std::uint8_t>& rgb,

@@ -20,6 +20,22 @@ describe('avatar speech frames', () => {
     expect(frames.at(-1)?.time).toBeCloseTo(1859.99, 5)
   }, 120_000)
 
+  it('forwards raw PCM chunks through onChunk in order while awaiting backpressure', async () => {
+    const chunks = [Buffer.alloc(1600, 1), Buffer.alloc(1600, 2), Buffer.alloc(1600, 3)]
+    const order: number[] = []
+    let active = 0
+    let maxActive = 0
+    await analyzeSpeechStream(Readable.from(chunks), 16000, undefined, async (chunk) => {
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      order.push(chunk[0] ?? -1)
+      active -= 1
+    })
+    expect(order).toEqual([1, 2, 3])
+    expect(maxActive).toBe(1)
+  })
+
   it('keep a late-starting audio track at its place in the source', () => {
     const directory = mkdtempSync(join(tmpdir(), 'otc-avatar-late-'))
     try {

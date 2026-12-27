@@ -76,11 +76,10 @@ def normalize_wave(samples):
 
 
 def load_pcm_f32(path):
-    raw = np.fromfile(path, dtype="<f4")
     max_samples = MAX_AUDIO_SECONDS * SAMPLE_RATE
-    if raw.size > max_samples:
-        raw = raw[:max_samples]
-    return np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    raw = np.fromfile(path, dtype="<f4", count=max_samples)
+    np.nan_to_num(raw, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    return raw if raw.dtype == np.float32 else raw.astype(np.float32)
 
 
 def run_silero_vad(samples, model_path, total_frames):
@@ -293,7 +292,7 @@ def run_ctc_windows(samples, infer_fn, vocab, total_frames, fixed_samples=0, *, 
                     progress("Analyzing speech phonemes", 0.25 + 0.50 * min(1.0, core_end / max(0.01, dur_s)))
                 elif is_zero and zkey in zero_logits:
                     pending.append(("cached", win_start, win_dur_s, core_start, core_end, zkey))
-                    if not free_slots:
+                    if not free_slots or len(pending) >= len(async_requests):
                         retire_one()
                 else:
                     if is_zero:
@@ -375,25 +374,24 @@ def _prepare_ser_segment(samples, start, end, fixed_samples):
 def run_ser_windows(samples, vad, infer_fn, id2label, total_frames, fixed_samples=0,
                     *, batch_size=1, infer_batch_fn=None):
     """Run SUPERB emotion priors only on voiced windows (mean VAD >= 0.40)."""
-    hap = np.zeros(total_frames, dtype=np.float32)
-    ang = np.zeros(total_frames, dtype=np.float32)
-    sad = np.zeros(total_frames, dtype=np.float32)
+    zeros = lambda: np.zeros(total_frames, dtype=np.float32)
     centers, voiced = _select_ser_windows(samples, vad, total_frames)
     if not centers:
-        return hap, ang, sad
+        return zeros(), zeros(), zeros()
     if not voiced:
         progress("Analyzing speech emotion", 0.98)
-        return hap, ang, sad
+        return zeros(), zeros(), zeros()
     label_idx = {str(v).lower(): int(k) for k, v in id2label.items()}
-    hap_i = label_idx.get("hap", 1)
-    ang_i = label_idx.get("ang", 2)
-    sad_i = label_idx.get("sad", 3)
-    h_vals = [0.0] * len(centers)
-    a_vals = [0.0] * len(centers)
-    s_vals = [0.0] * len(centers)
+    hap_i, ang_i, sad_i = label_idx.get("hap", 1), label_idx.get("ang", 2), label_idx.get("sad", 3)
+    h_vals, a_vals, s_vals = [0.0] * len(centers), [0.0] * len(centers), [0.0] * len(centers)
     dur_s = max(0.01, samples.size / SAMPLE_RATE)
-    use_batch = batch_size > 1 and infer_batch_fn is not None and fixed_samples > 0
-    if use_batch:
+
+    def store(center_idx, probs):
+        h_vals[center_idx] = float(probs[hap_i]) if hap_i < probs.size else 0.0
+        a_vals[center_idx] = float(probs[ang_i]) if ang_i < probs.size else 0.0
+        s_vals[center_idx] = float(probs[sad_i]) if sad_i < probs.size else 0.0
+
+    if batch_size > 1 and infer_batch_fn is not None and fixed_samples > 0:
         batch = np.zeros((batch_size, fixed_samples), dtype=np.float32)
         for pos in range(0, len(voiced), batch_size):
             if CANCELLED.is_set():
@@ -406,127 +404,126 @@ def run_ser_windows(samples, vad, infer_fn, id2label, total_frames, fixed_sample
             logits_batch = np.asarray(infer_batch_fn(batch), dtype=np.float32)
             if logits_batch.ndim != 2 or logits_batch.shape[0] < len(group):
                 raise RuntimeError("SER batched output shape mismatch")
-            probs_batch = softmax_last(logits_batch[: len(group)])
-            for row_idx, (center_idx, _, _) in enumerate(group):
-                probs = probs_batch[row_idx]
-                h_vals[center_idx] = float(probs[hap_i]) if hap_i < probs.size else 0.0
-                a_vals[center_idx] = float(probs[ang_i]) if ang_i < probs.size else 0.0
-                s_vals[center_idx] = float(probs[sad_i]) if sad_i < probs.size else 0.0
-            last_end = group[-1][2]
-            progress("Analyzing speech emotion", 0.78 + 0.20 * min(1.0, last_end / dur_s))
+            for (center_idx, _, _), probs in zip(group, softmax_last(logits_batch[: len(group)])):
+                store(center_idx, probs)
+            progress("Analyzing speech emotion", 0.78 + 0.20 * min(1.0, group[-1][2] / dur_s))
     else:
         for center_idx, start, end in voiced:
             if CANCELLED.is_set():
                 raise InterruptedError("Avatar AI analysis cancelled")
             norm = _prepare_ser_segment(samples, start, end, fixed_samples)
-            logits = infer_fn(norm[None, :])
-            probs = softmax_last(logits.astype(np.float32))
-            h_vals[center_idx] = float(probs[hap_i]) if hap_i < probs.size else 0.0
-            a_vals[center_idx] = float(probs[ang_i]) if ang_i < probs.size else 0.0
-            s_vals[center_idx] = float(probs[sad_i]) if sad_i < probs.size else 0.0
+            store(center_idx, softmax_last(infer_fn(norm[None, :]).astype(np.float32)))
             progress("Analyzing speech emotion", 0.78 + 0.20 * min(1.0, end / dur_s))
     grid = np.arange(total_frames, dtype=np.float32) / FRAME_RATE
-    hap = np.interp(grid, centers, h_vals).astype(np.float32)
-    ang = np.interp(grid, centers, a_vals).astype(np.float32)
-    sad = np.interp(grid, centers, s_vals).astype(np.float32)
-    return hap, ang, sad
+    return tuple(np.interp(grid, centers, vals).astype(np.float32) for vals in (h_vals, a_vals, s_vals))
 
 
-def _make_infer_fn(compiled):
+def _make_infer_fn(compiled, *, batched=False):
     if hasattr(compiled, "create_infer_request"):
         req = compiled.create_infer_request()
 
         def infer(batch):
             req.infer({0: batch})
-            return req.get_output_tensor(0).data[0]
+            out = req.get_output_tensor(0).data
+            return np.array(out, copy=True) if batched else out[0]
 
         return infer
-    return lambda batch: compiled([batch])[0][0]
-
-
-def _make_batch_infer_fn(compiled):
-    if hasattr(compiled, "create_infer_request"):
-        req = compiled.create_infer_request()
-
-        def infer(batch):
-            req.infer({0: batch})
-            return np.array(req.get_output_tensor(0).data, copy=True)
-
-        return infer
-    return lambda batch: np.asarray(compiled([batch])[0], dtype=np.float32)
+    return (lambda batch: np.asarray(compiled([batch])[0], dtype=np.float32)) if batched else (lambda batch: compiled([batch])[0][0])
 
 
 def separate_with_module(samples, mod, infer, *, submit=None, wait=None):
-    """Run MossFormer2 chunked feature->mask->ISTFT separation at 48 kHz and downsample to 16 kHz."""
+    """Stream MossFormer2 chunked separation at 48 kHz with O(1) working memory."""
     from scipy.signal import resample_poly
 
-    up_48k = resample_poly(samples, 3, 1).astype(np.float32)
-    chunk_len = int(mod.CHUNK)
-    stride = int(mod.STRIDE)
+    total_16k = int(samples.size)
+    if total_16k <= 0:
+        return np.zeros(0, dtype=np.float32)
+    total_48k, chunk_len, stride = total_16k * 3, int(mod.CHUNK), int(mod.STRIDE)
+    overlap, ctx_48, ctx_16 = chunk_len - stride, 96, 32
     window = np.minimum(np.arange(1, chunk_len + 1), np.arange(chunk_len, 0, -1)).astype(np.float32)
     window /= max(float(window.max()), 1e-6)
-    out = np.zeros(up_48k.size, dtype=np.float32)
-    weight = np.zeros(up_48k.size, dtype=np.float32)
-    use_async = submit is not None and wait is not None
-    in_flight = None
+    pending, weights = np.zeros(chunk_len, dtype=np.float32), np.zeros(chunk_len, dtype=np.float32)
+    out_16k, out_pos, ds_buf = np.zeros(total_16k, dtype=np.float32), 0, np.zeros(ctx_48, dtype=np.float32)
+    use_async, in_flight = submit is not None and wait is not None, None
 
-    def retire(item):
-        item_offset, item_count, item_padded, item_mask = item
+    def upsample_slice(offset_48, count_48):
+        start_16, end_16 = offset_48 // 3, (offset_48 + count_48 + 2) // 3
+        c0, c1 = max(0, start_16 - ctx_16), min(total_16k, end_16 + ctx_16)
+        pad_l, pad_r = ctx_16 - (start_16 - c0), ctx_16 - (c1 - end_16)
+        seg16 = samples[c0:c1]
+        if pad_l > 0 or pad_r > 0:
+            seg16 = np.pad(seg16, (pad_l, pad_r))
+        rel = ctx_48 + (offset_48 % 3)
+        return resample_poly(seg16, 3, 1).astype(np.float32)[rel : rel + count_48]
+
+    def emit_48k(block):
+        nonlocal ds_buf, out_pos
+        if block.size == 0:
+            return
+        ds_buf = np.concatenate((ds_buf, block))
+        n48 = ((ds_buf.size - 2 * ctx_48) // 3) * 3
+        if n48 > 0:
+            down = resample_poly(ds_buf[: ctx_48 + n48 + ctx_48], 1, 3).astype(np.float32)
+            n16 = min(n48 // 3, total_16k - out_pos)
+            out_16k[out_pos : out_pos + n16] = down[ctx_16 : ctx_16 + n16]
+            out_pos, ds_buf = out_pos + n16, ds_buf[n48:]
+
+    def retire(item_offset, item_count, item_padded, item_mask):
         if item_mask is None:
             est = np.zeros(chunk_len, dtype=np.float32)
         else:
-            if item_mask.ndim == 3:
-                item_mask = item_mask[0]
-            est = mod.masked_audio(item_padded[:, None], item_mask)[:, 0]
-        valid = est[:item_count]
-        w = window[:item_count]
-        out[item_offset : item_offset + item_count] += valid * w
-        weight[item_offset : item_offset + item_count] += w
+            est = mod.masked_audio(item_padded[:, None], item_mask[0] if item_mask.ndim == 3 else item_mask)[:, 0]
+        pending[:item_count] += est[:item_count] * window[:item_count]
+        weights[:item_count] += window[:item_count]
+        is_last = item_offset + stride >= total_48k
+        emitted = item_count if is_last else min(stride, item_count)
+        emit_48k(pending[:emitted] / np.maximum(weights[:emitted], 1e-4))
+        if not is_last:
+            pending[:overlap], pending[overlap:] = pending[stride:], 0.0
+            weights[:overlap], weights[overlap:] = weights[stride:], 0.0
+
+    def wait_in_flight():
+        nonlocal in_flight
+        prev, in_flight = in_flight, None
+        return prev, np.array(wait(), dtype=np.float32, copy=True)
 
     try:
-        for offset in range(0, up_48k.size, stride):
+        for offset in range(0, total_48k, stride):
             if CANCELLED.is_set():
                 raise InterruptedError("Avatar AI analysis cancelled")
-            seg = up_48k[offset : offset + chunk_len]
-            count = seg.size
+            count = min(chunk_len, total_48k - offset)
+            seg = upsample_slice(offset, count)
             padded = np.pad(seg, (0, chunk_len - count)) if count < chunk_len else seg
             if not use_async:
-                if not np.any(padded):
-                    retire((offset, count, padded, None))
-                else:
-                    feats = mod.features(padded)
-                    retire((offset, count, padded, np.asarray(infer(feats), dtype=np.float32)))
+                mask = np.asarray(infer(mod.features(padded)), dtype=np.float32) if np.any(padded) else None
+                retire(offset, count, padded, mask)
                 continue
             if not np.any(padded):
                 if in_flight is not None:
-                    prev_offset, prev_count, prev_padded = in_flight
-                    in_flight = None
-                    retire((prev_offset, prev_count, prev_padded, np.array(wait(), dtype=np.float32, copy=True)))
-                retire((offset, count, padded, None))
+                    prev, prev_mask = wait_in_flight()
+                    retire(*prev, prev_mask)
+                retire(offset, count, padded, None)
                 continue
             feats = mod.features(padded)
             if in_flight is not None:
-                prev_offset, prev_count, prev_padded = in_flight
-                in_flight = None
-                prev_mask = np.array(wait(), dtype=np.float32, copy=True)
+                prev, prev_mask = wait_in_flight()
                 submit(feats)
                 in_flight = (offset, count, padded)
-                retire((prev_offset, prev_count, prev_padded, prev_mask))
+                retire(*prev, prev_mask)
             else:
                 submit(feats)
                 in_flight = (offset, count, padded)
         if in_flight is not None:
-            prev_offset, prev_count, prev_padded = in_flight
-            in_flight = None
-            retire((prev_offset, prev_count, prev_padded, np.array(wait(), dtype=np.float32, copy=True)))
+            prev, prev_mask = wait_in_flight()
+            retire(*prev, prev_mask)
     finally:
         if in_flight is not None and wait is not None:
-            try:
+            with contextlib.suppress(Exception):
                 wait()
-            except Exception:
-                pass
-    cleaned_48k = out / np.maximum(weight, 1e-4)
-    return resample_poly(cleaned_48k, 1, 3).astype(np.float32)[: samples.size]
+    if out_pos < total_16k:
+        down = resample_poly(np.concatenate((ds_buf, np.zeros(ctx_48, dtype=np.float32))), 1, 3).astype(np.float32)
+        out_16k[out_pos:] = down[ctx_16 : ctx_16 + (total_16k - out_pos)]
+    return out_16k
 
 
 def maybe_separate_speech(samples, separator_xml, pack_dir, device="CPU", cache_dir=None):
@@ -645,7 +642,7 @@ def analyze_request(request, args, device="CPU"):
                     try:
                         hap, ang, sad = run_ser_windows(
                             samples, vad, None, id2label, total_frames, ser_samples,
-                            batch_size=ser_batch, infer_batch_fn=_make_batch_infer_fn(ser_model)
+                            batch_size=ser_batch, infer_batch_fn=_make_infer_fn(ser_model, batched=True)
                         )
                     except InterruptedError:
                         raise

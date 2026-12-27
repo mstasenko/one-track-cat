@@ -107,6 +107,22 @@ describe('prepareExportRequest', () => {
       .toBeLessThanOrEqual(2)
   })
 
+  it('zeroes the temporary SVG rasterization canvas backing store after toDataURL', async () => {
+    const seen = new Set<HTMLCanvasElement>()
+    getContextSpy.mockRestore()
+    getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+      seen.add(this)
+      return { drawImage } as unknown as CanvasRenderingContext2D
+    })
+    const svgOverlay: Overlay = {
+      id: 'svg-z', type: 'image', name: 'Sticker', path: '/sticker.svg',
+      start: 0, duration: 2, zIndex: 1, x: 0, y: 0, width: 0.2, height: 0.2, opacity: 1
+    }
+    await prepareExportRequest({ ...baseSession, overlays: [svgOverlay] }, '/out/z.mp4')
+    expect(seen.size).toBe(1)
+    for (const c of seen) expect([c.width, c.height]).toEqual([0, 0])
+  })
+
   it('rejects when an SVG image fails to load or 2D canvas rendering is unavailable', async () => {
     const svgOverlay: Overlay = {
       id: 'svg-bad', type: 'image', name: 'Broken', path: '/broken.svg',

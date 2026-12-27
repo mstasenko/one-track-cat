@@ -607,27 +607,25 @@ void test_view_keeps_mapping_alive_after_owner_destruction(
   remove_fixture(parent);
 }
 
-void test_anonymous_backing_and_two_call_slot_bound(
-    const std::filesystem::path& root) {
+void test_anonymous_backing_and_two_call_slot_bound(const std::filesystem::path& root) {
   const auto parent = scratch(root);
   {
-    FlashHistoryOwner owner(parent,
-                            otc::upscale::flashHistoryPolicy(FlashMode::base, 0U),
-                            2U, 0U, 2U);
-    assert(owner.is_anonymous());
-    assert(owner.metadata().capacityWindows == 4U);
-    assert(!std::filesystem::exists(owner.k_path()));
-    assert(!std::filesystem::exists(owner.v_path()));
+    FlashHistoryOwner owner(parent, otc::upscale::flashHistoryPolicy(FlashMode::base, 0U), 2U, 0U, 2U);
+    assert(owner.is_anonymous() && owner.metadata().capacityWindows == 4U);
+    assert(!std::filesystem::exists(owner.k_path()) && !std::filesystem::exists(owner.v_path()));
     assert(directory_empty(owner.directory()));
-    auto k = current(4U, 0x3F80U);
-    auto v = current(4U, 0x4000U);
+    auto k = current(4U, 0x3F80U), v = current(4U, 0x4000U);
     auto p = pooled(4U, 0.25F);
     owner.update(k.data(), v.data(), 4U, p.data());
+    owner.evict_clean_pages();
+    {
+      const auto view = owner.view();
+      assert(view.windows() == 4U && view.k()[0] == 0x3F80U && view.v()[0] == 0x4000U);
+    }
+    owner.evict_clean_pages();
     auto terminal = pooled(4U, 0.75F);
-    const auto merged = owner.update(
-        FlashHistoryUpdate{nullptr, nullptr, 4U, terminal.data(), {}, true});
-    assert(merged.size() == 12U * 8U * 128U);
-    assert(owner.metadata().released);
+    const auto merged = owner.update(FlashHistoryUpdate{nullptr, nullptr, 4U, terminal.data(), {}, true});
+    assert(merged.size() == 12U * 8U * 128U && owner.metadata().released);
   }
   assert(directory_empty(parent));
   rejects([&] {

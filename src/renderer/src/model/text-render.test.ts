@@ -61,4 +61,21 @@ describe('text export bitmap', () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
     await expect(renderTextBitmap(overlay(), 320, 180)).rejects.toThrow('Canvas text renderer is unavailable')
   })
+
+  it('zeroes temporary 2D canvas dimensions after rendering and on failure', async () => {
+    const seen = new Set<HTMLCanvasElement>()
+    const { context } = canvasContext()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+      seen.add(this)
+      return context
+    })
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+      .mockReturnValueOnce('data:image/png;base64,AA==')
+      .mockImplementationOnce(() => { throw new Error('encode failed') })
+
+    await renderTextBitmap(overlay(), 320, 180)
+    await expect(renderTextBitmap(overlay(), 320, 180)).rejects.toThrow('encode failed')
+    expect(seen.size).toBeGreaterThanOrEqual(4)
+    for (const c of seen) expect([c.width, c.height]).toEqual([0, 0])
+  })
 })

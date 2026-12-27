@@ -113,28 +113,18 @@ class FlashDecoderSession::Impl final {
         FlashDecoderRole::frame, tiles_, FlashOutputCheck::none);
     checkRoom(core, "after frame compilation");
 
-    const ov::Shape frontHigh{1, 512, tiles_.geometry.workingHeight / 8U,
-                              tiles_.geometry.workingWidth / 8U};
-    const ov::Shape frontLow{1, 256, tiles_.compactRows, tiles_.compactWidth};
+    frontHigh_ = {1, 512, tiles_.geometry.workingHeight / 8U,
+                  tiles_.geometry.workingWidth / 8U};
+    frontLow_ = {1, 256, tiles_.compactRows, tiles_.compactWidth};
     for (std::size_t group = 0; group < 2; ++group) {
-      const ov::Shape shape = group == 0 ? frontHigh : frontLow;
+      const ov::Shape& shape = group == 0 ? frontHigh_ : frontLow_;
       auto zero = zeroHost(shape);
       for (std::size_t i = 3 * group; i < 3 * group + 3; ++i) {
         frontStates_[0][i] = allocateFront(shape);
         zero.copy_to(frontStates_[0][i]);
-        frontStates_[1][i] = allocateFront(shape);
-        frontResiduals_[i] = allocateFront(shape);
       }
     }
-    middle_ = allocateFront(frontLow);
-    compact_ = allocate({1, 256, tiles_.tileCompactRows, tiles_.compactWidth});
-    growthMiddle_ = allocate(growthShape_);
-    rawFrame_ = allocate(rawFrameShape_);
     hostRaw_ = ov::Tensor(ov::element::bf16, rawFrameShape_);
-    for (std::size_t i = 0; i < 3; ++i) {
-      free_[i] = allocateTileHistory();
-      growthResiduals_[i] = allocate(growthShape_);
-    }
     const auto zero = zeroHost(growthShape_);
     past_.resize(tiles_.lanes);
     for (auto& lane : past_)
@@ -188,9 +178,45 @@ class FlashDecoderSession::Impl final {
     grow_->gpu->suspend();
     if (grow_->combinedCheck) grow_->combinedCheck->suspend();
     frame_->gpu->suspend();
+    // Release non-causal scratch and inactive ping-pong roots (~2.67 GB pinned
+    // host USM + ~207-343 MB VRAM at 4K) while Denoiser or RIFE owns the GPU.
+    const auto inactive = 1U - frontCurrent_;
+    for (std::size_t i = 0; i < 6; ++i) {
+      frontStates_[inactive][i] = ov::Tensor{};
+      frontResiduals_[i] = ov::Tensor{};
+    }
+    middle_ = ov::Tensor{};
+    compact_ = ov::Tensor{};
+    growthMiddle_ = ov::Tensor{};
+    rawFrame_ = ov::Tensor{};
+    for (std::size_t i = 0; i < 3; ++i) {
+      free_[i] = ov::Tensor{};
+      growthResiduals_[i] = ov::Tensor{};
+    }
+    for (auto& frame : frames_) std::vector<float>().swap(frame);
+    for (auto& frame : framesRgb8_) std::vector<std::uint8_t>().swap(frame);
   }
 
  private:
+  void ensureScratch() {
+    const auto next = 1U - frontCurrent_;
+    for (std::size_t group = 0; group < 2; ++group) {
+      const ov::Shape& shape = group == 0 ? frontHigh_ : frontLow_;
+      for (std::size_t i = 3 * group; i < 3 * group + 3; ++i) {
+        if (!frontStates_[next][i]) frontStates_[next][i] = allocateFront(shape);
+        if (!frontResiduals_[i]) frontResiduals_[i] = allocateFront(shape);
+      }
+    }
+    if (!middle_) middle_ = allocateFront(frontLow_);
+    if (!compact_) compact_ = allocate({1, 256, tiles_.tileCompactRows, tiles_.compactWidth});
+    if (!growthMiddle_) growthMiddle_ = allocate(growthShape_);
+    if (!rawFrame_) rawFrame_ = allocate(rawFrameShape_);
+    for (std::size_t i = 0; i < 3; ++i) {
+      if (!free_[i]) free_[i] = allocateTileHistory();
+      if (!growthResiduals_[i]) growthResiduals_[i] = allocate(growthShape_);
+    }
+  }
+
   template <class Scatter, class Publish>
   void runParents(const ov::Tensor& packed, Scatter&& scatter, Publish&& publish,
                   const Progress& progress) {
@@ -198,6 +224,7 @@ class FlashDecoderSession::Impl final {
     try {
       if (parent_ >= plan_.requestedLatents())
         throw std::logic_error("FlashVSR+ decoder consumer or parent count differs");
+      ensureScratch();
       if (progress) progress(0, past_.size());
       runFront(packed);
       for (std::size_t lane = 0; lane < past_.size(); ++lane) {
@@ -323,7 +350,7 @@ class FlashDecoderSession::Impl final {
   FlashDecoderPlan tiles_;
   std::size_t height_, width_, parent_ = 0, frontCurrent_ = 0;
   const bool useHostTileHistory_;
-  ov::Shape growthShape_, rawFrameShape_;
+  ov::Shape growthShape_, rawFrameShape_, frontHigh_, frontLow_;
   bool failed_ = false;
   std::array<std::array<ov::Tensor, 6>, 2> frontStates_;
   std::array<ov::Tensor, 6> frontResiduals_;

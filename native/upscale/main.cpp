@@ -517,8 +517,8 @@ class RifeSession final {
   }
 
   void suspend() {
-    // The GPU plugin retains inference buffers in the compiled model, not
-    // just the request. Both must retire before Flash resumes on a 12GB GPU.
+    // CPU RIFE holds no GPU VRAM; keep it compiled across Flash calls.
+    if (device_ == "CPU") return;
     request_.reset();
 #if OTC_FLASH_EXECUTABLE_CACHE
     if (compiled_ && gpuFast_ && executableBlob_.empty()) {

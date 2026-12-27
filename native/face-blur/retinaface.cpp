@@ -253,8 +253,13 @@ class RetinaFaceDetector::Impl {
     const int width = roundUp32(frameWidth);
     const int height = roundUp32(frameHeight);
     if (frame.width != width || frame.height != height) {
-      const int modelWidth = roundUp32(width * frameScale);
-      const int modelHeight = roundUp32(height * frameScale);
+      constexpr double kMaxFramePassPixels = 4800.0 * 2720.0;
+      const double area = static_cast<double>(width) * static_cast<double>(height);
+      const double scale = area > 0.0
+          ? std::min(static_cast<double>(frameScale), std::sqrt(kMaxFramePassPixels / area))
+          : static_cast<double>(frameScale);
+      const int modelWidth = std::max(32, roundUp32(width * scale));
+      const int modelHeight = std::max(32, roundUp32(height * scale));
       // Anchors of the model input, normalised, so the decode maps them straight onto the padded frame.
       FramePass pass{width, height, compileFrameModel(core, modelXml, deviceName, width, height, modelWidth, modelHeight),
                      {}, retinaFaceAnchors(modelWidth, modelHeight), {}, {}};
@@ -380,6 +385,10 @@ void RetinaFaceDetector::cancelSingleFrame(std::size_t slot) noexcept {
   if (slot >= 2U || !impl_->asyncInFlight[slot]) return;
   try { impl_->requests[slot].wait(); } catch (...) {}
   impl_->asyncInFlight[slot] = false;
+}
+
+void RetinaFaceDetector::releaseDetailPass() noexcept {
+  impl_->frame = Impl::FramePass{};
 }
 
 std::vector<Detection> RetinaFaceDetector::detectUnclipped(const std::vector<std::uint8_t>& rgb,

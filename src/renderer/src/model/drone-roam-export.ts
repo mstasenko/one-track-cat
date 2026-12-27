@@ -120,26 +120,33 @@ export async function renderDroneRoamToWebm(
   const outCanvas = document.createElement('canvas')
   outCanvas.width = bbox.pixelWidth
   outCanvas.height = bbox.pixelHeight
-  const ctx = outCanvas.getContext('2d', { willReadFrequently: true })
-  if (!ctx) throw new Error('2D canvas is unavailable for drone roam export')
-
-  const renderer = await createAvatarRenderer(glCanvas, { photoUrl, coatUrl, preserveDrawingBuffer: true })
-  // One roam frame: the drone rendered alone on the GL canvas, scaled into the roam box at its position at that time.
-  const drawFrame = (localTime: number): void => {
-    ctx.clearRect(0, 0, bbox.pixelWidth, bbox.pixelHeight)
-    const sample = evaluateScreenRoam(localTime, overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, box)
-    if (!sample) return
-    renderer.draw({ soloDrone: true, pet: overlay.avatar.pet, lighting: overlay.avatar.lighting, time: localTime, droneBank: sample.bank }, 0.5)
-    const [droneW, droneH] = soloDroneSize(overlay.height, sample.scale, session.canvas)
-    const drawW = (droneW / bbox.width) * bbox.pixelWidth
-    const drawH = (droneH / bbox.height) * bbox.pixelHeight
-    const cx = ((sample.x - bbox.x) / bbox.width) * bbox.pixelWidth
-    const cy = ((sample.y - bbox.y) / bbox.height) * bbox.pixelHeight
-    ctx.drawImage(glCanvas, cx - drawW * 0.5, cy - drawH * 0.5, drawW, drawH)
-  }
+  let renderer: Awaited<ReturnType<typeof createAvatarRenderer>> | null = null
   let encodeId: string | null = null
   let pendingWrite: Promise<void> | null = null
   try {
+    const ctx = outCanvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx) throw new Error('2D canvas is unavailable for drone roam export')
+
+    renderer = await createAvatarRenderer(glCanvas, {
+      photoUrl,
+      coatUrl,
+      preserveDrawingBuffer: true,
+      loseContextOnDispose: true
+    })
+    const activeRenderer = renderer
+    // One roam frame: the drone rendered alone on the GL canvas, scaled into the roam box at its position at that time.
+    const drawFrame = (localTime: number): void => {
+      ctx.clearRect(0, 0, bbox.pixelWidth, bbox.pixelHeight)
+      const sample = evaluateScreenRoam(localTime, overlay.duration, overlay.avatar.droneSeed, overlay.avatar.pet, box)
+      if (!sample) return
+      activeRenderer.draw({ soloDrone: true, pet: overlay.avatar.pet, lighting: overlay.avatar.lighting, time: localTime, droneBank: sample.bank }, 0.5)
+      const [droneW, droneH] = soloDroneSize(overlay.height, sample.scale, session.canvas)
+      const drawW = (droneW / bbox.width) * bbox.pixelWidth
+      const drawH = (droneH / bbox.height) * bbox.pixelHeight
+      const cx = ((sample.x - bbox.x) / bbox.width) * bbox.pixelWidth
+      const cy = ((sample.y - bbox.y) / bbox.height) * bbox.pixelHeight
+      ctx.drawImage(glCanvas, cx - drawW * 0.5, cy - drawH * 0.5, drawW, drawH)
+    }
     encodeId = await api.encodeStart({ width: bbox.pixelWidth, height: bbox.pixelHeight, fps })
     for (let i = 0; i < totalFrames; i += 1) {
       throwIfSignalAborted(signal)
@@ -175,7 +182,7 @@ export async function renderDroneRoamToWebm(
     if (encodeId) await api.encodeCancel(encodeId).catch(() => undefined)
     throw error
   } finally {
-    renderer.dispose()
+    renderer?.dispose()
     glCanvas.width = 0
     glCanvas.height = 0
     outCanvas.width = 0

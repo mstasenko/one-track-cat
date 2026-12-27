@@ -360,6 +360,10 @@ int main(int argc, char** argv) {
         if (effectIndex < 0) {
           drainPending();
           if (stopRequested != 0) break;
+          if (detector) {
+            if (!effects.empty() && timestamp >= effects.back().endSeconds) detector.reset();
+            else detector->releaseDetailPass();
+          }
           lastProcessingMode = ProcessingMode::none;
           tracker.reset();
           previousSceneSample.clear();
@@ -378,11 +382,13 @@ int main(int argc, char** argv) {
         if (cachedDetections) {
           drainPending();
           if (stopRequested != 0) break;
+          if (detector && !effect->detail) detector->releaseDetailPass();
           finalizeFrame(frame, globalFrame, timestamp, effectIndex, effect, *cachedDetections, true);
           frameIndex += 1U;
           continue;
         }
         RetinaFaceDetector& activeDetector = ensureDetector();
+        if (!effect->detail) activeDetector.releaseDetailPass();
         if (!effect->detail && activeDetector.supportsAsyncSingleFrame()) {
           // Submit frame k+1 before waiting on k so GPU inference overlaps tracking/blur/write.
           if (pending.frame.size() != frameBytes) pending.frame.resize(frameBytes);

@@ -1,9 +1,11 @@
 """Intel discrete GPU OpenVINO discovery and safe compilation helpers."""
 import ctypes
+import gc
 import os
 from pathlib import Path
 import stat
 import sys
+import traceback
 
 
 _SYSTEM_INTEL_ICDS = (
@@ -145,7 +147,7 @@ def compile_batched_model(
     Returns ``(compiled, used_gpu, batch_size)`` where ``batch_size`` is 0 on CPU.
     """
     if device != "CPU":
-        last_err = None
+        last_err = ""
         for shape, attempt_cache in _gpu_compile_candidates(batched_shape, cache_dir, single_shape):
             gpu_cfg = {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_PRECISION_HINT": gpu_precision}
             if attempt_cache:
@@ -154,7 +156,9 @@ def compile_batched_model(
                 compiled = core.compile_model(_load_shaped_model(core, model_or_path, shape), device, gpu_cfg)
                 return compiled, True, int(shape[0])
             except Exception as err:
-                last_err = err
+                last_err = str(err)
+                traceback.clear_frames(err.__traceback__)
+            gc.collect()
         print(f"Avatar GPU compile fallback to CPU: {last_err}", file=sys.stderr, flush=True)
 
     cpu_cfg = {"PERFORMANCE_HINT": "LATENCY"}
@@ -175,7 +179,7 @@ def compile_model(
 ):
     """Compile on discrete Intel GPU with cache retry and automatic CPU fallback."""
     if device != "CPU":
-        last_err = None
+        last_err = ""
         for shape, attempt_cache in _gpu_compile_candidates(static_shape, cache_dir):
             gpu_cfg = {"PERFORMANCE_HINT": "LATENCY", "INFERENCE_PRECISION_HINT": gpu_precision}
             if attempt_cache:
@@ -183,7 +187,9 @@ def compile_model(
             try:
                 return core.compile_model(_load_shaped_model(core, model_or_path, shape), device, gpu_cfg), True
             except Exception as err:
-                last_err = err
+                last_err = str(err)
+                traceback.clear_frames(err.__traceback__)
+            gc.collect()
         print(f"Avatar GPU compile fallback to CPU: {last_err}", file=sys.stderr, flush=True)
 
     cpu_cfg = {"PERFORMANCE_HINT": "LATENCY"}

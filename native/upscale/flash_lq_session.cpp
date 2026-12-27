@@ -67,12 +67,10 @@ class FlashLqSession::Impl final {
     const auto& bins = modeBins(mode);
     startup_ = std::make_unique<ProjectionStage>(core, context_, assets,
         kFlashLqStartupXml, bins[0], kFlashLqStartupWeights, FlashLqRole::startup, geometry_);
-    for (std::size_t i = 0; i < cache1_.size(); ++i) {
-      cache1_[i] = flashDeviceTensor(context_, ov::element::bf16,
-          {1, 768, 2, geometry_.tokenHeight, geometry_.tokenWidth});
-      cache2_[i] = flashDeviceTensor(context_, ov::element::bf16,
-          {1, 2048, 2, geometry_.tokenHeight, geometry_.tokenWidth});
-    }
+    cache1_[0] = flashDeviceTensor(context_, ov::element::bf16,
+        {1, 768, 2, geometry_.tokenHeight, geometry_.tokenWidth});
+    cache2_[0] = flashDeviceTensor(context_, ov::element::bf16,
+        {1, 2048, 2, geometry_.tokenHeight, geometry_.tokenWidth});
   }
 
   void start(const ov::Tensor& frame) {
@@ -98,6 +96,12 @@ class FlashLqSession::Impl final {
     if (failed_ || !started_) throw std::logic_error("FlashVSR+ LQ stream is not ready");
     const auto next = 1U - current_;
     try {
+      if (!cache1_[next])
+        cache1_[next] = flashDeviceTensor(context_, ov::element::bf16,
+            {1, 768, 2, geometry_.tokenHeight, geometry_.tokenWidth});
+      if (!cache2_[next])
+        cache2_[next] = flashDeviceTensor(context_, ov::element::bf16,
+            {1, 2048, 2, geometry_.tokenHeight, geometry_.tokenWidth});
       prefix_->gpu->run({{"video", frames}, {"old_cache1", cache1_[current_]}},
           {{"cache1", cache1_[next]}, {"cache2", cache2_[next]}});
       suffix_->gpu->run({{"old_cache2", cache2_[current_]}, {"current_cache2", cache2_[next]}},
@@ -114,6 +118,9 @@ class FlashLqSession::Impl final {
     if (startup_) startup_->gpu->suspend();
     if (prefix_) prefix_->gpu->suspend();
     if (suffix_) suffix_->gpu->suspend();
+    // Drop inactive ping-pong outputs (~368 MB VRAM at 4K); current_ holds causal state.
+    cache1_[1U - current_] = ov::Tensor{};
+    cache2_[1U - current_] = ov::Tensor{};
   }
 
  private:

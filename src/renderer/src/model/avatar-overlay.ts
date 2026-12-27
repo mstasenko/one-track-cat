@@ -372,7 +372,12 @@ async function renderAvatarUnpersisted(
   const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height
-  const renderer = await createAvatarRenderer(canvas, { photoUrl, coatUrl, preserveDrawingBuffer: true })
+  const renderer = await createAvatarRenderer(canvas, {
+    photoUrl,
+    coatUrl,
+    preserveDrawingBuffer: true,
+    loseContextOnDispose: true
+  })
   const box = { x: overlay.x, y: overlay.y, width: overlay.width, height: overlay.height }
   const poseAt = (i: number) => applyAvatarSettings(performance.pose(i / fps), overlay.avatar, i / fps, overlay.duration, box)
   const softwareWebgl = gpuDiag?.gpuCompositing === 'disabled_off'

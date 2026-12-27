@@ -18,7 +18,8 @@ describe('export transition frames', () => {
 
   it('draws with one runner and replaces it after a lost context', () => {
     let lost = false
-    const gl = { isContextLost: () => lost }
+    const loseContext = vi.fn()
+    const gl = { isContextLost: () => lost, getExtension: () => ({ loseContext }) }
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(gl as never)
     expect(renderTransitionFrame(frame)).toHaveLength(6)
     renderTransitionFrame(frame)
@@ -26,6 +27,8 @@ describe('export transition frames', () => {
     expect(runner.renderExport).toHaveBeenCalledWith('blinds', 0.25, 2, 2, frame.pictures)
     lost = true
     renderTransitionFrame(frame)
+    expect(runner.dispose).toHaveBeenCalledTimes(1)
+    expect(loseContext).not.toHaveBeenCalled()
     expect(createTransitionRunner).toHaveBeenCalledTimes(2)
   })
 
@@ -36,6 +39,8 @@ describe('export transition frames', () => {
       const gl = { isContextLost: () => false, getExtension: () => ({ loseContext }) }
       vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(gl as never)
       renderTransitionFrame(frame)
+      runner.dispose.mockClear()
+      loseContext.mockClear()
       const created = vi.mocked(createTransitionRunner).mock.calls.length
       vi.advanceTimersByTime(29_000)
       renderTransitionFrame(frame)

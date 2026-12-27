@@ -132,7 +132,8 @@ export const AVATAR_MAX_AUDIO_SECONDS = 7200
 export async function analyzeSpeechStream(
   stream: Readable,
   rate = 16000,
-  maxFrames = AVATAR_MAX_AUDIO_SECONDS * 100 + 1
+  maxFrames = AVATAR_MAX_AUDIO_SECONDS * 100 + 1,
+  onChunk?: (chunk: Buffer) => void | Promise<void>
 ): Promise<AvatarSpeechRawFrame[]> {
   const frames: AvatarSpeechRawFrame[] = []
   const re = new Float64Array(FFT_SIZE)
@@ -163,6 +164,7 @@ export async function analyzeSpeechStream(
   }
 
   for await (const chunk of stream as AsyncIterable<Buffer>) {
+    if (onChunk) await onChunk(chunk)
     // Once the frame cap is reached, drain remaining PCM without growing the ring.
     if (frames.length >= maxFrames) {
       leftover = Buffer.alloc(0)

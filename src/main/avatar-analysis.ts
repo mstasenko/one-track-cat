@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import { createWriteStream } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -281,27 +282,33 @@ async function runSpeechExtractWithOptionalPcm(
     child.once('error', reject)
     child.once('close', resolve)
   })
+  const drainAbort = new AbortController()
   const writer = pcmPath ? createWriteStream(pcmPath, { mode: 0o600 }) : null
   const writeDone = writer
     ? new Promise<void>((resolve, reject) => {
       writer.once('finish', resolve)
-      writer.once('error', reject)
+      writer.on('error', (err) => {
+        reject(err)
+        drainAbort.abort(err)
+      })
     })
     : Promise.resolve()
-  if (writer) {
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (!writer.write(chunk)) {
-        child.stdout.pause()
-        writer.once('drain', () => { child.stdout.resume() })
+  const writeChunk = writer
+    ? async (chunk: Buffer): Promise<void> => {
+      if (writer.errored) throw writer.errored
+      if (!writer.destroyed && !writer.write(chunk)) {
+        await once(writer, 'drain', { signal: drainAbort.signal })
       }
-    })
-    child.stdout.once('end', () => { writer.end() })
-  }
+    }
+    : undefined
   try {
-    const [speechFrames, code] = await Promise.all([analyzeSpeechStream(child.stdout, AVATAR_AUDIO_RATE), done, writeDone])
+    const speechTask = analyzeSpeechStream(child.stdout, AVATAR_AUDIO_RATE, undefined, writeChunk)
+      .finally(() => { if (writer && !writer.destroyed) writer.end() })
+    const [speechFrames, code] = await Promise.all([speechTask, done, writeDone])
     if (code !== 0) throw new Error(`Avatar audio analysis failed: ${stderr.trim() || `exit ${code}`}`)
     return speechFrames
   } finally {
+    drainAbort.abort()
     writer?.destroy()
     killIfAlive(child)
   }

@@ -81,7 +81,7 @@ function bindMeshLayout(gl: WebGL2RenderingContext): void {
 
 export async function createAvatarRenderer(
   canvas: HTMLCanvasElement,
-  options: { photoUrl: string; coatUrl: string; preserveDrawingBuffer?: boolean }
+  options: { photoUrl: string; coatUrl: string; preserveDrawingBuffer?: boolean; loseContextOnDispose?: boolean }
 ): Promise<AvatarRenderer> {
   const context = canvas.getContext('webgl2', {
     alpha: true,
@@ -131,6 +131,9 @@ export async function createAvatarRenderer(
       readbackCanvas.height = 0
       readbackCanvas = null
       readbackCtx = null
+    }
+    if (options.loseContextOnDispose && !gl.isContextLost()) {
+      gl.getExtension('WEBGL_lose_context')?.loseContext()
     }
   }
 

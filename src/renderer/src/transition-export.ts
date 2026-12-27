@@ -7,8 +7,11 @@ let idle: ReturnType<typeof setTimeout> | undefined
 const idleReleaseMs = 30_000
 
 function release(): void {
-  state?.runner.dispose()
-  state?.gl.getExtension('WEBGL_lose_context')?.loseContext()
+  clearTimeout(idle)
+  idle = undefined
+  if (!state) return
+  state.runner.dispose()
+  if (!state.gl.isContextLost()) state.gl.getExtension('WEBGL_lose_context')?.loseContext()
   state = undefined
 }
 
@@ -18,6 +21,7 @@ function release(): void {
  */
 export function renderTransitionFrame(frame: TransitionFrameRequest): Uint8Array {
   if (!state || state.gl.isContextLost()) {
+    if (state) release()
     const gl = document.createElement('canvas').getContext('webgl2', { antialias: false, depth: false })
     if (!gl) throw new Error('WebGL2 is unavailable, so this transition cannot be exported')
     state = { gl, runner: createTransitionRunner(gl) }

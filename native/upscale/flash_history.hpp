@@ -149,6 +149,8 @@ class FlashHistoryOwner final {
   // Re-sync an already committed pair.  This is useful before a phase switch
   // or asynchronous prefetch, and rejects live views to keep lifetime explicit.
   void flush();
+  // Drop clean mapped PTEs and advise page-cache eviction once a view is consumed.
+  void evict_clean_pages() noexcept;
   void retire();
 
   FlashHistoryMetadata metadata() const noexcept;

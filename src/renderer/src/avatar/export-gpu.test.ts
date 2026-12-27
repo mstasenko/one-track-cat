@@ -425,6 +425,25 @@ describe('static desk split and WebGL2 export session hooks', sculptSuite, () =>
       expect(gl.deleteVertexArray).toHaveBeenCalledTimes(1)
       expect(renderer.createExportSession?.(0, 4)).toBeNull()
       renderer.dispose()
+
+      const loseContext = vi.fn()
+      const glWithLose = makeFullMockGl({ getExtension: vi.fn((name: string) => (name === 'WEBGL_lose_context' ? { loseContext } : null)) })
+      vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(((kind: string) => {
+        if (kind === 'webgl2') return glWithLose as unknown as WebGL2RenderingContext
+        return {
+          clearRect: vi.fn(),
+          drawImage: vi.fn(),
+          getImageData: (_x: number, _y: number, w: number, h: number) => ({
+            width: w, height: h, data: w === 1024 ? coatPixels : portrait.data
+          })
+        } as unknown as CanvasRenderingContext2D
+      }) as typeof HTMLCanvasElement.prototype.getContext)
+      const rDefault = await createAvatarRenderer(canvas, { photoUrl: 'media:///t.jpg', coatUrl: 'media:///coat.jpg' })
+      rDefault.dispose()
+      expect(loseContext).not.toHaveBeenCalled()
+      const rExport = await createAvatarRenderer(canvas, { photoUrl: 'media:///t.jpg', coatUrl: 'media:///coat.jpg', loseContextOnDispose: true })
+      rExport.dispose()
+      expect(loseContext).toHaveBeenCalledTimes(1)
     } finally {
       vi.stubGlobal('Image', origImage)
       vi.restoreAllMocks()
