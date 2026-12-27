@@ -115,15 +115,52 @@ class CiOpenvinoBuildTests(unittest.TestCase):
                 MODULE._merge_cache_archives()
 
     def test_link_gate_rejects_misses_and_partial_object_coverage(self):
+        allowed = "../source/src/plugins/intel_gpu/src/kernel_selector/primitive_db.cpp"
         before = {"direct_cache_hit": 0, "preprocessed_cache_hit": 0,
                   "cache_miss": 0}
         with self.assertRaisesRegex(MODULE.BuildError, "compiler cache misses"):
             MODULE._cache_gate(before, {**before, "cache_miss": 1}, 1)
+        with self.assertRaisesRegex(MODULE.BuildError, r"compiler cache misses: 1 \(.*other\.cpp\)"):
+            MODULE._cache_gate(before, {**before, "cache_miss": 1}, 1, ("../source/src/other.cpp",))
+        with self.assertRaisesRegex(MODULE.BuildError, "compiler cache misses"):
+            MODULE._cache_gate(before, {**before, "cache_miss": 2}, 2, (allowed, allowed))
         with self.assertRaisesRegex(MODULE.BuildError, "cover 2 of 3"):
             MODULE._cache_gate(before, {**before, "direct_cache_hit": 2}, 3)
-        MODULE._cache_gate(before, {**before, "direct_cache_hit": 3}, 3)
-        MODULE._cache_gate(before, {**before, "preprocessed_cache_hit": 3,
-                                    "direct_cache_miss": 3}, 3)
+        with self.assertRaisesRegex(MODULE.BuildError, "cover 1 of 3"):
+            MODULE._cache_gate(before, {**before, "direct_cache_hit": 1, "cache_miss": 1}, 3, (allowed,))
+        self.assertEqual(MODULE._cache_gate(before, {**before, "direct_cache_hit": 3}, 3), (3, 0))
+        self.assertEqual(MODULE._cache_gate(
+            before, {**before, "direct_cache_hit": 2, "cache_miss": 1}, 3, (allowed,)
+        ), (2, 1))
+        self.assertEqual(MODULE._cache_gate(before, {**before, "preprocessed_cache_hit": 3,
+                                    "direct_cache_miss": 3}, 3), (3, 0))
+
+    def test_missed_sources_reads_new_stats_entries_from_offset(self):
+        with tempfile.TemporaryDirectory(prefix="ci-openvino-stats-") as directory:
+            stats_log = Path(directory) / "stats.log"
+            self.assertEqual(MODULE._missed_sources(stats_log, 0), ())
+            prefix = "# ../source/src/prior.cpp\ncache_miss\n"
+            stats_log.write_text(prefix, encoding="utf-8")
+            offset = stats_log.stat().st_size
+            self.assertEqual(MODULE._missed_sources(stats_log, offset), ())
+            tail = (
+                "# ../source/src/hit.cpp\ndirect_cache_hit\n"
+                "# ../source/src/pre.cpp\ndirect_cache_miss\npreprocessed_cache_hit\n"
+                "# ..\\source\\src\\plugins\\intel_gpu\\src\\kernel_selector\\primitive_db.cpp\n"
+                "direct_cache_miss\npreprocessed_cache_miss\ncache_miss\n"
+                "#\ncache_miss\n"
+            )
+            stats_log.write_text(prefix + tail, encoding="utf-8")
+            missed = MODULE._missed_sources(stats_log, offset)
+            self.assertEqual(missed, (
+                "..\\source\\src\\plugins\\intel_gpu\\src\\kernel_selector\\primitive_db.cpp",
+                "",
+            ))
+            self.assertEqual(
+                MODULE._allowed_miss(missed[0]),
+                "src/plugins/intel_gpu/src/kernel_selector/primitive_db.cpp",
+            )
+            self.assertIsNone(MODULE._allowed_miss(missed[1]))
 
     def test_configure_forces_pch_off_and_pins_stats_log(self):
         with tempfile.TemporaryDirectory(prefix="ci-openvino-configure-") as directory:
@@ -167,12 +204,19 @@ class CiOpenvinoBuildTests(unittest.TestCase):
                                 env=environment, capture=True)
             objects = MODULE._objects(graph)
             self.assertEqual(len(objects), 1)
+            stats_log = paths["ccache"] / "stats.log"
+            cold_offset = stats_log.stat().st_size if stats_log.is_file() else 0
             MODULE._run(["ninja", "-C", str(cmake), "-j", "4", "fixture"], env=environment)
+            cold_missed = MODULE._missed_sources(stats_log, cold_offset)
+            self.assertEqual(len(cold_missed), 1)
+            self.assertTrue(cold_missed[0].endswith("fixture.c"))
             MODULE._run(["ninja", "-C", str(cmake), "-t", "clean"], env=environment)
+            warm_offset = stats_log.stat().st_size
             before = MODULE._stats(environment)
             MODULE._run(["ninja", "-C", str(cmake), "-j", "4", "fixture"], env=environment)
             after = MODULE._stats(environment)
-            MODULE._cache_gate(before, after, len(objects))
+            self.assertEqual(MODULE._missed_sources(stats_log, warm_offset), ())
+            MODULE._cache_gate(before, after, len(objects), MODULE._missed_sources(stats_log, warm_offset))
 
 
 if __name__ == "__main__":

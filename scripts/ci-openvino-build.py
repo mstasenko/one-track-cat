@@ -20,6 +20,11 @@ SHARDS = 4
 JOBS = 4
 MAX_ARCHIVE_BYTES = 512 * 1024**2
 MAX_MEMBER_BYTES = 128 * 1024**2
+# Upstream primitive_db_gen.py builds ks_primitive_db.inc from unsorted glob.glob(),
+# so different CI runners' ext4 directory order can cause a single miss on this TU.
+ALLOWED_LINK_MISSES = frozenset({
+    "src/plugins/intel_gpu/src/kernel_selector/primitive_db.cpp",
+})
 
 
 def _load(filename: str, name: str):
@@ -144,14 +149,49 @@ def _stats(env: dict[str, str]) -> dict[str, int]:
     return {key: int(value[key]) for key in required}
 
 
-def _cache_gate(before: dict[str, int], after: dict[str, int], expected: int) -> int:
+def _missed_sources(stats_log: Path, offset: int) -> tuple[str, ...]:
+    if not stats_log.is_file():
+        return ()
+    with stats_log.open("rb") as stream:
+        stream.seek(offset)
+        text = stream.read().decode("utf-8", errors="replace")
+    missed: list[str] = []
+    current = ""
+    for line in text.splitlines():
+        if line.startswith("#"):
+            current = line[1:].strip()
+        elif line.strip() == "cache_miss":
+            missed.append(current)
+    return tuple(missed)
+
+
+def _allowed_miss(source: str) -> str | None:
+    normalized = source.replace("\\", "/")
+    for path in ALLOWED_LINK_MISSES:
+        if normalized == path or normalized.endswith(f"/{path}"):
+            return path
+    return None
+
+
+def _cache_gate(before: dict[str, int], after: dict[str, int], expected: int,
+                missed_sources: tuple[str, ...] = ()) -> tuple[int, int]:
     hits = sum(after[key] - before[key] for key in ("direct_cache_hit", "preprocessed_cache_hit"))
     misses = after["cache_miss"] - before["cache_miss"]
     if misses:
-        raise BuildError(f"link had compiler cache misses: {misses}")
-    if hits < expected:
+        allowed: list[str] = []
+        unexpected: list[str] = []
+        for src in missed_sources:
+            matched = _allowed_miss(src)
+            if matched is None:
+                unexpected.append(src or "<unknown>")
+            else:
+                allowed.append(matched)
+        if unexpected or len(missed_sources) != misses or len(set(allowed)) != misses:
+            detail = f" ({', '.join(unexpected)})" if unexpected else ""
+            raise BuildError(f"link had compiler cache misses: {misses}{detail}")
+    if hits + misses < expected:
         raise BuildError(f"link cache hits cover {hits} of {expected} object targets")
-    return hits
+    return hits, misses
 
 
 def _configure(staged: Path, sdk: Path, paths: dict[str, Path]) -> tuple[dict[str, str], list[str]]:
@@ -203,11 +243,15 @@ def _build(mode: str, index: int, paths: dict[str, Path], output: Path | None) -
     targets = _shard_objects(objects, index) if mode == "shard" else ["openvino_intel_gpu_plugin"]
     if mode == "shard" and not targets:
         raise BuildError(f"shard {index} has no object targets")
+    stats_log = paths["ccache"] / "stats.log"
+    stats_offset = stats_log.stat().st_size if stats_log.is_file() else 0
     before = _stats(env)
     _run(["ninja", "-C", str(cmake), "-j", str(JOBS), *targets], env=env)
     after = _stats(env)
     if mode == "link":
-        cache_hits = _cache_gate(before, after, len(objects))
+        cache_hits, cache_misses = _cache_gate(
+            before, after, len(objects), _missed_sources(stats_log, stats_offset)
+        )
         plugin = staged / gpu.PLUGIN_RELATIVE_PATH
         gpu._regular(plugin, "generated GPU plugin")
         gpu._set_rpath(plugin)
@@ -221,7 +265,7 @@ def _build(mode: str, index: int, paths: dict[str, Path], output: Path | None) -
         receipt_path = gpu._write_receipt(output, receipt)
         prepare._verify_source_receipt(output, receipt_path, prepare.node_pins(), paths["sdk"])
         print(json.dumps({"artifact": str(output), "receipt": str(receipt_path),
-                          "cacheHits": cache_hits, "cacheMisses": 0,
+                          "cacheHits": cache_hits, "cacheMisses": cache_misses,
                           "mainObjects": len(objects)}, sort_keys=True))
 
 
