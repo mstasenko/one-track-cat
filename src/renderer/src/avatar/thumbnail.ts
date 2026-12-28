@@ -1,5 +1,6 @@
 import type { AvatarSettings, AvatarThumbnailPreset } from '@shared/avatar-types'
 import { sculpt } from './character'
+import { react, type ReactionKind } from './direction'
 import { Mesh } from './mesh'
 import { neutralPose } from './profiles'
 import type { AvatarPose } from './types'
@@ -16,7 +17,10 @@ export interface RenderAvatarThumbnailOptions {
   signal?: AbortSignal
 }
 
-const PRESET_POSES: Record<AvatarThumbnailPreset, Partial<AvatarPose>> = {
+type CuratedThumbnailPreset = 'shocked' | 'rage' | 'smug' | 'hyped' | 'sweaty' | 'cinema'
+type ReactionThumbnailPreset = Exclude<AvatarThumbnailPreset, CuratedThumbnailPreset>
+
+const PRESET_POSES: Record<CuratedThumbnailPreset, Partial<AvatarPose>> = {
   shocked: {
     yaw: -9, pitch: -7, roll: -7, open: 0.94, round: 0.87, bounce: 1.15, crane: -0.35,
     wow: 0.95, exclaim: 1, pupil: 0.55, brow: 0.52, earL: -0.8, earR: -0.72,
@@ -49,8 +53,12 @@ const PRESET_POSES: Record<AvatarThumbnailPreset, Partial<AvatarPose>> = {
   }
 }
 
+function isCuratedPreset(preset: AvatarThumbnailPreset): preset is CuratedThumbnailPreset {
+  return Object.hasOwn(PRESET_POSES, preset)
+}
+
 export function thumbnailPose(settings: AvatarSettings, preset: AvatarThumbnailPreset): Partial<AvatarPose> {
-  return {
+  const base: AvatarPose = {
     ...neutralPose,
     hat: settings.hat,
     glasses: settings.glasses,
@@ -67,9 +75,14 @@ export function thumbnailPose(settings: AvatarSettings, preset: AvatarThumbnailP
     shakeX: 0,
     shakeY: 0,
     stageZoom: 0,
-    stageFade: 0,
-    ...PRESET_POSES[preset]
+    stageFade: 0
   }
+  if (isCuratedPreset(preset)) return { ...base, ...PRESET_POSES[preset] }
+  // Sample reaction at peak hold (d = 0.48 s, u = 0.375 hits peak sixSeven paws, vibing tilt, and full 3-part gags).
+  const kind: ReactionKind = preset satisfies ReactionThumbnailPreset
+  const time = 2.48
+  const cue = { kind, time: 2.0, peak: 2.34, end: 3.28, side: 1, source: 'thumbnail', featured: true, strength: 1 }
+  return { ...react({ ...base, time }, time, cue), time, gagSide: -1, shakeX: 0, shakeY: 0, stageZoom: 0, stageFade: 0 }
 }
 
 function throwIfAborted(signal?: AbortSignal): void {

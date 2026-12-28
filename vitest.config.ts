@@ -135,6 +135,7 @@ export default defineConfig({
         'src/renderer/src/components/Inspector.tsx',
         'src/renderer/src/components/AvatarInspector.tsx',
         'src/renderer/src/components/AvatarItemPicker.tsx',
+        'src/renderer/src/components/AvatarThumbnailPicker.tsx',
         'src/renderer/src/components/useAvatarStageDraw.ts',
         'src/renderer/src/components/NarrationPanel.tsx',
         'src/renderer/src/components/NarrationVoicePicker.tsx',

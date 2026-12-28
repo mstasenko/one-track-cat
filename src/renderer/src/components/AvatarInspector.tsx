@@ -11,7 +11,6 @@ import {
   avatarPetOptions,
   avatarPresenceOptions,
   avatarSpeechModeOptions,
-  avatarThumbnailPresetOptions,
   randomizeAvatarSettings,
   type AvatarPresence,
   type AvatarThumbnailPreset
@@ -30,6 +29,7 @@ import {
 import { previewAvatarItem } from '../model/avatar-item-preview'
 import { useMediaUrl } from './useMediaUrl'
 import { AvatarItemPicker } from './AvatarItemPicker'
+import { AvatarThumbnailPicker } from './AvatarThumbnailPicker'
 import { formatEta } from './dialog-helpers'
 
 interface AvatarInspectorProps {
@@ -295,23 +295,15 @@ export function AvatarInspector({ overlay, session, onPause, onChange }: AvatarI
 
       <button type="button" className="wide-button" onClick={randomizeAvatar}>Randomize avatar</button>
 
-      <div className="avatar-thumbnail-row">
-        <select
-          aria-label="Thumbnail pose"
-          value={thumbnailPreset}
-          disabled={savingThumbnail}
-          onChange={(e) => setThumbnailPreset(e.target.value as AvatarThumbnailPreset)}
-        >
-          {avatarThumbnailPresetOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-        </select>
-        <button
-          type="button"
-          disabled={savingThumbnail || Boolean(applyProgress) || !window.otc.avatar?.saveThumbnail}
-          onClick={() => void saveThumbnail()}
-        >
-          {savingThumbnail ? 'Saving…' : 'Save Thumbnail PNG…'}
-        </button>
-      </div>
+      <AvatarThumbnailPicker
+        photoPath={overlay.path}
+        settings={overlay.avatar}
+        value={thumbnailPreset}
+        saving={savingThumbnail}
+        saveDisabled={savingThumbnail || Boolean(applyProgress) || !window.otc.avatar?.saveThumbnail}
+        onChange={setThumbnailPreset}
+        onSave={() => void saveThumbnail()}
+      />
       {thumbnailError && <p className="avatar-apply-error" role="alert">{thumbnailError}</p>}
 
       <AvatarItemPicker label="Hat" value={overlay.avatar.hat} options={avatarHatOptions} groups={hatGroups}

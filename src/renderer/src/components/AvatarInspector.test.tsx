@@ -148,14 +148,20 @@ describe('AvatarInspector', () => {
     const renderThumbSpy = vi.spyOn(thumbnailModule, 'renderAvatarThumbnailPng').mockResolvedValue(new Uint8Array([1, 2, 3]))
     ;(window as unknown as { otc: { avatar: Record<string, unknown> } }).otc.avatar.saveThumbnail = saveThumbnail
     await act(async () => { root?.render(<AvatarInspector overlay={sampleOverlay()} onChange={onChange} />); await Promise.resolve() })
-    const poseSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Thumbnail pose"]')
-    expect(poseSelect?.value).toBe('shocked')
-    act(() => {
-      if (!poseSelect) return
-      poseSelect.value = 'rage'
-      poseSelect.dispatchEvent(new Event('change', { bubbles: true }))
-    })
-    const saveBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.includes('Save Thumbnail PNG'))
+    const poseList = openPicker('Thumbnail pose')
+    const poseValues = Array.from(poseList.querySelectorAll('[role="option"]')).map((o) => o.getAttribute('data-value'))
+    expect(poseValues).toEqual(expect.arrayContaining(['cinema', 'sixSeven', 'skull', 'sarcasm', 'mindblown', 'vibing']))
+    expect(document.querySelector('canvas[aria-label="Thumbnail PNG preview"]')).toBeTruthy()
+    // Hovering or arrow-scrolling through options updates the live small PNG preview caption before selecting.
+    const cinemaOpt = poseList.querySelector<HTMLElement>('[role="option"][data-value="cinema"]')
+    act(() => { cinemaOpt?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })) })
+    expect(document.querySelector('.avatar-thumbnail-preview-caption')?.textContent).toBe('Absolute Cinema')
+    act(() => { poseList.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })) })
+    expect(document.querySelector('.avatar-thumbnail-preview-caption')?.textContent).toBe('6-7')
+    const rageOpt = poseList.querySelector<HTMLElement>('[role="option"][data-value="rage"]')
+    act(() => { rageOpt?.click() })
+    expect(document.querySelector('canvas[aria-label="Thumbnail PNG preview"]')).toBeNull()
+    const saveBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent.trim() === 'Save PNG')
     expect(saveBtn).toBeTruthy()
     await act(async () => { saveBtn?.click(); await Promise.resolve(); await Promise.resolve() })
     expect(renderThumbSpy).toHaveBeenCalledWith(expect.objectContaining({ preset: 'rage', signal: expect.any(AbortSignal) as unknown }))
@@ -189,7 +195,7 @@ describe('AvatarInspector', () => {
     expect(aborted).toBe(true)
     expect(saveThumbnail).toHaveBeenCalledTimes(1)
     expect(saveBtn?.disabled).toBe(false)
-    expect(saveBtn?.textContent).toBe('Save Thumbnail PNG…')
+    expect(saveBtn?.textContent).toBe('Save PNG')
 
     // Deterministic randomize helper never leaves all accessories empty and preserves speechMode.
     const forcedZero = randomizeAvatarSettings({ ...defaultAvatarSettings, speechMode: 'standard' }, () => 0)

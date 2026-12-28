@@ -11,7 +11,13 @@ export const avatarDesks = ['gaming', 'compact', 'slim', 'retro', 'split', 'trac
 export const avatarLightings = ['studio', 'christmas', 'cyberpunk', 'wizard', 'alley-lights', 'angel-glow', 'demon-glow'] as const
 export const avatarSpeechModes = ['standard', 'ai'] as const
 export const avatarPresences = ['steady', 'dynamic', 'auto-duck'] as const
-export const avatarThumbnailPresets = ['shocked', 'rage', 'smug', 'hyped', 'sweaty', 'cinema'] as const
+export const avatarThumbnailPresets = [
+  'shocked', 'rage', 'smug', 'hyped', 'sweaty', 'cinema',
+  'sixSeven', 'sus', 'cook', 'aura', 'skull',
+  'sarcasm', 'mindblown', 'thinking', 'salty', 'nervous', 'disgust', 'vibing',
+  'panic', 'cry', 'deadpan', 'love', 'scheme', 'dizzy', 'sleepy',
+  'laugh', 'question', 'defeat', 'sneak'
+] as const
 
 export type AvatarHat = AvatarSlotItem<'hat'>
 export type AvatarGlasses = AvatarSlotItem<'glasses'>
@@ -110,7 +116,30 @@ export const avatarThumbnailPresetOptions: readonly AvatarOption<AvatarThumbnail
   { value: 'smug', label: 'Smug' },
   { value: 'hyped', label: 'Hyped' },
   { value: 'sweaty', label: 'Sweaty' },
-  { value: 'cinema', label: 'Absolute Cinema' }
+  { value: 'cinema', label: 'Absolute Cinema' },
+  { value: 'sixSeven', label: '6-7' },
+  { value: 'sus', label: 'Sus (Side-Eye)' },
+  { value: 'cook', label: 'Let Him Cook' },
+  { value: 'aura', label: '+1000 Aura' },
+  { value: 'skull', label: 'Ain’t No Way 💀' },
+  { value: 'sarcasm', label: 'Sarcasm' },
+  { value: 'mindblown', label: 'Mind Blown' },
+  { value: 'thinking', label: 'Thinking' },
+  { value: 'salty', label: 'Salty' },
+  { value: 'nervous', label: 'Nervous' },
+  { value: 'disgust', label: 'Disgust' },
+  { value: 'vibing', label: 'Vibing' },
+  { value: 'panic', label: 'Panic' },
+  { value: 'cry', label: 'Cry' },
+  { value: 'deadpan', label: 'Deadpan' },
+  { value: 'love', label: 'Love' },
+  { value: 'scheme', label: 'Scheme' },
+  { value: 'dizzy', label: 'Dizzy' },
+  { value: 'sleepy', label: 'Sleepy' },
+  { value: 'laugh', label: 'Laugh' },
+  { value: 'question', label: 'Confused (?)' },
+  { value: 'defeat', label: 'Defeat' },
+  { value: 'sneak', label: 'Sneaky' }
 ]
 
 export interface AvatarSettings {
