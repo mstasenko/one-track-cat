@@ -185,7 +185,12 @@ export function reviseNarrationPhrases(phrases: readonly NarrationPhrase[], revi
         typeof revision.revisedText !== 'string' || revision.revisedText.length > narrationMaxTextLength) {
       throw new Error('Narration review may change only short revised text')
     }
-    const updated = { ...phrase, revisedText: revision.revisedText.trim() }
+    const updated: NarrationPhrase = {
+      ...phrase,
+      revisedText: revision.revisedText.trim()
+    }
+    if (revision.mood) updated.mood = revision.mood
+    else if (updated.revisedText !== phrase.revisedText) delete updated.mood
     if (updated.revisedText !== phrase.revisedText) delete updated.generatedTempo
     return updated
   })

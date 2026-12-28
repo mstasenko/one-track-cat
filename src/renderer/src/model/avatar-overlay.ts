@@ -178,7 +178,7 @@ export function buildAvatarPerformance(
 ): AvatarPerformance {
   const controls = controller(analysis.motion, pawReactivity)
   return performFromRawFrames(analysis.speechFrames, controls, undefined, {
-    swearSpans: analysis.swearSpans,
+    swearSpans: analysis.swearSpans, wordCues: analysis.wordCues,
     aiTrack: analysis.aiTrack,
     motionTrack: analysis.motion,
     pawReactivity,

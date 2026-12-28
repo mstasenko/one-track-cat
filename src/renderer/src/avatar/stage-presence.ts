@@ -32,9 +32,17 @@ export interface StagePresenceSample {
 
 const PUNCH_CURVES: Partial<Record<ReactionKind, readonly [number, number, number]>> = {
   rage: [0.14, 0.105, 0.07],
+  mindblown: [0.13, 0.095, 0.06],
+  cinema: [0.12, 0.09, 0.055],
   startle: [0.12, 0.08, 0.04],
+  skull: [0.11, 0.08, 0.05],
+  sixSeven: [0.1, 0.075, 0.045],
+  panic: [0.1, 0.075, 0.045],
   cheer: [0.1, 0.075, 0.05],
-  laugh: [0.09, 0.07, 0.045]
+  aura: [0.095, 0.07, 0.045],
+  cook: [0.09, 0.068, 0.042],
+  laugh: [0.09, 0.07, 0.045],
+  smug: [0.08, 0.06, 0.035]
 }
 
 export function reactionPunchZoom(kind: ReactionKind, d: number): number {

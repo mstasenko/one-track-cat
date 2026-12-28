@@ -7,6 +7,9 @@ const limit = (x: number, n: number): number => min(n, max(-n, x))
 export type ReactionKind =
   | 'yawn' | 'question' | 'startle' | 'slowBlink' | 'radar'
   | 'rage' | 'sweat' | 'cheer' | 'laugh' | 'defeat' | 'sneak'
+  | 'smug' | 'panic' | 'cry' | 'deadpan' | 'love' | 'scheme' | 'dizzy' | 'sleepy'
+  | 'sixSeven' | 'cinema' | 'sus' | 'cook' | 'aura' | 'skull'
+  | 'sarcasm' | 'thinking' | 'salty' | 'nervous' | 'disgust' | 'mindblown' | 'vibing'
 
 export interface ReactionCue {
   time: number

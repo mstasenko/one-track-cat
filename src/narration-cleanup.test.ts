@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { narrationCleanupMessages, narrationCleanupStrengths, narrationHasOnlyFillers, parseNarrationRevisions, parseNarrationReview } from './narration-cleanup'
+import {
+  narrationCleanupMessages, narrationCleanupStrengths, narrationHasOnlyFillers,
+  normalizeNarrationMood, parseNarrationRevisions, parseNarrationReview
+} from './narration-cleanup'
+import { reviseNarrationPhrases } from './narration-transcript'
 
 const originals = [{ id: 'first', text: 'Um, use a 12 mm wrench.' }, { id: 'second', text: 'Do not tighten it yet.' }]
 
@@ -87,9 +91,11 @@ describe('Narration cleanup', () => {
 
   it('retains original text and accepts proposed edits without changing input state', () => {
     const result = parseNarrationRevisions(JSON.stringify({ segments: [
-      { id: 'first', text: ' Use a 12 mm wrench. ' }, { id: 'second', text: 'Do not tighten it yet.' }
+      { id: 'first', text: ' Use a 12 mm wrench. ', mood: 'sarcasm' },
+      { id: 'second', text: 'Do not tighten it yet.', mood: 'neutral' }
     ] }), originals)
-    expect(result[0]).toEqual({ ...originals[0], revisedText: 'Use a 12 mm wrench.' })
+    expect(result[0]).toEqual({ ...originals[0], revisedText: 'Use a 12 mm wrench.', mood: 'sarcasm' })
+    expect(result[1]).toEqual({ ...originals[1], revisedText: 'Do not tighten it yet.' })
     expect(originals[0]?.text).toBe('Um, use a 12 mm wrench.')
   })
 
@@ -170,5 +176,27 @@ describe('Narration cleanup', () => {
     expect(() => parseNarrationReview('{}', Array(100001).fill(originals[0]))).toThrow('phrase count')
     expect(() => parseNarrationReview(' '.repeat(4_000_001), originals)).toThrow('too large')
     expect(() => parseNarrationReview(JSON.stringify({ segments: originals, start: 0 }), originals)).toThrow('only segments')
+  })
+
+  it('safely parses optional LLM mood tags, ignores prototype keys/null, and clears stale mood on human edits', () => {
+    expect(normalizeNarrationMood('constructor')).toBeUndefined()
+    expect(normalizeNarrationMood('__proto__')).toBeUndefined()
+    expect(normalizeNarrationMood('67')).toBe('sixSeven')
+    const parsed = parseNarrationRevisions(JSON.stringify({
+      segments: [
+        { id: 'first', text: 'Great job!', mood: 'sarcastic' },
+        { id: 'second', text: 'Okay.', mood: null }
+      ]
+    }), originals)
+    expect(parsed[0]?.mood).toBe('sarcasm')
+    expect(parsed[1]?.mood).toBeUndefined()
+
+    const withMood = [{
+      id: 'first', start: 0, end: 2, text: 'Great job!', revisedText: 'Great job!', mood: 'sarcasm' as const, needsTimingReview: false
+    }]
+    const reviewed = parseNarrationReview(JSON.stringify({ segments: [{ id: 'first', text: 'Actually good.' }] }), withMood)
+    expect(reviewed[0]?.mood).toBeUndefined()
+    expect(reviseNarrationPhrases(withMood, [{ id: 'first', text: 'Great job!', revisedText: 'Great job!' }])[0]?.mood).toBe('sarcasm')
+    expect(reviseNarrationPhrases(withMood, [{ id: 'first', text: 'Great job!', revisedText: 'Actually good.' }])[0]?.mood).toBeUndefined()
   })
 })

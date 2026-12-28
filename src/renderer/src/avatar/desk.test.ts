@@ -1,15 +1,19 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { avatarDesks } from '@shared/avatar-types'
+import { avatarDesks, defaultAvatarSettings } from '@shared/avatar-types'
 import { sculpt } from './character'
 import { paws, peripherals } from './desk'
 import { deskStyle, deskStyles } from './desk-styles'
+import { react } from './direction'
 import { dynamicKeys, tilt } from './keyboard'
 import { Mesh } from './mesh'
 import { mouseFoot, pointer } from './pointer'
 import { neutralPose } from './profiles'
+import { sceneProjectedBounds } from './stage-view'
+import { THUMBNAIL_MARGIN, THUMBNAIL_SIZE, thumbnailPose } from './thumbnail'
 import type { AvatarPose, Vec3 } from './types'
 import { flatCat } from '../../../../tests/avatar-cats'
+import { sculptSuite } from '../../../../tests/sculpt-suite'
 
 // Golden record of every desk style with the cat at rest and mid-typing. A refactor of the desk code must leave
 // the shipped rows byte-identical; a deliberate look change regenerates the file with `vitest -u`.
@@ -52,18 +56,84 @@ const points = (m: Mesh): Vec3[] => Array.from({ length: m.n }, (_, i) => {
   return onPad([m.vertices[k] ?? 0, m.vertices[k + 1] ?? 0, m.vertices[k + 2] ?? 0])
 })
 const centre = (p: Vec3[]): Vec3 => [0, 1, 2].map((i) => p.reduce((a, v) => a + (v[i] ?? 0), 0) / p.length) as Vec3
+const at = ([x, y, z]: Vec3): Vec3 => [512 + x, y, z]
 
 // The pads of the typing paw (toe lobes, fur length 5.6) and the palm of the mouse paw (7), in pad coordinates.
 function pawPads(q: AvatarPose): { toes: Vec3[]; palm: Vec3[] } {
   const toes: Vec3[] = []
   const palm: Vec3[] = []
-  const at = ([x, y, z]: Vec3): Vec3 => [512 + x, y, z]
   paws(new Mesh(), q, at, (p, u, _v, len) => {
     if (len === 5.6 && u > 512) toes.push(onPad(p))
     if (len === 7 && u < 512) palm.push(onPad(p))
   }, at)
   return { toes, palm }
 }
+
+describe('raised desk paws', sculptSuite, () => {
+  const cinema = { ...neutralPose, ...thumbnailPose({ ...defaultAvatarSettings, desk: 'gaming' }, 'cinema') }
+  const shrug = (time: number): AvatarPose => ({
+    ...neutralPose, ...react({ time }, time, { kind: 'sixSeven', time: 0, peak: 0.36, end: 1.85, source: 'word' })
+  })
+  const poses = [
+    { name: 'cinema', pose: cinema, left: true, right: true },
+    { name: 'sixSeven left', pose: shrug(0.48), left: true, right: false },
+    { name: 'sixSeven right', pose: shrug(0.67), left: false, right: true }
+  ]
+
+  it.each(poses)('$name combs a band of longer fur across the raised inner shoulder', ({ pose, left, right }) => {
+    const count: [number, number] = [0, 0]
+    paws(new Mesh(), pose, at, ([x, , z], _u, _v, len, [dx, dy], shade = 1) => {
+      // Sample the join in front of the chest, behind the palm. The tips should point down and in toward the bib.
+      if (Math.abs(x - 512) > 215 || z < 100 || z > 280) return
+      if (len > 12 && dx * (x - 512) < 0 && dy > 0 && shade > 1) count[x < 512 ? 0 : 1]++
+    }, at)
+    for (const [i, raised] of [left, right].entries()) {
+      if (raised) expect(count[i]).toBeGreaterThan(40)
+      else expect(count[i]).toBe(0)
+    }
+  })
+
+  it.each(poses)('$name fits the full-detail buffers and frame including fur tips', ({ pose }) => {
+    const m = new Mesh()
+    m.detail = 1
+    sculpt(m, flatCat(), pose)
+    expect(m.n * 16).toBeLessThanOrEqual(m.vertices.length)
+    expect(m.count).toBeLessThanOrEqual(m.indices.length)
+    expect(m.indices.subarray(0, m.count).every(i => i < m.n)).toBe(true)
+    expect(m.vertices.subarray(0, m.n * 16).every(Number.isFinite)).toBe(true)
+    const b = sceneProjectedBounds(m, pose)
+    const cx = m.frame[16] ?? 512, cy = m.frame[17] ?? 512, zoom = m.frame[18] ?? 1
+    const margin = pose.thumbnailFrame ? THUMBNAIL_MARGIN : 0
+    const radius = Math.max(cx - b.minX, b.maxX - cx, cy - b.minY, b.maxY - cy)
+    expect(radius * zoom).toBeLessThanOrEqual(THUMBNAIL_SIZE / 2 - margin + 0.5)
+  })
+
+  it('keeps a raised inward-waving right forearm clear of the winter scarf tail', () => {
+    for (const key of [0, 1, 2, 3]) {
+      const pose: AvatarPose = { ...neutralPose, desk: 'gaming', neckwear: 'scarf', key, pawR: 1, pawWave: 1, time: 0.7 }
+      const full = new Mesh()
+      full.detail = 0.5
+      sculpt(full, flatCat(), pose)
+      const tail: Vec3[] = []
+      for (let i = 0; i < full.n; i += 1) {
+        const k = i * 16
+        const id = full.vertices[k + 11]
+        const x = full.vertices[k] ?? 0, y = full.vertices[k + 1] ?? 0, z = full.vertices[k + 2] ?? 0
+        if ((id === 14 || id === 12 || id === 6) && y > 605 && x > 560 && z > 140) tail.push([x, y, z])
+      }
+      expect(tail.length).toBeGreaterThan(100)
+      let minDist = Infinity
+      paws(new Mesh(), pose, at, ([ax, ay, az]) => {
+        if (ax <= 512) return
+        for (const [sx, sy, sz] of tail) {
+          const d = Math.hypot(ax - sx, ay - sy, az - sz)
+          if (d < minDist) minDist = d
+        }
+      }, at)
+      expect(minDist).toBeGreaterThan(6)
+    }
+  })
+})
 
 describe('every desk style', () => {
   it('draws the gaming desk for a style this version does not know, and nothing for none', () => {

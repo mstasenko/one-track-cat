@@ -160,13 +160,38 @@ const timing: Record<ReactionKind, readonly [number, number, number]> = {
   laugh: [0.18, 1.28, 14],
   defeat: [0.75, 2.2, 25],
   sneak: [0.4, 1.65, 20],
+  smug: [0.25, 1.55, 18],
+  panic: [0.16, 1.45, 16],
+  cry: [0.35, 2, 22],
+  deadpan: [0.22, 1.75, 18],
+  love: [0.28, 1.65, 20],
+  scheme: [0.35, 1.75, 22],
+  dizzy: [0.25, 1.65, 20],
+  sleepy: [0.65, 2.6, 32],
+  sixSeven: [0.2, 1.85, 16],
+  cinema: [0.24, 1.9, 18],
+  sus: [0.24, 1.75, 16],
+  cook: [0.22, 1.7, 16],
+  aura: [0.26, 1.8, 18],
+  skull: [0.18, 1.65, 16],
+  sarcasm: [0.26, 1.75, 18],
+  thinking: [0.3, 1.8, 18],
+  salty: [0.25, 1.7, 18],
+  nervous: [0.22, 1.55, 16],
+  disgust: [0.2, 1.55, 18],
+  mindblown: [0.16, 1.65, 18],
+  vibing: [0.35, 2.2, 22],
   radar: [0.08, 0.42, 2],
   slowBlink: [0.33, 0.78, 10],
   yawn: [1.5, 3, 50]
 }
 
 export const FEATURED_PRIORITY: readonly ReactionKind[] = [
-  'rage', 'startle', 'cheer', 'laugh', 'defeat', 'sweat', 'question', 'sneak'
+  'sixSeven', 'cinema', 'skull', 'sus', 'cook', 'aura',
+  'rage', 'panic', 'mindblown', 'startle', 'dizzy', 'cheer', 'laugh',
+  'cry', 'smug', 'love', 'sarcasm', 'deadpan', 'disgust', 'salty',
+  'scheme', 'nervous', 'thinking', 'defeat', 'sweat', 'question',
+  'vibing', 'sneak', 'sleepy'
 ]
 
 export interface ReactionScheduleOptions {
@@ -178,7 +203,9 @@ const cooldownOf = (cue: ReactionCue): number =>
   cue.featured && cue.kind === 'question' ? 10 : timing[cue.kind][2]
 
 function effectiveFeaturedRank(cue: ReactionCue, hasHappyCelebration: boolean): number {
-  if (hasHappyCelebration && cue.kind === 'rage' && cue.source === 'dsp') return 3.5
+  if (hasHappyCelebration && cue.kind === 'rage' && cue.source === 'dsp') {
+    return FEATURED_PRIORITY.indexOf('laugh') + 0.5
+  }
   const idx = FEATURED_PRIORITY.indexOf(cue.kind)
   return idx >= 0 ? idx : 99
 }
@@ -221,9 +248,9 @@ function scheduleFeaturedReactions(
   const eligible = (cue: ReactionCue): boolean => {
     const [, duration] = timing[cue.kind]
     const end = cue.time + duration
-    if (cue.time < 0 || cue.time < lastFeatured + 5.5) return false
+    if (cue.time < 0 || cue.time < lastFeatured + 4.5) return false
     if (cue.time < (last[cue.kind] ?? -Infinity) + cooldownOf(cue)) return false
-    if (accepted.filter((e) => cue.time - e.time < 60).length >= 4) return false
+    if (accepted.filter((e) => cue.time - e.time < 60).length >= 6) return false
     if (overlaps(cue.time, end, featuredBlocked)) return false
     if (events.some((e) => cue.time < e.end + 0.12 && end + 0.12 > e.time)) return false
     return !(cue.kind !== 'startle' && cameraTurns.some((e) => cue.time < e.time + 1.6 && end > e.time))

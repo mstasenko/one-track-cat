@@ -87,7 +87,7 @@
     "src/main/video-range-transition.ts": 1,
     "src/main/visual-filters.ts": 2,
     "src/narration-api.ts": 1,
-    "src/narration-cleanup.test.ts": 2,
+    "src/narration-cleanup.test.ts": 1,
     "src/narration-cleanup.ts": 12,
     "src/narration-sentences.ts": 5,
     "src/narration-subtitles.ts": 1,

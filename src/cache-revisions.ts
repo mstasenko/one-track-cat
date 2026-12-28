@@ -91,8 +91,11 @@
  *    Santa and the low Wizard School caps, cones and berets press the fur flat under their bands.
  * 6: automatic comedy reactions (rage, sweat, cheer, laugh, defeat, sneak, upgraded startle/question), squash-stretch
  *    and micro-shake physics, procedural 3D visual gags, reaction rim glow, and automatic dynamic stage presence.
+ * 7: 33 automatic cat avatar reactions (8 extended emotions, 7 subtle emotions with prosodic sarcasm and Qwen mood
+ *    tagging, 6 viral/meme reactions with speech word cues, pure-audio beat vibing, and 16 new procedural 3D gags)
+ *    plus the Absolute Cinema 1024x1024 transparent thumbnail preset.
  */
-export const avatarRenderRevision = 6
+export const avatarRenderRevision = 7
 
 /**
  * Face preview media and face detection rows: anything that changes the frames the export draws or seeks to

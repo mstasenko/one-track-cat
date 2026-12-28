@@ -55,15 +55,22 @@ function folded(body: BodyFn, s: number, a: number, v: number): [Vec3, number, n
   return [body([x * s, Y, z]), 512 + s * (x + 6 - 15 * bell((y - 735) / 85)), Y, 6.4, [s * (0.6 * sin(a) - 0.48), 0.74, 0.1], 0.86]
 }
 
-function renderArm(m: Mesh, fur: FurFn, body: BodyFn, s: number, p: Vec3, t: number, desk: boolean): void {
+function renderArm(
+  m: Mesh, fur: FurFn, body: BodyFn, s: number, p: Vec3, t: number, desk: boolean, raise: number, swing = 0
+): void {
   const bend = smooth(0, 0.31, t)
+  // Tuck the raised elbow into the chest and soften the arch behind the paw. The mouth-covering bend takes over on its own path.
+  const lift = smooth(0, 1, raise) * (1 - bend)
   const release = desk ? 1 : smooth(0, 0.38, t)
   const [x, y, z] = p
   const start = body([s * 162, 610, -22])
-  const mid = body([s * 234, 703, 122])
+  // Back off the inward elbow tuck during an inward paw wave so the raised forearm clears a hanging scarf tail.
+  const tuckRatio = smooth(-35, 0, s * swing)
+  const tuck = lift * tuckRatio
+  const mid = body([s * (234 - 22 * tuck), 703, 122 - 36 * lift])
   const path: readonly (readonly number[])[] = [
-    [0, ...start, 29], [0.28, ...mid, 70],
-    [0.61, x * 0.58 + mid[0] * 0.42, y - 23, z - 98, 66],
+    [0, ...start, 29], [0.28, ...mid, 70 + 4 * tuck],
+    [0.61, x * 0.58 + mid[0] * 0.42, y - 23 + 16 * lift, z - 98, 66],
     [0.84, x - s * 5, y - 12, z - 41, 55], [1, ...p, 44]
   ]
   // The cubic leaves the chest below the scarf and clears the back of
@@ -91,12 +98,14 @@ function renderArm(m: Mesh, fur: FurFn, body: BodyFn, s: number, p: Vec3, t: num
   let bisector: Vec3 = [0, 1, 0]
   let section: Vec4 = [0, 0, 0, 0]
   let tangent: Vec3 = [0, 0, 1]
+  let shoulder = 0
   m.grid(desk ? 56 : 86, desk ? 35 : 46, (u, v, i) => {
     const a = (u - 0.5) * tau
     const sa = sin(a)
     const ca = cos(a)
     if (!i) {
       section = sectionAt(v)
+      shoulder = lift * smooth(0.05, 0.24, v) * smooth(0.92, 0.56, v)
       // Transport the cross section around the bend, including when the
       // wrist swings through vertical. Rebuild the frame from the shoulder.
       const plus = sectionAt(v + 0.001)
@@ -107,13 +116,21 @@ function renderArm(m: Mesh, fur: FurFn, body: BodyFn, s: number, p: Vec3, t: num
     }
     const [X, Y, Z, r] = section
     const w = smooth(0.05, 0.62, v)
-    const d = blend3([sa, -ca * w, ca * (1 - w)], add(scale(axis, sa), scale(bisector, ca)), bend)
-    const ring = add([X, Y, Z], scale(d, r))
+    // Let the ring follow the lifted forearm and sweep its underside back into the torso.
+    const d = blend3([sa, -ca * w, ca * (1 - w)], add(scale(axis, sa), scale(bisector, ca)), bend + 0.35 * shoulder)
+    const lock = shoulder ? sin(10 * a + 13 * v) + 0.5 * sin(17 * a - 22 * v) : 0
+    const ring = add([X + s * 25 * shoulder * ca * (ca < 0 ? tuckRatio : 1), Y, Z], scale(d, r + shoulder * lock))
     const flow = blend3([s * 0.36 + 0.46 * sa, 0.77, 0.35], add(scale(d, 0.36), scale(tangent, 0.86)), bend)
     const U = mix(512 + s * (141 + 39 * sa), 748 - 128 * v + 18 * ca, bend)
     const V = mix(660 + 162 * v, 861 + 32 * sa, bend)
     const shade = mix(0.98 + 0.15 * ca, 1.1, bend)
-    if (release < 1) {
+    if (shoulder) {
+      // Longer inner locks cross the join. Keep their roots fixed in the coat as the paw waves.
+      const inner = smooth(0.35, -0.7, s * sa)
+      const len = 8 + shoulder * (4 + 3 * inner + 2 * lock)
+      const dir = blend3(flow, [s * (0.3 - 0.8 * inner + 0.24 * lock), 0.78, 0.57], shoulder)
+      fur(ring, U, V, len, dir, mix(shade, 1.32 - 0.2 * ca + 0.12 * lock, shoulder))
+    } else if (release < 1) {
       const [pos, oldU, oldV, len, hair, tone] = folded(body, s, a, v)
       // Unfold forward past the loose end of the scarf before lifting.
       const liftArc = sin(PI * v) ** 2
@@ -174,7 +191,7 @@ export function paws(
     const arc = 4 * t * (1 - t)
     const center = add(blend3(rest, target, t), scale([42, -16, desk ? 55 : 110], arc))
     const pivot = desk ? add(center, scale(sub(xf([cx, cy, h + 43]), rest), 1 - t)) : center
-    renderArm(m, fur, body, s, pivot, t, desk)
+    renderArm(m, fur, body, s, pivot, t, desk, raise, swing)
     const first = m.count
     const roll = isKeyboard ? -(q.key - 1.5) * 0.029 : q.bank
     const spin = rotate(roll * (1 - t), (isKeyboard ? -0.16 * q.lift : 0.035 * q.click) * (1 - t), 0)

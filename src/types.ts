@@ -26,7 +26,9 @@ export type {
   AvatarSpeechRawFrame,
   AvatarSpeechTier,
   AvatarSwearSpan,
-  AvatarThumbnailPreset
+  AvatarThumbnailPreset,
+  AvatarWordCue,
+  AvatarWordCueKind
 } from './avatar-types'
 
 export interface MediaMetadata {

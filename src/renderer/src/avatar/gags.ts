@@ -1,4 +1,6 @@
 import { avatarCanvasExpansion } from '@shared/avatar-types'
+import { emitExtendedGag, isExtendedGag } from './emotion-gags'
+import { emitMemeGag, isMemeGag } from './meme-gags'
 import { cos, max, min, mix, num, PI, rad, sin, smooth, sqrt, tau, type Mesh } from './mesh'
 import { motionEnvelope } from './motions'
 import { dye, emitTri, twinkle } from './tailoring'
@@ -27,7 +29,7 @@ const starCream = dye('#fff5b0', 'sparkle')
 const starCoral = dye('#ff8272', 'glow')
 const starBack = dye('#261831', 'matte')
 
-interface ObstacleCloud {
+export interface ObstacleCloud {
   xs: Float32Array
   ys: Float32Array
   count: number
@@ -113,14 +115,14 @@ function overlapsEyes(eyes: readonly [Vec3, Vec3], x0: number, x1: number, y0: n
   return false
 }
 
-interface AnchorFit {
+export interface AnchorFit {
   ax: number
   ay: number
   scale: number
   secondary: boolean
 }
 
-function fitSideAnchor(
+export function fitSideAnchor(
   cloud: ObstacleCloud, center: Vec3, side: number,
   offX: number, offY: number, halfW: number, topExt: number, botExt: number, peakScale: number
 ): AnchorFit | null {
@@ -146,7 +148,7 @@ function fitSideAnchor(
   return null
 }
 
-function makeGagFrame(anchor: Vec3, rollDeg: number, scale: number): Transform3 {
+export function makeGagFrame(anchor: Vec3, rollDeg: number, scale: number): Transform3 {
   const r = max(-8, min(8, rollDeg)) * rad
   const cr = cos(r), sr = sin(r)
   return ([x, y, z]) => [
@@ -156,7 +158,7 @@ function makeGagFrame(anchor: Vec3, rollDeg: number, scale: number): Transform3 
   ]
 }
 
-function cubic2(a: Vec2, b: Vec2, c: Vec2, d: Vec2, t: number): Vec2 {
+export function cubic2(a: Vec2, b: Vec2, c: Vec2, d: Vec2, t: number): Vec2 {
   const r = 1 - t
   const k0 = r * r * r, k1 = 3 * r * r * t, k2 = 3 * r * t * t, k3 = t * t * t
   return [
@@ -219,7 +221,7 @@ function drawVein(m: Mesh, xf: Transform3): void {
   }
 }
 
-function drawFacetedStar(m: Mesh, xf: Transform3, r: number, mat: Vec4, withBack: boolean): void {
+export function drawFacetedStar(m: Mesh, xf: Transform3, r: number, mat: Vec4, withBack: boolean): void {
   if (withBack) twinkle(m, (p) => xf([p[0], p[1], p[2] - 4]), [0, 0, 0], r * 1.18, starBack)
   const w = 0.24 * r
   const ring: readonly Vec2[] = [
@@ -295,7 +297,11 @@ export function emitProceduralGag(
   const vertStart = m.n
   const idxStart = m.count
 
-  if (kind === 'stars') {
+  if (isExtendedGag(kind)) {
+    emitExtendedGag(kind, { m, q, head, cloud, center, baseZ, side, u, size })
+  } else if (isMemeGag(kind)) {
+    emitMemeGag(kind, { m, q, head, cloud, center, baseZ, side, u, size })
+  } else if (kind === 'stars') {
     emitStarsGag(m, q, cloud, center, baseZ, side, hasPet)
   } else if (kind === 'drop') {
     const fit = fitSideAnchor(cloud, center, side, 260, -76, 26, 44, 70, 1.15)

@@ -23,7 +23,7 @@ function medianOf(values: number[]): number {
   return values[values.length >> 1] ?? 0
 }
 
-function sampleAiValue(
+export function sampleAiValue(
   track: AvatarAiSpeechTrack | undefined, curve: readonly number[] | undefined, t: number, fallback: number
 ): number {
   if (!track || !curve || curve.length === 0 || track.frameRate <= 0) return fallback
@@ -33,7 +33,7 @@ function sampleAiValue(
   return v !== undefined && Number.isFinite(v) ? v : fallback
 }
 
-function hasValidAiVad(track: AvatarAiSpeechTrack | undefined, t: number): boolean {
+export function hasValidAiVad(track: AvatarAiSpeechTrack | undefined, t: number): boolean {
   if (!track || track.vad.length === 0 || track.frameRate <= 0) return false
   const idx = Math.round(t * track.frameRate)
   return idx >= 0 && idx < track.vad.length && Number.isFinite(track.vad[idx])
@@ -48,7 +48,7 @@ export function isReliableVoiced(frame: SpeechFrame, aiTrack?: AvatarAiSpeechTra
     : frame.f0 > 0
 }
 
-interface SpeechTables {
+export interface SpeechTables {
   frames: readonly SpeechFrame[]
   median: number
   voiced: Uint8Array
@@ -61,7 +61,7 @@ interface SpeechTables {
   sad: Float64Array
 }
 
-function buildSpeechTables(analysis: SpeechAnalysis, aiTrack?: AvatarAiSpeechTrack): SpeechTables {
+export function buildSpeechTables(analysis: SpeechAnalysis, aiTrack?: AvatarAiSpeechTrack): SpeechTables {
   const { frames } = analysis
   const n = frames.length
   const voiced = new Uint8Array(n)
@@ -89,12 +89,12 @@ function buildSpeechTables(analysis: SpeechAnalysis, aiTrack?: AvatarAiSpeechTra
   return { frames, median: max(1, analysis.median), voiced, voicedPref, loudVoicedPref, quietPref, suppPref, hap, ang, sad }
 }
 
-interface VoicedStats {
+export interface VoicedStats {
   count: number; maxE: number; maxL: number; maxF: number
   meanL: number; meanHap: number; meanAng: number; meanSad: number
 }
 
-function statsIn(st: SpeechTables, lo: number, hi: number): VoicedStats {
+export function statsIn(st: SpeechTables, lo: number, hi: number): VoicedStats {
   let count = 0, maxE = 0, maxL = 0, maxF = 0, sumL = 0, sumHap = 0, sumAng = 0, sumSad = 0
   for (let i = lo; i < hi; i += 1) {
     const f = st.frames[i]
@@ -114,12 +114,12 @@ function statsIn(st: SpeechTables, lo: number, hi: number): VoicedStats {
   return { count, maxE, maxL, maxF, meanL: sumL * inv, meanHap: sumHap * inv, meanAng: sumAng * inv, meanSad: sumSad * inv }
 }
 
-const isQuietSpan = (st: SpeechTables, a: number, b: number): boolean =>
+export const isQuietSpan = (st: SpeechTables, a: number, b: number): boolean =>
   b <= st.frames.length && b > a && num(st.quietPref, b) - num(st.quietPref, a) === b - a
-const hasSuppressed = (st: SpeechTables, a: number, b: number): boolean => num(st.suppPref, b) - num(st.suppPref, a) > 0
-const sideAt = (controls: (t: number) => Partial<GameControlPose>, t: number): number => ((controls(t).mouseX ?? 0) < 0 ? -1 : 1)
+export const hasSuppressed = (st: SpeechTables, a: number, b: number): boolean => num(st.suppPref, b) - num(st.suppPref, a) > 0
+export const sideAt = (controls: (t: number) => Partial<GameControlPose>, t: number): number => ((controls(t).mouseX ?? 0) < 0 ? -1 : 1)
 
-interface ControlTables {
+export interface ControlTables {
   steps: number
   sumA: Float64Array
   sumG: Float64Array
@@ -192,7 +192,7 @@ function markTrackCuts(track: MotionTrackInput | undefined, steps: number): Uint
   return trackCuts
 }
 
-function buildControlTables(
+export function buildControlTables(
   duration: number, controls: (t: number) => Partial<GameControlPose>, motionTrack?: MotionTrackInput
 ): ControlTables {
   const trackDur = motionTrack && motionTrack.fps > 0 ? motionTrack.frames.length / motionTrack.fps : 0
@@ -221,13 +221,13 @@ function buildControlTables(
   return { steps, sumA, sumG, sumCut, highFocusRun, clickTimes, reversals: collectDirectionReversals(motionTrack) }
 }
 
-function rangeMean(pref: Float64Array, steps: number, t0: number, t1: number): number {
+export function rangeMean(pref: Float64Array, steps: number, t0: number, t1: number): number {
   const a = max(0, min(steps, Math.round(t0 * CONTROL_HZ)))
   const b = max(a + 1, min(steps, Math.round(t1 * CONTROL_HZ)))
   return (num(pref, b) - num(pref, a)) / (b - a)
 }
 
-function rangeHasCut(ct: ControlTables, t0: number, t1: number): boolean {
+export function rangeHasCut(ct: ControlTables, t0: number, t1: number): boolean {
   const a = max(0, min(ct.steps, Math.floor(t0 * CONTROL_HZ)))
   const b = max(a + 1, min(ct.steps, Math.ceil(t1 * CONTROL_HZ)))
   return num(ct.sumCut, b) - num(ct.sumCut, a) > 0

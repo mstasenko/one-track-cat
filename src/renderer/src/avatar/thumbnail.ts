@@ -41,6 +41,11 @@ const PRESET_POSES: Record<AvatarThumbnailPreset, Partial<AvatarPose>> = {
     yaw: 14, pitch: 6, roll: -6, open: 0.26, round: 0.28, crane: 1.12,
     sass: 0.57, brow: -0.28, pupil: 0.18, blinkL: 0.15, blinkR: 0.13, earL: -0.47, earR: -0.57,
     gag: 'drop', gagU: 0.35, gagSize: 1.12, gagSide: -1
+  },
+  cinema: {
+    yaw: 0, pitch: -6, roll: 0, open: 0.14, spread: 0.36, pawL: 1.15, pawR: 1.15, pawWave: 0,
+    hype: 0.45, wow: 0.38, pupil: 0.35, brow: 0.34, earL: 0.46, earR: 0.46,
+    gag: 'cinemaStars', gagU: 0.35, gagSize: 0.92, gagSide: -1, hypeRim: 0.9
   }
 }
 

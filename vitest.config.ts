@@ -32,7 +32,7 @@ export default defineConfig({
         'src/renderer/src/model/**/*.ts',
         'src/renderer/src/avatar/*.ts',
         'src/renderer/src/avatar/pets/*.ts',
-        'src/main/avatar-{validation,motion,speech-stream,analysis,encoder,cache,cache-io,profanity,models,ai-worker}.ts',
+        'src/main/avatar-{validation,motion,speech-stream,analysis,encoder,cache,cache-io,profanity,word-cues,models,ai-worker}.ts',
         'src/main/progress.ts',
         'src/main/transition-{render,ipc}.ts',
         'src/main/{jobs,cancel-latch}.ts',

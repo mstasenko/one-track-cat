@@ -6,7 +6,10 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { app } from 'electron'
-import type { AvatarAiSpeechTrack, AvatarAnalysisResult, AvatarSpeechMode, AvatarSwearSpan, ExportRequest, HardwareLabel, SourceSegment } from '../types'
+import type {
+  AvatarAiSpeechTrack, AvatarAnalysisResult, AvatarSpeechMode,
+  AvatarSwearSpan, AvatarWordCue, ExportRequest, HardwareLabel, SourceSegment
+} from '../types'
 import type { NarrationPhrase } from '../narration-transcript'
 import { segmentOutputDuration, segmentPlaybackRate, timelineDuration } from '../segment-time'
 import { audioTempoFilter } from './segment-audio'
@@ -28,6 +31,7 @@ import {
 } from './avatar-motion'
 import { AVATAR_MAX_AUDIO_SECONDS, analyzeSpeechStream } from './avatar-speech-stream'
 import { detectSwearSpansFromNarrationPhrases, mainNarrationSpans, mergeSwearSpans } from './avatar-profanity'
+import { detectWordCuesFromNarrationPhrases, filterMainSpeakerWordCues, mergeWordCues } from './avatar-word-cues'
 import { defaultAvatarModelsRoot, findAvatarAiRuntimePack, getAvatarAiStatus, voiceSeparatorModelPath } from './avatar-models'
 import { runAvatarAiWorker } from './avatar-ai-worker'
 
@@ -235,35 +239,28 @@ function killIfAlive(child: ChildProcess | undefined): void {
   if (child?.exitCode === null) child.kill('SIGKILL')
 }
 
-async function collectNarrationSwearSpans(
-  request: ExportRequest,
-  start: number,
-  end: number
-): Promise<AvatarSwearSpan[]> {
+async function collectNarrationTextSignals(
+  request: ExportRequest, start: number, end: number
+): Promise<{ swears: AvatarSwearSpan[]; wordCues: AvatarWordCue[] }> {
   const narrations = activeNarrationOverlays(request, start, end)
-  if (narrations.length === 0) return []
+  if (narrations.length === 0) return { swears: [], wordCues: [] }
   let userData: string
-  try {
-    userData = app.getPath('userData')
-  } catch {
-    return []
-  }
-  const hits: AvatarSwearSpan[] = []
+  try { userData = app.getPath('userData') } catch { return { swears: [], wordCues: [] } }
+  const swears: AvatarSwearSpan[] = [], wordCues: AvatarWordCue[] = []
   for (const nar of narrations) {
     const draftId = nar.narration?.draftId
     if (!draftId || !/^[a-f0-9-]{36}$/.test(draftId)) continue
     try {
-      const raw = JSON.parse(await readFile(join(userData, 'narration', draftId, 'draft.json'), 'utf8')) as {
-        phrases?: NarrationPhrase[]
-      }
+      const raw = JSON.parse(await readFile(join(userData, 'narration', draftId, 'draft.json'), 'utf8')) as { phrases?: NarrationPhrase[] }
       if (!Array.isArray(raw.phrases)) continue
       const offset = nar.start - nar.sourceIn
-      hits.push(...detectSwearSpansFromNarrationPhrases(raw.phrases, offset, start, end, nar.start, nar.start + nar.duration))
+      swears.push(...detectSwearSpansFromNarrationPhrases(raw.phrases, offset, start, end, nar.start, nar.start + nar.duration))
+      wordCues.push(...detectWordCuesFromNarrationPhrases(raw.phrases, offset, start, end, nar.start, nar.start + nar.duration))
     } catch {
       // Missing or unreadable narration draft falls back cleanly without blocking avatar analysis.
     }
   }
-  return hits
+  return { swears, wordCues }
 }
 
 async function runSpeechExtractWithOptionalPcm(
@@ -469,20 +466,19 @@ export async function analyzeAvatarTimeline(
         : undefined
       return { speechFrames, aiTrack }
     })()
-    const [{ speechFrames, aiTrack }, motion, narrationSwears] = await Promise.all([
+    const [{ speechFrames, aiTrack }, motion, narrationText] = await Promise.all([
       speechAndAi,
       cachedMotion ? Promise.resolve(cachedMotion) : runMotionExtractPreferred(request, [start, end], plan, children),
-      collectNarrationSwearSpans(request, start, end)
+      collectNarrationTextSignals(request, start, end)
     ])
-    const swearSpans = mergeSwearSpans([...mainNarrationSpans(narrationSwears, aiTrack), ...(aiTrack?.swearSpans ?? [])])
+    const swearSpans = mergeSwearSpans([...mainNarrationSpans(narrationText.swears, aiTrack), ...(aiTrack?.swearSpans ?? [])])
+    const wordCues = mergeWordCues([...filterMainSpeakerWordCues(narrationText.wordCues, aiTrack), ...(aiTrack?.wordCues ?? [])])
     const speechTier = aiTrack ? 'ai-precision' : (hasNarration ? 'voice-reused' : 'dsp')
     const result: AvatarAnalysisResult = {
-      sampleRate: AVATAR_AUDIO_RATE,
-      speechFrames,
-      motion,
+      sampleRate: AVATAR_AUDIO_RATE, speechFrames, motion, speechTier,
       ...(swearSpans.length > 0 ? { swearSpans } : {}),
-      ...(aiTrack ? { aiTrack } : {}),
-      speechTier
+      ...(wordCues.length > 0 ? { wordCues } : {}),
+      ...(aiTrack ? { aiTrack } : {})
     }
     if (generation === cacheGeneration) {
       if (!cachedMotion) remember(motionCache, motionKey, motion)

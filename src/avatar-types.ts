@@ -11,7 +11,7 @@ export const avatarDesks = ['gaming', 'compact', 'slim', 'retro', 'split', 'trac
 export const avatarLightings = ['studio', 'christmas', 'cyberpunk', 'wizard', 'alley-lights', 'angel-glow', 'demon-glow'] as const
 export const avatarSpeechModes = ['standard', 'ai'] as const
 export const avatarPresences = ['steady', 'dynamic', 'auto-duck'] as const
-export const avatarThumbnailPresets = ['shocked', 'rage', 'smug', 'hyped', 'sweaty'] as const
+export const avatarThumbnailPresets = ['shocked', 'rage', 'smug', 'hyped', 'sweaty', 'cinema'] as const
 
 export type AvatarHat = AvatarSlotItem<'hat'>
 export type AvatarGlasses = AvatarSlotItem<'glasses'>
@@ -109,7 +109,8 @@ export const avatarThumbnailPresetOptions: readonly AvatarOption<AvatarThumbnail
   { value: 'rage', label: 'Rage' },
   { value: 'smug', label: 'Smug' },
   { value: 'hyped', label: 'Hyped' },
-  { value: 'sweaty', label: 'Sweaty' }
+  { value: 'sweaty', label: 'Sweaty' },
+  { value: 'cinema', label: 'Absolute Cinema' }
 ]
 
 export interface AvatarSettings {
@@ -264,6 +265,21 @@ export interface AvatarSwearSpan {
   word: string
 }
 
+export const avatarWordCueKinds = [
+  'smug', 'panic', 'cry', 'deadpan', 'love', 'scheme',
+  'sarcasm', 'thinking', 'salty', 'nervous', 'disgust', 'mindblown',
+  'cinema', 'sixSeven', 'sus', 'cook', 'aura', 'skull', 'praise'
+] as const
+export type AvatarWordCueKind = typeof avatarWordCueKinds[number]
+
+export interface AvatarWordCue {
+  start: number
+  end: number
+  kind: AvatarWordCueKind
+  /** True when supplied by sentence-level LLM mood tagging (e.g. Re-voice Qwen cleanup). */
+  llm?: boolean
+}
+
 export interface AvatarAiSpeechTrack {
   frameRate: number
   hardware: 'CPU' | 'dGPU'
@@ -279,6 +295,7 @@ export interface AvatarAiSpeechTrack {
   ang: number[]
   sad: number[]
   swearSpans: AvatarSwearSpan[]
+  wordCues?: AvatarWordCue[]
 }
 
 export type AvatarSpeechTier = 'dsp' | 'voice-reused' | 'ai-precision'
@@ -307,6 +324,7 @@ export interface AvatarAnalysisResult {
     frames: AvatarMotionFrame[]
   }
   swearSpans?: AvatarSwearSpan[]
+  wordCues?: AvatarWordCue[]
   aiTrack?: AvatarAiSpeechTrack
   speechTier?: AvatarSpeechTier
 }

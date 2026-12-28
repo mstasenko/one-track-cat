@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import type { AvatarAiSpeechTrack } from '../avatar-types'
 import { avatarWorkerScriptPath } from './avatar-models'
 import { detectSwearSpansFromWords, type TimedWord } from './avatar-profanity'
+import { detectWordCuesFromWords } from './avatar-word-cues'
 import { accessibleIntelDecodeDevices, hardwareLabelForRenderNode } from './export-encoder'
 import { restrictedIntelRenderNode } from './intel-device'
 import { authorizationUnavailable, readJsonLines, spawnPackPython } from './pack-python'
@@ -48,21 +49,31 @@ function normalizedArray(value: unknown, maxLen: number): number[] {
   return out
 }
 
+function parseWorkerWords(rawWords: unknown, maxDuration: number): TimedWord[] {
+  if (!Array.isArray(rawWords)) return []
+  const words: TimedWord[] = []
+  for (const w of rawWords.slice(0, 40_000)) {
+    if (w === null || typeof w !== 'object') continue
+    const item = w as Partial<TimedWord>
+    if (typeof item.start !== 'number' || typeof item.end !== 'number' || typeof item.text !== 'string') continue
+    if (!Number.isFinite(item.start) || !Number.isFinite(item.end) || item.text.length > 160) continue
+    const start = Math.max(0, item.start)
+    const end = Math.min(maxDuration, item.end)
+    if (end > start) words.push({ start, end, text: item.text })
+  }
+  return words
+}
+
 function parseWorkerResult(raw: WorkerRawResult): { track: AvatarAiSpeechTrack; words: TimedWord[] } {
   const maxFrames = 720_005
-  const words = Array.isArray(raw.words)
-    ? raw.words.slice(0, 40_000).filter((w): w is TimedWord => {
-      if (w === null || typeof w !== 'object') return false
-      const item = w as Partial<TimedWord>
-      return typeof item.start === 'number' && typeof item.end === 'number' && typeof item.text === 'string' &&
-        Number.isFinite(item.start) && Number.isFinite(item.end) && item.end > item.start
-    })
-    : []
+  const frameRate = typeof raw.frameRate === 'number' && Number.isFinite(raw.frameRate) && raw.frameRate > 0 ? raw.frameRate : 100
+  const words = parseWorkerWords(raw.words, maxFrames / frameRate)
   const swearSpans = detectSwearSpansFromWords(words)
+  const wordCues = detectWordCuesFromWords(words)
   return {
     words,
     track: {
-      frameRate: typeof raw.frameRate === 'number' && raw.frameRate > 0 ? raw.frameRate : 100,
+      frameRate,
       hardware: raw.hardware === 'dGPU' ? 'dGPU' : 'CPU',
       separated: Boolean(raw.separated),
       ...(Array.isArray(raw.mainVoice) && raw.mainVoice.length === raw.vad?.length
@@ -75,7 +86,8 @@ function parseWorkerResult(raw: WorkerRawResult): { track: AvatarAiSpeechTrack; 
       hap: normalizedArray(raw.hap, maxFrames),
       ang: normalizedArray(raw.ang, maxFrames),
       sad: normalizedArray(raw.sad, maxFrames),
-      swearSpans
+      swearSpans,
+      ...(wordCues.length > 0 ? { wordCues } : {})
     }
   }
 }

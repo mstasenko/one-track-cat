@@ -1,7 +1,9 @@
 import type { AvatarPet, AvatarPresence } from '@shared/avatar-types'
-import type { AvatarAiSpeechTrack, AvatarSettings, AvatarSpeechRawFrame, AvatarSwearSpan } from '@shared/types'
+import type { AvatarAiSpeechTrack, AvatarSettings, AvatarSpeechRawFrame, AvatarSwearSpan, AvatarWordCue } from '@shared/types'
 import { franticTypingTime, roamMotionGuard, scaleComedyChannels } from './comedy-pose'
 import { collectComedyCues } from './comedy-signals'
+import { collectExtendedEmotionCues, mergeComedyAndEmotionCues } from './emotion-signals'
+import { collectMemeEmotionCues } from './meme-signals'
 import { directions, react, selectTurns, type DirectionKey, type ScheduledReaction, type TurnEvent } from './direction'
 import {
   applyDroneEvent, DRONE_CATCH_SECONDS, scheduleDroneCatches, scheduleHeadFlybys, scheduleScreenRoam, type DroneBox
@@ -163,6 +165,7 @@ export interface AvatarPerformance {
 
 export interface AvatarPerformanceOptions {
   swearSpans?: readonly AvatarSwearSpan[]
+  wordCues?: readonly AvatarWordCue[]
   aiTrack?: AvatarAiSpeechTrack
   motionTrack?: MotionTrackInput
   presence?: AvatarPresence
@@ -321,11 +324,14 @@ export function performFromRawFrames(
   const mergedSwears = mergeSpans(options.swearSpans)
   const coverAt = coverEnvelope(mergedSwears)
   const signals = collectReactionEvidence(f, controls, f.length / 100)
-  const comedyCues = collectComedyCues(analysis, detected, signals, controls, {
-    aiTrack: options.aiTrack,
-    motionTrack: options.motionTrack,
-    swearSpans: mergedSwears
-  })
+  const cueOpts = { aiTrack: options.aiTrack, motionTrack: options.motionTrack, swearSpans: mergedSwears, wordCues: options.wordCues }
+  const comedyCues = mergeComedyAndEmotionCues(
+    collectComedyCues(analysis, detected, signals, controls, cueOpts),
+    [
+      ...collectExtendedEmotionCues(analysis, detected, signals, controls, cueOpts),
+      ...collectMemeEmotionCues(analysis, detected, signals, controls, cueOpts)
+    ]
+  )
   const { exclusions, roam } = collectDroneExclusions(options, f.length / 100)
   const scheduledReactions = scheduleReactions(
     signals, mergedSwears, aiVoiceSpans(options.aiTrack), rawTurns,

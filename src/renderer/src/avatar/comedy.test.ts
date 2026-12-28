@@ -226,8 +226,14 @@ describe('automatic comedy reaction detectors', () => {
 })
 
 describe('arbitration, pacing, envelopes, and seek determinism', () => {
-  it('enforces priority order, happy-over-DSP-rage override, 5.5 s spacing, <=4/min cap, and swear exclusion', () => {
-    expect(FEATURED_PRIORITY).toEqual(['rage', 'startle', 'cheer', 'laugh', 'defeat', 'sweat', 'question', 'sneak'])
+  it('enforces priority order, happy-over-DSP-rage override, 4.5 s spacing, <=6/min cap, and swear exclusion', () => {
+    expect(FEATURED_PRIORITY).toEqual([
+      'sixSeven', 'cinema', 'skull', 'sus', 'cook', 'aura',
+      'rage', 'panic', 'mindblown', 'startle', 'dizzy', 'cheer', 'laugh',
+      'cry', 'smug', 'love', 'sarcasm', 'deadpan', 'disgust', 'salty',
+      'scheme', 'nervous', 'thinking', 'defeat', 'sweat', 'question',
+      'vibing', 'sneak', 'sleepy'
+    ])
     const evidence = { lulls: [], cues: [] }
     expect(scheduleReactions(evidence, [], [], [], {
       comedyCues: [
@@ -251,11 +257,13 @@ describe('arbitration, pacing, envelopes, and seek determinism', () => {
       { time: 16, kind: 'sweat', source: 'clicks', featured: true },
       { time: 24, kind: 'defeat', source: 'crash', featured: true },
       { time: 33, kind: 'sneak', source: 'whisper', featured: true },
+      { time: 42, kind: 'smug', source: 'word', featured: true },
+      { time: 50, kind: 'cook', source: 'word', featured: true },
       { time: 65, kind: 'sneak', source: 'whisper', featured: true },
       { time: 75, kind: 'rage', source: 'ai', featured: true }
     ]
     const paced = scheduleReactions(evidence, [{ start: 74.8, end: 75.2 }], [], [], { comedyCues: denseCues })
-    expect(paced.filter((r) => r.featured).map((r) => r.time)).toEqual([2, 9, 16, 24, 65])
+    expect(paced.filter((r) => r.featured).map((r) => r.time)).toEqual([2, 9, 16, 24, 33, 42, 65])
   })
 
   it('preserves speech visemes across all comedy reactions, scales sliders, and samples deterministically', () => {
